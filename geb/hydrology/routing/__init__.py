@@ -482,7 +482,6 @@ class RoutingVariables(Bucket):
     """Routing variables."""
 
     discharge_step_count: int
-    inflow_idx: int  # index of the current hourly time step in the inflow data
     sum_of_all_discharge_steps: ArrayFloat64
     rivers: gpd.GeoDataFrame
     river_ids: ArrayInt32
@@ -802,7 +801,6 @@ class Routing(Module):
 
         self.inflow = {}
         self._inflow_list: list[tuple[int, ArrayFloat32]] = []
-        self.inflow_idx: int = -1  # index for the current time step in the inflow data
         if "routing/inflow_m3_per_s" in self.model.files["table"]:
             inflow_per_location: pd.DataFrame = read_table(
                 self.model.files["table"]["routing/inflow_m3_per_s"]
@@ -2097,9 +2095,9 @@ class Routing(Module):
                 self.router.update_channel_geometry(dynamic_width, dynamic_depth_m)
 
         for hour in range(24):
-            # stored in self.var so it is saved/restored with the model state,
-            # e.g. between forecast members
-            self.inflow_idx += 1
+            # derived from the model time (not a running counter), so it stays
+            # correct when the model state is restored between forecast members
+            inflow_idx: int = self.model.current_timestep * 24 + hour
 
             np.multiply(
                 total_runoff_m[hour, :],
@@ -2166,7 +2164,7 @@ class Routing(Module):
                 assert (self._side_flow_buffer_m3[self._wb_cell_mask] == 0).all()
 
             for cell_index, inflow in self._inflow_list:
-                inflow_m3 = inflow[self.inflow_idx] * np.float32(3600)
+                inflow_m3 = inflow[inflow_idx] * np.float32(3600)
                 self._side_flow_buffer_m3[cell_index] += inflow_m3
                 if __debug__:
                     total_inflow_m3 += inflow_m3
