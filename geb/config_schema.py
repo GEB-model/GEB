@@ -466,6 +466,11 @@ class HouseholdsConfig(BaseModel):
         ge=0.0,
         description="Dimensionless scaling factor for riverine and coastal amenity values.",
     )
+    loan_rate: float = Field(
+        0.03,
+        ge=0.0,
+        description="Household loan rate [1/100].",
+    )
     warning_response: bool = Field(
         False, description="Whether households respond to warnings."
     )

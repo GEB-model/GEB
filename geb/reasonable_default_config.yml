@@ -111,15 +111,16 @@ agent_settings:
     dynamic_market: false
     price_frequency: yearly
   households:
-    adapt: false # If True household behavior is modeled, like DYNAMO-M
-    dry_floodproofing: true # If True households adapt their houses , like DYNAMO-M
-    relocate: true # If True households relocate based on EUT, like DYNAMO-M
-    intention_behavior_gap: 0.12  # fraction of households that have the intention to relocate but do not do so
-    adapt_to_actual_floods: false # If True households adapt their houses based on actual floods experienced
-    start_simulation_year: 2020 # year in which to start household adaption simulation
-    adaptation_cost_scaler: 1 # Scale adaptation and relocation costs, usually by relative GDP per capita with respect to the EU
-    income_currency_conversion: 1.11  # Convert local currency to USD. Default value: 1.11 EUR/USD
-    ammenity_value_scaling_factor: 0.254820579 # scaling factor for riverine amenity based on Tesselaar et al. (2023).
+    adapt: false
+    dry_floodproofing: true
+    relocate: true
+    intention_behavior_gap: 0.12
+    adapt_to_actual_floods: false
+    start_simulation_year: 2020
+    adaptation_cost_scaler: 1
+    income_currency_conversion: 1.11
+    ammenity_value_scaling_factor: 0.254820579
+    loan_rate: 0.03
     climrisk_socioeconomic_scenarios:
       project_values: false # If tru apply future GDP changes to economic variables.
       country_wide: false # If true project GDP per capita homogenously for all the country. GDP is always projected at a national scale.
