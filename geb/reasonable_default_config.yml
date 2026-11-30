@@ -143,7 +143,6 @@ agents:
     adapt_to_actual_floods: false
     start_simulation_year: 2020
     adaptation_cost_scaler: 1
-    income_currency_conversion: 1.11
     ammenity_value_scaling_factor: 0.254820579
     loan_rate: 0.03
     climrisk_socioeconomic_scenarios:
