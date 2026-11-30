@@ -548,10 +548,46 @@ class Government(AgentBaseClass):
         damages_adapt = self.flood_risk_module.damages_adapt
         adapted = self.agents.households.var.adapted.data
 
-        # iterate over each subbasin in the model and calculate the EAD for the current and next flood protection standard
-        coastal_dike_heights, riverine_dike_heights = (
-            self.flood_risk_module.dike_heights()
+        # Precompute household EAD once per return period instead of repeating per subbasin
+        hh_current_ead = self.flood_risk_module.calculate_ead(
+            damages_do_not_adapt,
+            damages_adapt,
+            adapted,
+            update_gdl_ead=False,
         )
+        hh_ead_by_fps = {
+            int(fps): self.flood_risk_module.calculate_ead(
+                damages_do_not_adapt,
+                damages_adapt,
+                adapted,
+                int(fps),
+                update_gdl_ead=False,
+            )
+            for fps in return_periods
+        }
+        hh_ead_no_fps = (
+            self.flood_risk_module.calculate_ead(
+                damages_do_not_adapt,
+                damages_adapt,
+                adapted,
+                0,
+                update_gdl_ead=False,
+            )
+            if model_removal_flood_protection_standards
+            else None
+        )
+
+        # iterate over each subbasin in the model and calculate the EAD for the current and next flood protection standard
+        if not hasattr(self, "_cached_dike_heights"):
+            self._cached_dike_heights = self.flood_risk_module.dike_heights()
+        coastal_dike_heights, riverine_dike_heights = self._cached_dike_heights
+
+        comids = self.agents.households.comid_of_household
+        order = np.argsort(comids)
+        unique_comids, split_idx = np.unique(comids[order], return_index=True)
+        hh_by_subbasin = dict(zip(unique_comids, np.split(order, split_idx[1:])))
+        empty_hh = np.empty(0, dtype=np.int64)
+
         for subbasin in riverine_dike_heights[
             next(iter(riverine_dike_heights))
         ]:  # get return period of 10 years
@@ -574,25 +610,11 @@ class Government(AgentBaseClass):
                 continue  # Cannot upgrade further
 
             altered_fps = return_periods[idx_fps[0] + 1]
-            households = np.where(
-                self.agents.households.comid_of_household == subbasin
-            )[0]
+            households = hh_by_subbasin.get(subbasin, empty_hh)
 
             # Calculate EAD at current and higher protection standard
-            current_ead = self.flood_risk_module.calculate_ead(
-                damages_do_not_adapt[:, households],
-                damages_adapt[:, households],
-                adapted[households],
-                update_gdl_ead=False,
-            ).sum()
-
-            altered_ead = self.flood_risk_module.calculate_ead(
-                damages_do_not_adapt[:, households],
-                damages_adapt[:, households],
-                adapted[households],
-                altered_fps,
-                update_gdl_ead=False,
-            ).sum()
+            current_ead = float(hh_current_ead[households].sum())
+            altered_ead = float(hh_ead_by_fps[int(altered_fps)][households].sum())
 
             # calculate the cost of raising the dike to the next flood protection standard
             riverine_dike_heights_current_fps = riverine_dike_heights[current_fps][
@@ -648,8 +670,8 @@ class Government(AgentBaseClass):
                 np.sum(riverine_height_difference * 100 * cost_per_meter) * 2
             )  # investment cost in euros; segments are roughly 100 meters long, double the cost to account for both sides of the dike
 
-            total_cost_coastal = np.sum(
-                coastal_height_difference * 100 * cost_per_meter
+            total_cost_coastal = (
+                np.sum(coastal_height_difference * 100 * cost_per_meter) * 2
             )  # investment cost in euros; segments are roughly 100 meters long, double the cost to account for both sides of the dike
 
             total_cost = total_cost_riverine + total_cost_coastal
@@ -676,12 +698,9 @@ class Government(AgentBaseClass):
                 continue
 
             if model_removal_flood_protection_standards:
-                ead_no_flood_protection_standard = self.flood_risk_module.calculate_ead(
-                    damages_do_not_adapt[:, households],
-                    damages_adapt[:, households],
-                    adapted[households],
-                    0,  # set flood protection standard to 0 to calculate EAD without any flood protection
-                ).sum()
+                ead_no_flood_protection_standard = float(
+                    hh_ead_no_fps[households].sum()
+                )
                 # also calculate the damage reduction of current fps compared to no fps
                 damage_reduction_no_fps = ead_no_flood_protection_standard - current_ead
                 damage_reduction_no_fps *= indirect_damages

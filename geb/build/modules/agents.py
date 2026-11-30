@@ -352,13 +352,15 @@ class Agents(BuildModelBase):
 
     @build_method(required=True, depends_on=["setup_regions_and_land_use"])
     def setup_income_distribution_parameters(self) -> None:
-        """Sets up the income distributions for GEB.
+        """Sets up the income distributions for GEB in USD.
+
+        Raises:
+            ValueError: If a source or donor country has a missing or non-positive USD exchange rate.
 
         Notes:
-            This function used WID data on income distributions to generate income distribution profiles for each region.
-            It retrieves the OECD income distribution data, processes it to extract mean and median income values for each country,
-            and generates synthetic income distributions based on these parameters assuming a log-normal distribution. The resulting
-            distributions are set as tables (be mindful for models outside of the EU that we do not yet account for currencies).
+            This function uses OECD income distribution data to generate income distribution profiles for each region.
+            It retrieves the OECD income distribution data, converts local currency values to USD using Frankfurter
+            exchange rates for January 2020, and generates synthetic log-normal income distributions.
         """
         income_distribution_parameters = {}
         income_distributions = {}
@@ -384,17 +386,21 @@ class Agents(BuildModelBase):
             alternative_countries=self.geom["regions"]["ISO3"].unique().tolist(),
         )
 
+        # Fetch January 2020 USD exchange rates once (1 USD = rate LCU)
+        fx_rates = self.data_catalog.fetch("frankfurter_currencies").read(base="USD")
+
         for country in gdl_countries:
             income_distribution_parameters[country] = {}
             income_distributions[country] = {}
             if country not in oecd_idd["REF_AREA"].values:
-                donor = donor_countries[country]
+                source_country = donor_countries[country]
                 self.logger.info(
-                    f"Missing income distribution data for {country}, using donor country {donor}"
+                    f"Missing income distribution data for {country}, using donor country {source_country}"
                 )
-                oecd_widd_country = oecd_idd[oecd_idd["REF_AREA"] == donor]
             else:
-                oecd_widd_country = oecd_idd[oecd_idd["REF_AREA"] == country]
+                source_country = country
+
+            oecd_widd_country = oecd_idd[oecd_idd["REF_AREA"] == source_country]
 
             # take the most recent year for each statistical operation separately
             mean_data = oecd_widd_country[
@@ -411,14 +417,21 @@ class Agents(BuildModelBase):
                 median_data["TIME_PERIOD"] == np.max(median_data["TIME_PERIOD"])
             ]
 
-            income_distribution_parameters[country]["MEAN"] = most_recent_mean[
-                "OBS_VALUE"
-            ].iloc[0]
-            income_distribution_parameters[country]["MEDIAN"] = most_recent_median[
-                "OBS_VALUE"
-            ].iloc[0]
+            fx_rate = fx_rates.loc[source_country, "rate"]
+            if pd.isna(fx_rate) or fx_rate <= 0:
+                raise ValueError(
+                    f"Missing or invalid January 2020 USD exchange rate for {source_country}"
+                )
 
-            # now also create national income distribution
+            # Convert from source_country local currency to USD (rate = LCU per 1 USD)
+            income_distribution_parameters[country]["MEAN"] = (
+                most_recent_mean["OBS_VALUE"].iloc[0] / fx_rate
+            )
+            income_distribution_parameters[country]["MEDIAN"] = (
+                most_recent_median["OBS_VALUE"].iloc[0] / fx_rate
+            )
+
+            # now also create national income distribution in USD
             mu = np.log(income_distribution_parameters[country]["MEDIAN"])
             sd = np.sqrt(
                 2

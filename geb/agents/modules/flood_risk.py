@@ -784,11 +784,14 @@ class FloodRiskModule:
             1D array of annual expected damages (USD) for each household.
         """
         # Start with baseline (non-adapted) damages
-        all_damages = damages_do_not_adapt.copy()
-
         # Use adapted damages for households that have adapted
         adapted_mask = adapted.astype(bool)
-        all_damages[:, adapted_mask] = damages_adapt[:, adapted_mask]
+        if np.any(adapted_mask):
+            all_damages = np.where(
+                adapted_mask[None, :], damages_adapt, damages_do_not_adapt
+            )
+        else:
+            all_damages = damages_do_not_adapt
 
         # Apply higher flood protection standard if provided
         if altered_flood_protection_standard is not None:
@@ -796,7 +799,10 @@ class FloodRiskModule:
             protected_mask = (
                 self.households.return_periods < altered_flood_protection_standard
             )
-            all_damages[protected_mask, :] = 0.0
+            if np.any(protected_mask):
+                if all_damages is damages_do_not_adapt:
+                    all_damages = damages_do_not_adapt.copy()
+                all_damages[protected_mask, :] = 0.0
 
         # Integrate damages across return periods (exceedance probability integration)
         probabilities = 1.0 / self.households.return_periods

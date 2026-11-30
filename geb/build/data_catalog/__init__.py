@@ -28,6 +28,7 @@ from .flood_damage_model import (
 from .flopros import FLOPROS as FLOPROS
 from .fluxnet import Fluxnet
 from .forest_restoration import ForestRestorationPotential
+from .frankfurter_currencies import FRANKFURTER
 from .gadm import GADM, GADM28
 from .gebco import GEBCO
 from .global_data_lab import GlobalDataLabShapefile
@@ -144,6 +145,24 @@ data_catalog: dict[str, dict[str, Any]] = {
             "paper_doi": "https://doi.org/10.1111/nyas.14652",
             "license": "Not public",
             "url": "placeholder",
+        },
+    },
+    "frankfurter_currencies": {
+        "adapter": FRANKFURTER(
+            folder="frankfurter_currencies",
+            local_version=1,
+            filename="frankfurter_usd_2020_01.csv",
+            cache="global",
+        ),
+        "url": "https://api.frankfurter.dev/v2/rates",
+        "source": {
+            "name": "Frankfurter Exchange Rates",
+            "author": "Hakan Ensari",
+            "year": "2024",
+            "url": "https://frankfurter.dev",
+            "license": "MIT",
+            "data_doi": None,
+            "institution": "Frankfurter / European Central Bank",
         },
     },
     "ecmwf_forecasts": {

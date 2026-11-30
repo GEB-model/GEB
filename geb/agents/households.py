@@ -198,34 +198,6 @@ class Households(AgentBaseClass):
             # TODO: maybe move it to another function? (not really an object)
             self.postal_codes = read_geom(self.model.files["geom"]["postal_codes"])
 
-    def construct_income_distribution(self) -> None:
-        """Construct a lognormal income distribution for the region."""
-        # These values only work for a single country now. Should come from subnational datasets.
-        distribution_parameters = read_table(
-            self.model.files["table"]["income/distribution_parameters"]
-        )
-
-        # Use first available country from distribution parameters (consistent with GDL regions used in build phase)
-        # This is a simplification - in the future this should use proper subnational datasets
-        available_countries = list(distribution_parameters.columns)
-        country = available_countries[0]
-        self.model.logger.warning(
-            "Using income distribution for country: %s (first available from GDL regions)",
-            country,
-        )
-
-        average_household_income = distribution_parameters[country]["MEAN"]
-        median_income = distribution_parameters[country]["MEDIAN"]
-
-        # construct lognormal income distribution
-        mu = np.log(median_income)
-        sd = np.sqrt(2 * np.log(average_household_income / median_income))
-        income_distribution_region = np.sort(
-            np.random.lognormal(mu, sd, 15_000).astype(np.int32)
-        )
-        # set var
-        self.var.income_distribution = income_distribution_region
-
     def assign_household_wealth_and_income(self) -> None:
         """Assign household wealth and income attributes based on GLOPOP-S and OECD data."""
         # initiate array with wealth indices
@@ -240,14 +212,8 @@ class Households(AgentBaseClass):
         self.var.income_percentile = DynamicArray(income_percentiles, max_n=self.max_n)
 
         # assign household disposable income based on income percentile households
+        # Income is already converted to USD during build
         income = read_array(self.model.files["array"]["agents/households/disp_income"])
-        # convert income to USD
-        income = (
-            income
-            / self.model.config["agent_settings"]["households"][
-                "income_currency_conversion"
-            ]
-        )
         self.var.income = DynamicArray(income, max_n=self.max_n)
 
         # assign wealth based on income (dummy data, there are ratios available in literature)
@@ -711,17 +677,19 @@ class Households(AgentBaseClass):
         }
         self.flood_risk_perceptions_statistics.append(stats)
 
-        # Append and save floor risk perception data spatially
-        df = pd.DataFrame(
-            {
-                "time": [self.model.current_time] * self.var.locations.data.shape[0],
-                "x": self.var.locations.data[:, 0],
-                "y": self.var.locations.data[:, 1],
-                "risk_perception": self.var.risk_perception.data,
-                "years_since_last_flood": self.var.years_since_last_flood.data,
-            }
-        )
-        self.flood_risk_perceptions.append(df)
+        # Append and save floor risk perception data spatially (only exported when adapt_to_actual_floods is enabled)
+        if self.config["adapt_to_actual_floods"]:
+            df = pd.DataFrame(
+                {
+                    "time": [self.model.current_time]
+                    * self.var.locations.data.shape[0],
+                    "x": self.var.locations.data[:, 0],
+                    "y": self.var.locations.data[:, 1],
+                    "risk_perception": self.var.risk_perception.data,
+                    "years_since_last_flood": self.var.years_since_last_flood.data,
+                }
+            )
+            self.flood_risk_perceptions.append(df)
 
     def load_critical_infrastructure(self) -> None:
         """Load critical infrastructure elements (vulnerable and emergency facilities, energy substations) and assign them to postal codes.
@@ -1363,7 +1331,6 @@ class Households(AgentBaseClass):
 
     def spinup(self) -> None:
         """This function runs the spin-up process for the household agents."""
-        self.construct_income_distribution()
         self.assign_household_attributes()
         if self.model.config["agent_settings"]["households"]["warning_response"]:
             self.assign_households_and_buildings_to_postal_codes()
@@ -1383,24 +1350,25 @@ class Households(AgentBaseClass):
         Returns:
             Tuple[np.ndarray, np.ndarray]: A tuple containing damage arrays for (unprotected buildings, flood-proofed buildings).
         """
-        # Use vectorized map() instead of merge for faster lookup
-        damages_map = buildings_with_damages.set_index("id")["damages"]
-        damages_flood_proofed_map = buildings_with_damages.set_index("id")[
-            "damages_flood_proofed"
-        ]
+        # Use vectorized integer index lookup instead of repeated Series.map() calls
+        hh_building_ids = agent_df["building_id_of_household"].to_numpy()
+        b_ids = buildings_with_damages["id"].to_numpy()
+        b_damages = buildings_with_damages["damages"].to_numpy()
+        b_damages_fp = buildings_with_damages["damages_flood_proofed"].to_numpy()
 
-        damages_do_not_adapt = (
-            pd.Series(agent_df["building_id_of_household"])
-            .map(damages_map)
-            .fillna(0)
-            .to_numpy()
-        )
-        damages_adapt = (
-            pd.Series(agent_df["building_id_of_household"])
-            .map(damages_flood_proofed_map)
-            .fillna(0)
-            .to_numpy()
-        )
+        # Sort building IDs once for O(N log M) binary search via searchsorted
+        sort_idx = np.argsort(b_ids)
+        b_ids_sorted = b_ids[sort_idx]
+        pos = np.searchsorted(b_ids_sorted, hh_building_ids)
+        valid = pos < b_ids_sorted.size
+        matched = np.zeros(hh_building_ids.shape, dtype=bool)
+        matched[valid] = b_ids_sorted[pos[valid]] == hh_building_ids[valid]
+
+        matched_rows = sort_idx[pos[matched]]
+        damages_do_not_adapt = np.zeros(hh_building_ids.shape, dtype=b_damages.dtype)
+        damages_adapt = np.zeros(hh_building_ids.shape, dtype=b_damages_fp.dtype)
+        damages_do_not_adapt[matched] = b_damages[matched_rows]
+        damages_adapt[matched] = b_damages_fp[matched_rows]
 
         return damages_do_not_adapt, damages_adapt
 
