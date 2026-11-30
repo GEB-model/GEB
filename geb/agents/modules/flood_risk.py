@@ -1278,11 +1278,29 @@ class FloodRiskModule:
         Returns:
             dict[int, dict[int, np.ndarray]]: A nested dictionary where the first key is the return period, the second key is the river ID, and the value is an array of dike heights (flood depths) along the river.
         """
-        dike_heights = {}
+        import shapely
+
+        return_periods = self.households.return_periods
+        dike_heights: dict[int, dict[int, np.ndarray]] = {
+            rp: {} for rp in return_periods
+        }
+        if dikes.empty:
+            return dike_heights
+
+        # Materialize flood map arrays and transforms once per return period instead of per-dike inside the loop
+        flood_arrays: dict[int, np.ndarray] = {}
+        flood_transforms: dict[int, Any] = {}
+        for rp in return_periods:
+            flood_map: xr.DataArray = self.households.flood_maps[rp]
+            flood_arrays[rp] = flood_map.values
+            flood_transforms[rp] = flood_map.rio.transform().to_gdal()
+
+        template_box = box(*floodmap_template.rio.bounds())
+
         for coastal_dike in dikes.itertuples():
             coastal_geom = coastal_dike.geometry
             # check if geom is within bounds of floodmap_template
-            if not box(*floodmap_template.rio.bounds()).contains(coastal_geom):
+            if not template_box.contains(coastal_geom):
                 continue
             # initialize idx_river_points to False to avoid recalculating for each return period
             idx_river_points = False
@@ -1292,18 +1310,15 @@ class FloodRiskModule:
             )  # 100 m in degrees (approximate, for WGS84)
 
             # Extract x/y directly without creating intermediate Point objects
-            x = np.array([coastal_geom.interpolate(d).x for d in distances])
-            y = np.array([coastal_geom.interpolate(d).y for d in distances])
+            pts = shapely.line_interpolate_point(coastal_geom, distances)
+            coords = shapely.get_coordinates(pts)
 
-            for rp in self.households.return_periods:
-                flood_map: xr.DataArray = self.households.flood_maps[rp]
-                flood_map_array = flood_map.values
-                if rp not in dike_heights:
-                    dike_heights[rp] = {}
+            for rp in return_periods:
+                flood_map_array = flood_arrays[rp]
                 if not idx_river_points:
                     idx_river_points = coords_to_pixels(
-                        coords=np.column_stack((x, y)),
-                        gt=flood_map.rio.transform().to_gdal(),
+                        coords=coords,
+                        gt=flood_transforms[rp],
                     )
                 depths = flood_map_array[(idx_river_points[1], idx_river_points[0])]
                 depths = np.nan_to_num(depths, nan=0.0)
@@ -1311,14 +1326,16 @@ class FloodRiskModule:
 
         return dike_heights
 
-    def dike_heights(self) -> dict[int, dict[int, np.ndarray]]:
+    def dike_heights(
+        self,
+    ) -> tuple[dict[int, dict[int, np.ndarray]], dict[int, dict[int, np.ndarray]]]:
         """Calculate dike heights for each river and return period.
 
         This is done by sampling the flood maps along the river geometries and extracting the flood depths at those points.
         These dike heights are then stored in a dictionary for later use by the government agent to determine the required dike height for each river and return period.
 
         Returns:
-            dict[int, dict[int, np.ndarray]]: A nested dictionary where the first key is the return period, the second key is the river ID, and the value is an array of dike heights (flood depths) along the river.
+            tuple[dict[int, dict[int, np.ndarray]], dict[int, dict[int, np.ndarray]]]: Coastal and riverine dike height dictionaries.
         """
         if hasattr(self, "_coastal_dike_heights") and hasattr(
             self, "_riverine_dike_heights"
@@ -1341,15 +1358,21 @@ class FloodRiskModule:
             Path(self.households.model.files["geom"]["routing/subbasins"])
         )
 
-        coastal_dikes = gpd.GeoDataFrame([])
+        coastal_chunks: list[gpd.GeoDataFrame] = []
 
         for subbasin in subbasins.reset_index().itertuples():
             # clip the coastline to the subbasin geometry
             coastline_clipped = gpd.clip(coastline, subbasin.geometry.buffer(0.0008333))
-            # assign the clipped coastline to the subbasin
-            coastline_clipped["COMID"] = subbasin.COMID
-            coastal_dikes = pd.concat([coastal_dikes, coastline_clipped])
-        coastal_dikes = coastal_dikes.set_index("COMID", drop=True)
+            if not coastline_clipped.empty:
+                # assign the clipped coastline to the subbasin
+                coastline_clipped["COMID"] = subbasin.COMID
+                coastal_chunks.append(coastline_clipped)
+
+        if coastal_chunks:
+            coastal_dikes = pd.concat(coastal_chunks).set_index("COMID", drop=True)
+        else:
+            coastal_dikes = gpd.GeoDataFrame(geometry=[], crs=coastline.crs)
+
         floodmap_template = self.households.flood_maps[
             self.households.return_periods[0]
         ]
