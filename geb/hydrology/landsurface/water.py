@@ -16,6 +16,8 @@ from ..landcovers import (
     SEALED_PAVED_FRACTION,
 )
 from .constants import (
+    FIELD_CAPACITY_DRAINAGE_FLUX_M_PER_S,
+    MIN_DRAINABLE_SATURATION,
     N_SOIL_LAYERS,
     ORGANIC_MATTER_BULK_DENSITY_KG_PER_DM3,
     REGOLITH_LAYER_MAX_THICKNESS_M,
@@ -128,7 +130,7 @@ def calculate_spatial_infiltration_excess(
 @njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
 def set_hillslope_store(
     water_content_m: ArrayFloat32,
-    water_content_field_capacity_m: ArrayFloat32,
+    water_content_specific_retention_m: ArrayFloat32,
     water_content_saturated_m: ArrayFloat32,
     soil_layer_height_m: ArrayFloat32,
     groundwater_depth_m: np.float32,
@@ -142,21 +144,23 @@ def set_hillslope_store(
     (interflow, see set_hillslope_interflow) and the part of the hillslope that is
     saturated to the surface (see calculate_hillslope_saturated_area_fraction).
 
-    The saturated zone of a hillslope builds up from below: free water (above field
-    capacity) over a layer that still takes up water drains down, it is on its way
-    and not part of a saturated zone. The free water of a layer counts as perched in
+    The saturated zone of a hillslope builds up from below: free water (above the
+    specific retention, see set_specific_retention) over a layer that still takes
+    up water drains down, it is on its way and not part of a saturated zone. The free water of a layer counts as perched in
     proportion to the filling of the drainable pores of the layer below; the lowest
     layer rests on the rock. The part of a layer below the water table is groundwater
     and not part of the store.
 
     Args:
         water_content_m: Water content per layer (m).
-        water_content_field_capacity_m: Water content at field capacity per layer (m).
+        water_content_specific_retention_m: Specific retention per layer (m; see
+            set_specific_retention).
         water_content_saturated_m: Water content at saturation per layer (m).
         soil_layer_height_m: Thickness per layer (m).
         groundwater_depth_m: Depth of the water table below the surface (m).
         perched_m: Output: perched water per layer (m).
-        free_m: Output: water above field capacity and above the water table per layer (m).
+        free_m: Output: water above the specific retention and above the water
+            table per layer (m).
         capacity_m: Output: drainable pore space above the water table per layer (m).
 
     Returns:
@@ -168,7 +172,8 @@ def set_hillslope_store(
     layer_top_depth_m: np.float32 = np.float32(0.0)
     for layer in range(n_layers):
         drainable_capacity_m: np.float32 = max(
-            water_content_saturated_m[layer] - water_content_field_capacity_m[layer],
+            water_content_saturated_m[layer]
+            - water_content_specific_retention_m[layer],
             np.float32(0.0),
         )
         submerged_fraction: np.float32 = min(
@@ -185,7 +190,7 @@ def set_hillslope_store(
         free_m[layer] = min(
             max(
                 water_content_m[layer]
-                - water_content_field_capacity_m[layer]
+                - water_content_specific_retention_m[layer]
                 - submerged_fraction * drainable_capacity_m,
                 np.float32(0.0),
             ),
@@ -197,11 +202,11 @@ def set_hillslope_store(
                 max(
                     (
                         water_content_m[layer + 1]
-                        - water_content_field_capacity_m[layer + 1]
+                        - water_content_specific_retention_m[layer + 1]
                     )
                     / max(
                         water_content_saturated_m[layer + 1]
-                        - water_content_field_capacity_m[layer + 1],
+                        - water_content_specific_retention_m[layer + 1],
                         np.float32(1e-6),
                     ),
                     np.float32(0.0),
@@ -218,7 +223,7 @@ def set_hillslope_store(
 @njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
 def get_hillslope_store_filling(
     water_content_m: ArrayFloat32,
-    water_content_field_capacity_m: ArrayFloat32,
+    water_content_specific_retention_m: ArrayFloat32,
     water_content_saturated_m: ArrayFloat32,
     soil_layer_height_m: ArrayFloat32,
     groundwater_depth_m: np.float32,
@@ -230,7 +235,8 @@ def get_hillslope_store_filling(
 
     Args:
         water_content_m: Water content per layer (m).
-        water_content_field_capacity_m: Water content at field capacity per layer (m).
+        water_content_specific_retention_m: Specific retention per layer (m; see
+            set_specific_retention).
         water_content_saturated_m: Water content at saturation per layer (m).
         soil_layer_height_m: Thickness per layer (m).
         groundwater_depth_m: Depth of the water table below the surface (m).
@@ -243,7 +249,7 @@ def get_hillslope_store_filling(
     capacity_m = stack_empty(N_SOIL_LAYERS, np.float32)
     total_perched_m, total_capacity_m = set_hillslope_store(
         water_content_m,
-        water_content_field_capacity_m,
+        water_content_specific_retention_m,
         water_content_saturated_m,
         soil_layer_height_m,
         groundwater_depth_m,
@@ -288,149 +294,90 @@ def calculate_hillslope_saturated_area_fraction(
 
 
 @njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
-def calculate_green_ampt_time_from_infiltration(
-    cumulative_infiltration: np.float32,
+def calculate_green_ampt_infiltration_increment(
+    cumulative_infiltration_m: np.float32,
     saturated_hydraulic_conductivity_m_per_s: np.float32,
     wetting_front_suction_head_m: np.float32,
     moisture_deficit: np.float32,
+    duration_s: np.float32,
 ) -> np.float32:
-    """Calculate the time required to infiltrate a given cumulative amount.
+    """Calculate the Green-Ampt infiltration capacity over a time step.
 
-    This implements the exact analytical inversion of the Green-Ampt equation.
+    Under ponded conditions the infiltration rate is (Heber Green and Ampt, 1911)
+        f = K (1 + P / F),  with P = psi * dtheta,
+    which integrates to (Chow et al., 1988; Eq. 4.3.6)
+        K t = F - P ln(1 + F / P).
+    Starting from the current cumulative infiltration F, the increment dF over a
+    step dt therefore satisfies
+        g(dF) = dF - P ln(1 + dF / (F + P)) - K dt = 0.
+    This equation is solved directly for dF. Computing dF as the difference of two
+    cumulative totals instead would let any error in the totals, which grow during
+    an event, swamp the much smaller increment.
 
-    The standard Green-Ampt rate equation is (Heber Green and Ampt, 1911):
-        f = K (1 + (psi * dtheta) / F)
-
-    Integrating this yields the cumulative infiltration equation (Chow et al., 1988; Eq 4.3.6):
-        K * t = F - (psi * dtheta) * ln(1 + F / (psi * dtheta))
-
-    Thus, given cumulative infiltration F, we can solve for time t:
-        t = (F - (psi * dtheta) * ln(1 + F / (psi * dtheta))) / K
+    g is increasing and convex in dF, so Newton iterations that start above the
+    root decrease monotonically to it without overshooting. Two upper bounds are
+    available: dF <= f(F) dt, because the rate only decreases during the step, and
+    dF <= K dt + sqrt(2 K P dt), the increment of a dry soil (F = 0) over the same
+    step, because a wetter soil infiltrates less. The lower bound is dF >= K dt.
 
     References:
-        Heber Green, W. and Ampt, G.A. (1911) ‘Studies on Soil Phyics.’, The Journal of Agricultural Science, 4(1), pp. 1–24. doi:10.1017/S0021859600001441.
+        Heber Green, W. and Ampt, G.A. (1911) 'Studies on Soil Phyics.', The Journal of Agricultural Science, 4(1), pp. 1-24. doi:10.1017/S0021859600001441.
         Chow, V. T., Maidment, D. R., & Mays, L. W. (1988). Applied Hydrology. McGraw-Hill.
 
     Args:
-        cumulative_infiltration: Cumulative infiltration amount (m).
+        cumulative_infiltration_m: Cumulative infiltration at the start of the step (m).
         saturated_hydraulic_conductivity_m_per_s: Saturated hydraulic conductivity (m/s).
-        wetting_front_suction_head_m: Wetting front suction head (m).
-        moisture_deficit: Moisture deficit [-].
+        wetting_front_suction_head_m: Wetting front suction head psi (m).
+        moisture_deficit: Moisture deficit dtheta [-].
+        duration_s: Length of the step (s).
 
     Returns:
-        Time t corresponding to the infiltration amount.
+        Infiltration capacity over the step (m).
     """
-    if cumulative_infiltration <= np.float32(0.0):
-        return np.float32(0.0)
-
-    if saturated_hydraulic_conductivity_m_per_s <= np.float32(0.0):
-        return np.float32(0.0)
-
-    wetting_front_suction_potential: np.float32 = (
-        wetting_front_suction_head_m * moisture_deficit
-    )
-
-    # Darcy limit: if there is no capillary suction effect (sf -> 0),
-    # then cumulative infiltration is I = K_s t.
-    if wetting_front_suction_potential <= np.float32(0.0):
-        return cumulative_infiltration / saturated_hydraulic_conductivity_m_per_s
-
-    # np.log1p(x) computes log(1 + x) accurately for small x
-    term_log = np.log1p(cumulative_infiltration / wetting_front_suction_potential)
-    t = (
-        cumulative_infiltration - wetting_front_suction_potential * term_log
-    ) / saturated_hydraulic_conductivity_m_per_s
-    return max(t, np.float32(0.0))
-
-
-@njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
-def calculate_green_ampt_potential_cumulative_infiltration(
-    seconds_since_start: np.float32,
-    saturated_hydraulic_conductivity_m_per_s: np.float32,
-    wetting_front_suction_head_m: np.float32,
-    moisture_deficit: np.float32,
-    adjust_for_coarse_soils: bool = False,
-) -> np.float32:
-    """Calculate cumulative infiltration using the Sadeghi et al. (2024) explicit Green-Ampt formula.
-
-    F = K_s t (0.70635 + 0.32415 sqrt(1 + 9.43456 S^2 / (K_s^2 t)))  (their eq. 13),
-    with S the sorptivity, S^2 = 2 K_s psi dtheta (their eq. 3).
-
-    Accuracy against the implicit Green-Ampt solution, as reported in the paper:
-    - The relative error stays within 0.3 percent as long as K_s t / F <= 0.904. That
-      limit is reached after t = 17.254 (S / K_s)^2 (their eq. 19a): about 6 hours of
-      continuous ponded infiltration in sand, 0.8 day in loamy sand, 3 days or more
-      in sandy loam and finer soils (their Table 1).
-    - Beyond the limit the error grows: 1.6 percent for sand after 24 hours and
-      1.9 percent for a very coarse sand after 60 hours.
-    - With the linear adjustment F_adj = 0.9796 F + 0.335 S^2 / K_s for
-      K_s t / F > 0.904 (their eq. 21) the error stays within 0.3 percent up to
-      K_s t / F = 0.983 (2.4 days in sand).
-
-    Based on:
-        Sadeghi, S. H., Loescher, H. W., Jacoby, P. W., & Sullivan, P. L. (2024).
-        A simple, accurate, and explicit form of the Green–Ampt model to estimate infiltration,
-        sorptivity, and hydraulic conductivity. Vadose Zone Journal, 23, e20341,
-        doi:10.1002/vzj2.20341
-
-    Args:
-        seconds_since_start: Seconds since the start of the infiltration event.
-        saturated_hydraulic_conductivity_m_per_s: Saturated hydraulic conductivity (m/s).
-        wetting_front_suction_head_m: Wetting front suction head ψ (m).
-        moisture_deficit: Moisture deficit [-].
-        adjust_for_coarse_soils: Whether to apply the adjustment (their eq. 21) when
-            K_s t / F > 0.904, which only coarse soils reach in long events.
-
-    Returns:
-        Cumulative infiltration amount in meters.
-    """
-    if seconds_since_start == np.float32(0.0):
-        return np.float32(0.0)
-
-    # Darcy limit: if suction or the moisture deficit is zero, there is no
-    # capillarity-driven enhancement and Green-Ampt reduces to I = K_s t.
-    if wetting_front_suction_head_m <= np.float32(
+    if saturated_hydraulic_conductivity_m_per_s <= np.float32(
         0.0
-    ) or moisture_deficit <= np.float32(0.0):
-        return saturated_hydraulic_conductivity_m_per_s * seconds_since_start
+    ) or duration_s <= np.float32(0.0):
+        return np.float32(0.0)
 
-    # Sorptivity (Sadeghi et al., 2024, eq. 3; Philip, J.R., 1969. Theory of infiltration.
-    # In Advances in hydroscience (Vol. 5, pp. 215-296). Elsevier):
-    # S^2 = 2 K_s * psi * dtheta
-    # Since the Sadeghi formula uses S^2 directly, we do not need to take the square root.
-    sorptivity_squared: np.float32 = (
-        np.float32(2.0)
-        * saturated_hydraulic_conductivity_m_per_s
-        * wetting_front_suction_head_m
-        * moisture_deficit
-    )
+    # Solve in float64: g is a small difference of larger terms when dF << F + P.
+    conductivity_times_duration: np.float64 = np.float64(
+        saturated_hydraulic_conductivity_m_per_s
+    ) * np.float64(duration_s)
+    suction_potential: np.float64 = np.float64(
+        wetting_front_suction_head_m
+    ) * np.float64(moisture_deficit)
+    # Darcy limit: without capillary suction the rate is K.
+    if suction_potential <= 0.0:
+        return np.float32(conductivity_times_duration)
 
-    # Apply Sadeghi et al. (2024) explicit formula
-    hydraulic_conductivity_times_time: np.float32 = (
-        saturated_hydraulic_conductivity_m_per_s * seconds_since_start
-    )
+    cumulative: np.float64 = max(np.float64(cumulative_infiltration_m), 0.0)
+    cumulative_plus_suction: np.float64 = cumulative + suction_potential
 
-    # sorptivity_time_ratio corresponds to S^2 / (Ks^2 * t)
-    sorptivity_time_ratio: np.float32 = sorptivity_squared / (
-        saturated_hydraulic_conductivity_m_per_s * hydraulic_conductivity_times_time
+    increment: np.float64 = conductivity_times_duration + np.sqrt(
+        2.0 * conductivity_times_duration * suction_potential
     )
-    cumulative_infiltration: np.float32 = hydraulic_conductivity_times_time * (
-        np.float32(0.70635)
-        + np.float32(0.32415)
-        * np.sqrt(np.float32(1.0) + np.float32(9.43456) * sorptivity_time_ratio)
-    )
-
-    # Apply adjustment for coarse soils if necessary
-    if adjust_for_coarse_soils and (
-        hydraulic_conductivity_times_time / cumulative_infiltration
-    ) > np.float32(0.904):
-        cumulative_infiltration: np.float32 = np.float32(
-            0.9796
-        ) * cumulative_infiltration + np.float32(0.335) * (
-            sorptivity_squared / saturated_hydraulic_conductivity_m_per_s
+    if cumulative > 0.0:
+        increment = min(
+            increment,
+            conductivity_times_duration * (1.0 + suction_potential / cumulative),
         )
 
-    return np.float32(cumulative_infiltration)
+    for _ in range(50):
+        residual: np.float64 = (
+            increment
+            - suction_potential * np.log1p(increment / cumulative_plus_suction)
+            - conductivity_times_duration
+        )
+        derivative: np.float64 = (cumulative + increment) / (
+            cumulative_plus_suction + increment
+        )
+        newton_step: np.float64 = residual / derivative
+        increment -= newton_step
+        # Newton converges quadratically: the remaining error is far below float32 precision
+        if newton_step <= 1e-4 * increment:
+            break
+
+    return np.float32(max(increment, conductivity_times_duration))
 
 
 @njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
@@ -838,8 +785,8 @@ def infiltration(
 ]:
     """Simulates vertical transport of water in the soil for a single cell.
 
-    Uses an explicit Green-Ampt approximation (Sadeghi et al., 2024) combined with the
-    PDM variable infiltration capacity curve and depression storage spillover runoff.
+    Uses the Green-Ampt infiltration capacity, solved for each substep from the exact
+    implicit relation, combined with the PDM variable infiltration capacity curve and depression storage spillover runoff.
 
     The function uses `wetting_front_suction_head_m` which is a state variable
     tracking the matric suction at the sharp wetting front. This should be
@@ -1200,40 +1147,16 @@ def infiltration(
             wetting_front_depth_m * wetting_front_moisture_deficit
         )
 
-        # Calculate effective time since start of infiltration event
-        # If wetting_front_depth is negligible, we start at t=0
-        if wetting_front_depth_m == np.float32(0.0):
-            effective_seconds_since_start_infiltration: np.float32 = np.float32(0.0)
-        else:
-            effective_seconds_since_start_infiltration: np.float32 = (
-                calculate_green_ampt_time_from_infiltration(
-                    current_cumulative_infiltration,
-                    saturated_conductivity_of_most_restrictive_layer,
-                    wetting_front_suction_head_m,
-                    wetting_front_moisture_deficit,
-                )
-            )
-
-        # Calculate potential cumulative infiltration at end of substep
-        # We advance time by substep_time_s
-        seconds_since_start_of_infiltration: np.float32 = (
-            effective_seconds_since_start_infiltration + substep_time_s
-        )
-
-        potential_cumulative_infiltration = (
-            calculate_green_ampt_potential_cumulative_infiltration(
-                seconds_since_start_of_infiltration,
+        # Infiltration capacity over this substep, solved from the exact Green-Ampt
+        # relation starting at the current cumulative infiltration
+        infiltration_capacity_m_step: np.float32 = (
+            calculate_green_ampt_infiltration_increment(
+                current_cumulative_infiltration,
                 saturated_conductivity_of_most_restrictive_layer,
                 wetting_front_suction_head_m,
                 wetting_front_moisture_deficit,
-                adjust_for_coarse_soils=False,
+                substep_time_s,
             )
-        )
-
-        # Determine infiltration capacity for this substep
-        infiltration_capacity_m_step: np.float32 = max(
-            np.float32(0.0),
-            potential_cumulative_infiltration - current_cumulative_infiltration,
         )
         infiltration_capacity_m_step *= transmission_permeable_fraction
 
@@ -1503,26 +1426,122 @@ def get_soil_moisture_at_pressure(
     thetar: np.ndarray[Shape, np.dtype[np.float32]],
     lambda_: np.ndarray[Shape, np.dtype[np.float32]],
 ) -> np.ndarray[Shape, np.dtype[np.float32]]:
-    """Calculates the soil moisture content at a given soil water potential (capillary suction) using the van Genuchten model.
+    """Soil moisture content at a given pressure head on the Brooks-Corey curve.
+
+    The same retention curve as the flow solver uses (Ross, 2003; see
+    distribute_soil_water_ross): the effective saturation is
+
+        S = (psi_b / psi)^lambda    for a suction psi above the bubbling pressure psi_b,
+        S = 1                       below it (the soil stays saturated up to air entry).
+
+    Brooks, R. H., & Corey, A. T. (1964). Hydraulic properties of porous media.
+    Hydrology Papers 3, Colorado State University.
 
     Args:
-        pressure_head_m: The soil pressure_head. Must be negative. (m)
+        pressure_head_m: The soil pressure head. Must be negative. (m)
         bubbling_pressure_m_positive: The bubbling pressure (m)
         thetas: The saturated soil moisture content (m³/m³)
         thetar: The residual soil moisture content (m³/m³)
-        lambda_: Lambda pore size distribution parameter (dimensionless)
+        lambda_: Pore size distribution index (dimensionless)
 
     Returns:
-        The soil moisture content at the given soil water potential (m³/m³)
+        The soil moisture content at the given pressure head (m³/m³)
     """
-    alpha = np.float32(1) / bubbling_pressure_m_positive
-    n = lambda_ + np.float32(1)
-    m = np.float32(1) - np.float32(1) / n
-    phi = -pressure_head_m
+    suction_m = -pressure_head_m
+    effective_saturation = np.minimum(
+        (bubbling_pressure_m_positive / suction_m) ** lambda_, np.float32(1)
+    )
+    return effective_saturation * (thetas - thetar) + thetar
 
-    water_retention_curve = (np.float32(1) / (np.float32(1) + (alpha * phi) ** n)) ** m
 
-    return water_retention_curve * (thetas - thetar) + thetar
+def get_field_capacity_saturation(
+    saturated_hydraulic_conductivity_m_per_s: np.ndarray[Shape, np.dtype[np.float32]],
+    lambda_: np.ndarray[Shape, np.dtype[np.float32]],
+) -> np.ndarray[Shape, np.dtype[np.float32]]:
+    """Effective saturation at field capacity, from the negligible drainage flux.
+
+    Field capacity is the water content at which the drainage flux of an initially
+    saturated soil has fallen to a negligibly small value q_fc (Twarakavi, Sakai and
+    Simunek, 2009, doi:10.1029/2009WR007944; they find 0.01 cm/day to give good
+    estimates across soils). With the Brooks-Corey conductivity of the flow solver,
+    K = Ks S^(3 + 2 / lambda), and drainage under gravity (unit gradient) this is
+    their equation 1:
+
+        S_fc = (q_fc / Ks)^(1 / b),    b = (2 + 3 lambda) / lambda
+
+    Args:
+        saturated_hydraulic_conductivity_m_per_s: Vertical saturated conductivity (m/s).
+        lambda_: Pore size distribution index of the Brooks-Corey curve (-).
+
+    Returns:
+        Effective saturation at field capacity (-), at most 1 minus the minimum
+        drainable share of the pore space.
+    """
+    exponent = lambda_ / (np.float32(2.0) + np.float32(3.0) * lambda_)
+    saturation = (
+        FIELD_CAPACITY_DRAINAGE_FLUX_M_PER_S
+        / np.maximum(saturated_hydraulic_conductivity_m_per_s, np.float32(1e-20))
+    ) ** exponent
+    return np.minimum(saturation, np.float32(1.0) - MIN_DRAINABLE_SATURATION).astype(
+        np.float32
+    )
+
+
+@njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
+def set_specific_retention(
+    water_content_residual_m: ArrayFloat32,
+    water_content_saturated_m: ArrayFloat32,
+    water_content_field_capacity_m: ArrayFloat32,
+    soil_layer_height_m: ArrayFloat32,
+    bubbling_pressure_m_positive: ArrayFloat32,
+    lambda_: ArrayFloat32,
+    water_content_specific_retention_m: ArrayFloat32,
+) -> None:
+    """Specific retention of the soil: the water left when a saturated zone drains.
+
+    The hillslope store (see set_hillslope_store) holds the water that a saturated
+    zone in the soil can release: its specific yield, the pore space between
+    saturation and the specific retention. Above a shallow water table the soil
+    cannot drain fully, so the specific retention is the water content in
+    equilibrium with a water table at the base of the soil. It follows from the
+    retention curve of the flow solver (Brooks-Corey) at the suction of the mean
+    height above the base, half the soil thickness:
+
+        S_retention = (psi_b / (D / 2))^lambda
+
+    There is no free parameter. A thin soil keeps more of its water against
+    gravity and has a smaller specific yield, so its saturated zone rises faster.
+    This is not field capacity (the water content at which drainage has become
+    negligible, the upper limit of the water held for plants): water between the two
+    is held under tension and leaves by slow vertical drainage and plant uptake, not
+    through a saturated zone. The specific retention is never below field capacity.
+
+    Args:
+        water_content_residual_m: Residual water content per layer (m).
+        water_content_saturated_m: Water content at saturation per layer (m).
+        water_content_field_capacity_m: Water content at field capacity per layer (m).
+        soil_layer_height_m: Thickness per layer (m).
+        bubbling_pressure_m_positive: Bubbling pressure per layer (m).
+        lambda_: Pore size distribution index per layer (-).
+        water_content_specific_retention_m: Output: specific retention per layer (m).
+    """
+    n_layers: int = soil_layer_height_m.shape[0]
+    soil_thickness_m: np.float32 = np.float32(0.0)
+    for layer in range(n_layers):
+        soil_thickness_m += soil_layer_height_m[layer]
+    drainage_suction_m: np.float32 = np.float32(0.5) * soil_thickness_m
+    for layer in range(n_layers):
+        saturation_retained: np.float32 = min(
+            (bubbling_pressure_m_positive[layer] / drainage_suction_m)
+            ** lambda_[layer],
+            np.float32(1.0) - MIN_DRAINABLE_SATURATION,
+        )
+        water_content_specific_retention_m[layer] = max(
+            water_content_residual_m[layer]
+            + saturation_retained
+            * (water_content_saturated_m[layer] - water_content_residual_m[layer]),
+            water_content_field_capacity_m[layer],
+        )
 
 
 def clip_brakensiek(
