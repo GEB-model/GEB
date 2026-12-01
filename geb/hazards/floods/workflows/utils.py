@@ -866,13 +866,12 @@ def aligned_union_axis(
     reference_start: float = float(axes[0][0])
     offsets: list[int] = []
     for axis in axes:
-        if axis.size >= 2 and not np.allclose(
-            np.diff(axis), step, rtol=0, atol=tolerance
-        ):
-            return None
         offset: float = (float(axis[0]) - reference_start) / step
         rounded_offset: int = round(offset)
-        if abs(offset - rounded_offset) * abs(step) > tolerance:
+        expected_axis: np.ndarray = (
+            reference_start + (rounded_offset + np.arange(axis.size)) * step
+        )
+        if not np.allclose(axis, expected_axis, rtol=0, atol=tolerance):
             return None
         offsets.append(rounded_offset)
 
