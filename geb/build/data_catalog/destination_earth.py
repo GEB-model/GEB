@@ -67,6 +67,8 @@ class DestinationEarthFileSystem(HTTPFileSystem):
             The requested bytes content.
 
         Raises:
+            FileNotFoundError: If the file does not exist in the store. This is raised
+                immediately, without retries, so that zarr can treat the chunk as missing.
             aiohttp.ClientError: If maximum retry attempts are exhausted due to client/protocol errors.
             asyncio.TimeoutError: If maximum retry attempts are exhausted due to timeouts.
             ConnectionResetError: If maximum retry attempts are exhausted due to connection resets.
@@ -75,6 +77,12 @@ class DestinationEarthFileSystem(HTTPFileSystem):
         for attempt in range(N_CONNECTION_ATTEMPTS):
             try:
                 return await super()._cat_file(url, start=start, end=end, **kwargs)
+            except FileNotFoundError:
+                # A chunk that is not in the store is not a transient error. Chunks
+                # without any data (for example ERA5-Land chunks that are entirely
+                # sea) are not written, and zarr fills them with the fill value
+                # when the store reports them as missing. Retrying only costs time.
+                raise
             except (
                 aiohttp.ClientError,
                 asyncio.TimeoutError,
