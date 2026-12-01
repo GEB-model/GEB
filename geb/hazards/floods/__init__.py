@@ -930,6 +930,7 @@ class Floods(Module):
                     else None,
                     figure_root_model_location=figure_root_model_location,
                 )
+                gc.collect()
 
     def _load_discharge_for_return_periods(self, run_name: str) -> pd.DataFrame:
         """Loads the discharge used to estimate the return period hydrographs.
