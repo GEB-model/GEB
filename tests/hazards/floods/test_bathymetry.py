@@ -7,14 +7,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import xarray as xr
-from hydromt_sfincs.workflows.bathymetry import burn_river_rect
 from shapely.geometry import LineString
 
 from geb.hazards.floods.workflows.bathymetry import (
     burn_rivers,
     calculate_river_bed_points,
-    enforce_minimum_river_width_for_connectivity,
-    skip_subgrid_tiles_without_river_bed_levels,
 )
 from tests.testconfig import output_folder
 
@@ -349,39 +346,6 @@ def test_burn_rivers(crs: int, with_obstacles: bool) -> None:
     )
 
 
-def test_subgrid_tile_without_river_bed_levels() -> None:
-    """A tile with only a sliver of river must be left unchanged instead of crashing."""
-    x_coordinates: np.ndarray = np.arange(0.5, 10.5) * 100 + 500000
-    y_coordinates: np.ndarray = np.arange(9.5, -0.5, -1.0) * 100 + 5000000
-    elevation: xr.DataArray = xr.DataArray(
-        np.full((10, 10), 10.0, dtype=np.float32),
-        coords={"y": y_coordinates, "x": x_coordinates},
-        dims=("y", "x"),
-    )
-    elevation.raster.set_crs(32631)
-    manning: xr.DataArray = elevation * 0 + 0.03
-    river_on_tile_edge: gpd.GeoDataFrame = gpd.GeoDataFrame(
-        {"rivwth": [200.0], "rivdph": [2.0], "manning": [0.03]},
-        geometry=[LineString([(500000, 4999000), (500000, 5000500)])],
-        crs=32631,
-    )
-
-    with pytest.raises(ValueError, match="Lengths of inputs do not match"):
-        burn_river_rect(da_elv=elevation, da_man=manning, gdf_riv=river_on_tile_edge)
-
-    with skip_subgrid_tiles_without_river_bed_levels():
-        burned_elevation, burned_manning = burn_river_rect(
-            da_elv=elevation, da_man=manning, gdf_riv=river_on_tile_edge
-        )
-
-    np.testing.assert_array_equal(burned_elevation.values, elevation.values)
-    np.testing.assert_array_equal(burned_manning.values, manning.values)
-
-    # the original function must be restored afterwards
-    with pytest.raises(ValueError, match="Lengths of inputs do not match"):
-        burn_river_rect(da_elv=elevation, da_man=manning, gdf_riv=river_on_tile_edge)
-
-
 def test_river_bed_points_decrease_downstream_across_rivers() -> None:
     """The bed profile is continuous and never rises downstream at a junction of rivers with different depths."""
     x = np.arange(0.5, 2000, 10.0)
@@ -414,20 +378,6 @@ def test_river_bed_points_decrease_downstream_across_rivers() -> None:
     assert (np.diff(points["rivbed"].values) <= 1e-3).all()
     assert points.geometry.x.is_unique
     assert (points["rivbed"] < elevation.values.max()).all()
-
-
-def test_minimum_river_width_ensures_connected_channel() -> None:
-    """A narrow diagonal river is widened to at least one pixel diagonal."""
-    rivers = gpd.GeoDataFrame(
-        {"width": [3.0, 100.0]},
-        geometry=[LineString([(0, 0), (1, 1)]), LineString([(0, 0), (1, 2)])],
-        crs=32631,
-    )
-    widened = enforce_minimum_river_width_for_connectivity(
-        rivers, pixel_size=30.0, is_geographic=False
-    )
-    assert widened["width"].tolist() == pytest.approx([30.0 * np.sqrt(2.0), 100.0])
-    assert rivers["width"].tolist() == [3.0, 100.0]
 
 
 def test_river_bed_points_in_area_below_sea_level() -> None:

@@ -1,11 +1,8 @@
 """Workflows for DEM processing and river burning."""
 
-from collections.abc import Generator
-from contextlib import contextmanager
-from typing import Any, Callable
+from typing import Callable
 
 import geopandas as gpd
-import hydromt_sfincs.workflows.bathymetry as hydromt_sfincs_bathymetry
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -13,117 +10,6 @@ from rasterio.features import rasterize
 from scipy.ndimage import distance_transform_edt
 from scipy.spatial import cKDTree  # ty: ignore[unresolved-import]
 from shapely.ops import transform as shapely_transform
-
-
-@contextmanager
-def skip_subgrid_tiles_without_river_bed_levels() -> Generator[None, None, None]:
-    """Makes hydromt-sfincs subgrid river burning robust for tiles without river bed levels.
-
-    When hydromt-sfincs burns rivers into a subgrid tile, the river bed level is
-    estimated from the elevation of the river banks. If a tile only contains a
-    sliver of a river (for example at the tile edge), no valid river bed level can
-    be derived and hydromt-sfincs crashes with
-    `ValueError: Lengths of inputs do not match`. Within this context, such tiles
-    are left unchanged (no river is burned) instead.
-
-    Notes:
-        This temporarily replaces `interp_along_line_to_grid` in the
-        hydromt-sfincs bathymetry workflow and restores it on exit.
-
-    Yields:
-        None.
-    """
-    original_interpolation: Callable[..., Any] = (
-        hydromt_sfincs_bathymetry.interp_along_line_to_grid
-    )
-
-    def interpolation_with_empty_fallback(
-        da_mask: xr.DataArray,
-        gdf_lines: gpd.GeoDataFrame,
-        gdf_zb: gpd.GeoDataFrame,
-        column_names: list[str] = ["z"],
-        **kwargs: Any,
-    ) -> Any:
-        """Interpolates along lines, returning NaN everywhere if there are no valid points.
-
-        Args:
-            da_mask: Boolean mask of the cells to interpolate.
-            gdf_lines: River center lines.
-            gdf_zb: Points with the values to interpolate.
-            column_names: Names of the columns in `gdf_zb` to interpolate.
-            **kwargs: Additional arguments passed to the original function.
-
-        Returns:
-            Dataset with one NaN-filled variable per column name if `gdf_zb` or
-            `gdf_lines` is empty, otherwise the interpolated values.
-        """
-        if gdf_zb.empty or gdf_lines.empty:
-            return xr.Dataset(
-                {
-                    name: xr.full_like(da_mask, np.nan, dtype=np.float32)
-                    for name in column_names
-                }
-            )
-        return original_interpolation(
-            da_mask=da_mask,
-            gdf_lines=gdf_lines,
-            gdf_zb=gdf_zb,
-            column_names=column_names,
-            **kwargs,
-        )
-
-    setattr(
-        hydromt_sfincs_bathymetry,
-        "interp_along_line_to_grid",
-        interpolation_with_empty_fallback,
-    )
-    try:
-        yield
-    finally:
-        setattr(
-            hydromt_sfincs_bathymetry,
-            "interp_along_line_to_grid",
-            original_interpolation,
-        )
-
-
-def enforce_minimum_river_width_for_connectivity(
-    rivers: gpd.GeoDataFrame,
-    pixel_size: float,
-    is_geographic: bool,
-) -> gpd.GeoDataFrame:
-    """Widens rivers so that the burned channel is 4-connected on the subgrid.
-
-    hydromt-sfincs burns a river into every subgrid pixel whose center lies within
-    `width / 2` of the center line. For narrow rivers that are not aligned with the
-    grid, this gives a one-pixel staircase that is only 8-connected (diagonal
-    links). SFINCS exchanges flow across cell faces only, so such a channel does
-    not convey water.
-
-    Every pixel touched by a line has its center within half a pixel diagonal of
-    that line, and the set of touched pixels is 4-connected. A minimum width of
-    one pixel diagonal therefore guarantees a 4-connected burned channel.
-
-    Args:
-        rivers: GeoDataFrame with a `width` column in meters.
-        pixel_size: Subgrid pixel size, in degrees if `is_geographic`, else in meters.
-        is_geographic: Whether the coordinate reference system of `rivers` is geographic.
-
-    Returns:
-        Copy of `rivers` with `width` raised to at least one pixel diagonal.
-    """
-    if rivers.empty:
-        return rivers
-
-    # In geographic coordinates the pixel is longest in the y-direction (a degree of
-    # latitude is longer than a degree of longitude), so use that to be conservative.
-    pixel_size_m: float = pixel_size * 111320.0 if is_geographic else pixel_size
-
-    minimum_width: float = np.sqrt(2.0) * pixel_size_m
-
-    rivers = rivers.copy()
-    rivers["width"] = np.maximum(rivers["width"], minimum_width)
-    return rivers
 
 
 def _validate_inputs(

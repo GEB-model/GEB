@@ -344,9 +344,6 @@ class Hydrology(Data, Module):
         groundwater_recharge_m += river_transmission_recharge_m
         self.pending_river_transmission_loss_m3.fill(0.0)
 
-        if self.model.config["hazards"]["floods"]["simulate"]:
-            self.model.hazard_driver.floods.save_runoff_m(overland_runoff_m)
-
         if __debug__:
             outflux_m3: np.float64 = (
                 actual_evapotranspiration_m.astype(np.float64) * self.HRU.var.cell_area
@@ -465,6 +462,9 @@ class Hydrology(Data, Module):
         )
 
         if self.model.config["hazards"]["floods"]["simulate"]:
+            # SFINCS gets all water that enters the rivers: the total runoff after
+            # runoff concentration (overland runoff, interflow and baseflow).
+            self.model.hazard_driver.floods.save_runoff_m(total_runoff_m)
             self.model.hazard_driver.floods.save_discharge(
                 discharge_m3_s_per_substep=self.routing.var.discharge_m3_s_per_substep
             )

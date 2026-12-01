@@ -25,6 +25,9 @@ from geb.hazards.floods import (
     sfincs as sfincs_module,
 )
 from geb.hazards.floods.sfincs import SFINCSRootModel
+from geb.hazards.floods.workflows.initial_water_level import (
+    calculate_initial_water_volume,
+)
 from geb.hazards.floods.workflows.utils import get_start_point
 from geb.model import GEBModel
 from geb.runner import parse_config, run_model_with_method
@@ -139,6 +142,7 @@ def build_sfincs(
             mannings=geb_model.hazard_driver.floods.mannings,
             grid_size_multiplier=10,
             subgrid=subgrid,
+            nr_subgrid_pixels=None,
             custom_rivers_to_burn=read_geom(
                 geb_model.files["geom"]["routing/custom_rivers"]
             )
@@ -716,6 +720,92 @@ def test_read(geb_model: GEBModel) -> None:
             assert getattr(sfincs_model_build.sfincs_model.config.data, key) == value
 
         sfincs_model_read.cleanup()
+
+
+@pytest.mark.skipif(IN_GITHUB_ACTIONS, reason="Too heavy for GitHub Actions.")
+# without subgrid, burn_rivers on this branch does not derive initial water levels
+@pytest.mark.parametrize("subgrid", [True])
+def test_initial_water_level(geb_model: GEBModel, subgrid: bool) -> None:
+    """Test setting initial water levels in river cells for both subgrid and non-subgrid modes.
+
+    Args:
+        geb_model: A GEB model instance with SFINCS configured.
+        subgrid: Whether to use subgrid in SFINCS.
+    """
+    with WorkingDirectory(working_directory):
+        subbasins = read_geom(geb_model.model.files["geom"]["routing/subbasins"])
+        rivers = geb_model.hydrology.routing.var.rivers
+        sfincs_model: SFINCSRootModel = build_sfincs(
+            geb_model,
+            subgrid=subgrid,
+            subbasins=subbasins,
+            name=f"test_ini_subgrid_{subgrid}",
+            rivers=rivers,
+        )
+
+        assert sfincs_model.is_subgrid is subgrid
+        assert (sfincs_model.path / "river_initial_water_level.zarr").exists()
+
+        ini: xr.DataArray = sfincs_model.river_initial_water_level
+        ini_from_disk: xr.DataArray = read_zarr(
+            sfincs_model.path / "river_initial_water_level.zarr"
+        )
+        xr.testing.assert_equal(ini, ini_from_disk)
+
+        filled_mask: np.ndarray = ini.notnull().values
+        filled_cells: int = int(filled_mask.sum())
+        assert filled_cells > 0, (
+            "Expected burned river cells to have initial water levels"
+        )
+        # All cells with initial water level must be active cells (mask == 1) and above bed elevation
+        assert np.all(sfincs_model.mask.values[filled_mask] == 1)
+        assert np.all(
+            ini.values[filled_mask] > sfincs_model.bed_elevation.values[filled_mask]
+        )
+
+        start_time: datetime = datetime(2000, 1, 1, 0)
+        end_time: datetime = datetime(2000, 1, 2, 0)
+        event = Event(
+            kind="flood",
+            name=f"test_ini_{subgrid}",
+            start_time=start_time,
+            end_time=end_time,
+            create_final_intensity_map=True,
+        )
+
+        with sfincs_model.create_simulation(event=event) as simulation:
+            assert simulation.is_subgrid is subgrid
+            ini_set = simulation.set_river_initial_water_level()
+            xr.testing.assert_equal(ini_set, ini)
+            assert (simulation.path / "sfincs.ini").exists()
+            assert simulation.total_initial_water_volume_m3 > 0.0
+            assert (
+                simulation.total_discharge_volume_m3
+                >= simulation.total_initial_water_volume_m3
+            )
+
+            calculated_volume: float = simulation.get_initial_water_volume(
+                initial_level=ini,
+            )
+            assert math.isclose(
+                calculated_volume,
+                simulation.total_initial_water_volume_m3,
+                rel_tol=1e-5,
+            )
+
+            if not simulation.is_subgrid:
+                calculated_volume_workflow: float = calculate_initial_water_volume(
+                    initial_level=ini,
+                    cell_area_coarse=simulation.sfincs_root_model.cell_area_m2,
+                    bed_elevation=simulation.bed_elevation,
+                )
+                assert math.isclose(
+                    calculated_volume_workflow,
+                    simulation.total_initial_water_volume_m3,
+                    rel_tol=1e-5,
+                )
+
+        sfincs_model.cleanup()
 
 
 @pytest.mark.skipif(IN_GITHUB_ACTIONS, reason="Too heavy for GitHub Actions.")

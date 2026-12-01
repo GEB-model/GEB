@@ -942,6 +942,7 @@ class Routing(Module):
         manning_grid: ArrayFloat32,
         floodplain_profile_widths_grid_m: TwoDArrayFloat32,
         floodplain_side_slope_grid_m_per_m: ArrayFloat32,
+        shape_exponent_grid: ArrayFloat32,
     ) -> None:
         """Update bankfull width, depth, and Manning's n on river reaches GeoDataFrame from routing grid arrays.
 
@@ -960,6 +961,9 @@ class Routing(Module):
             manning_grid: Channel Manning roughness per routing grid cell (s/m^(1/3)).
             floodplain_profile_widths_grid_m: 10-point cross-sectional top widths at fixed depth levels per routing grid cell (meters).
             floodplain_side_slope_grid_m_per_m: Valley side-slope ratio z per routing grid cell (m/m horizontal:vertical).
+            shape_exponent_grid: Power-law cross-sectional shape exponent of the channel
+                per routing grid cell (dimensionless, 0.5: parabolic), assigned as reach
+                averages to self.var.rivers['shape_exponent'].
         """
         valid_river_cell_mask: ArrayBool = self.var.river_ids != -1
         valid_reach_ids: ArrayInt32 = self.var.river_ids[valid_river_cell_mask]
@@ -979,6 +983,7 @@ class Routing(Module):
             "slope": raw_slope[valid_river_cell_mask],
             "river_width_alpha": self.var.river_width_alpha[valid_river_cell_mask],
             "river_width_beta": self.var.river_width_beta[valid_river_cell_mask],
+            "shape_exponent": shape_exponent_grid[valid_river_cell_mask],
         }
         grid_dict["floodplain_side_slope_m_per_m"] = floodplain_side_slope_grid_m_per_m[
             valid_river_cell_mask
@@ -991,6 +996,7 @@ class Routing(Module):
             "river_width_alpha",
             "river_width_beta",
             "floodplain_side_slope_m_per_m",
+            "shape_exponent",
         ]
         for k in range(NUM_FLOODPLAIN_LEVELS):
             col_k: str = f"floodplain_profile_width_{k}_m"
@@ -1186,6 +1192,7 @@ class Routing(Module):
                     "river_width_beta",
                     "return_period_2_years_daily_m3_per_s",
                     "width_is_observed",
+                    "shape_exponent",
                 ],
             ] = [
                 float(estimated_width),
@@ -1195,6 +1202,7 @@ class Routing(Module):
                 float(combined_beta),
                 float(raw_summed_q),
                 bool(is_observed),
+                shape_exponent,
             ]
 
     @property
@@ -1557,6 +1565,7 @@ class Routing(Module):
             manning_grid=self.grid.var.river_mannings,
             floodplain_profile_widths_grid_m=self.floodplain_profile_widths_m,
             floodplain_side_slope_grid_m_per_m=self.floodplain_side_slope_m_per_m,
+            shape_exponent_grid=self.shape_exponent,
         )
 
         bankfull_river_elev: ArrayFloat32 = self.grid.load2d(
@@ -2613,6 +2622,7 @@ class Routing(Module):
                 manning_grid=self.grid.var.river_mannings,
                 floodplain_profile_widths_grid_m=self.floodplain_profile_widths_m,
                 floodplain_side_slope_grid_m_per_m=self.floodplain_side_slope_m_per_m,
+                shape_exponent_grid=self.shape_exponent,
             )
 
         for basin_id in range(len(self.retention_basin_data)):

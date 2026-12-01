@@ -42,7 +42,7 @@ if Path("/research/BETA-IVM-HPC/GEB").exists():
 
     os.environ["SFINCS_BINARY_GPU"] = os.getenv(
         "SFINCS_BINARY_GPU",
-        f"/research/BETA-IVM-HPC/GEB/sfincs/bin/sfincs-gpu-{SFINCS_VERSION}",
+        "/research/BETA-IVM-HPC/GEB/sfincs/bin/sfincs-gpu-optimised",
     )
     os.environ["SFINCS_CONTAINER"] = os.getenv(
         "SFINCS_CONTAINER",
