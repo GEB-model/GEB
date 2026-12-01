@@ -2738,7 +2738,17 @@ class Agents(BuildModelBase):
             protection_standards["flopros_standard"].isna()
         ]
         if len(missing_comids) > 0:
-            raise ValueError(
+            # Set the protection standard of subbasins without FLOPROS data to the mode of the protection standards of the other subbasins in the same model region
+            mode_protection_standard: float = (
+                protection_standards["flopros_standard"].mode().values[0]
+            )
+    
+            for comid in missing_comids:
+                protection_standards.loc[comid, "flopros_standard"] = (
+                    mode_protection_standard
+                )
+    
+            self.logger.warning(
                 f"{len(missing_comids)} river subbasins do not intersect any FLOPROS "
                 f"polygon with a protection standard (e.g. COMIDs {list(missing_comids[:10])}). "
                 "FLOPROS data is unavailable for (part of) this region."
