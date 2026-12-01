@@ -799,9 +799,6 @@ class Floods(Module):
                         offset=coastal_offset,
                         sea_level_rise=sea_level_rise,
                         year=representative_year,
-                        simulation_root=self.get_simulations_root(
-                            sfincs_coastal_root_model
-                        ),
                     )
                     self._run_and_spill_max_flood_depth(
                         sfincs_coastal_simulation,
