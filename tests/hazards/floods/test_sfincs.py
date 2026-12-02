@@ -172,7 +172,8 @@ def build_sfincs(
         else:
             assert (sfincs_model.path / "sfincs.dep").exists()
 
-        return sfincs_model
+    # exiting the context releases the model from memory, so read it back from disk
+    return sfincs_model.read()
 
 
 def create_sfincs_models(
