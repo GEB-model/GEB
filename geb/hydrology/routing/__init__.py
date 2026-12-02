@@ -2522,9 +2522,12 @@ class Routing(Module):
 
             # add the discharge of the current run reported so far (including the history
             # restored from a checkpoint when the run was continued from one)
+            # no reporter exists when this is called from GEBModel.estimate_return_periods
+            # (initialized with create_reporter=False), so there is no discharge in memory
             sample_key: str = f"river_outflow_hourly_m3_per_s_{active_rivers.index[0]}"
             if (
-                self.variables_to_report is not None
+                getattr(self.model, "reporter", None) is not None
+                and self.variables_to_report is not None
                 and sample_key in self.variables_to_report
                 and self.variables_to_report[sample_key].get("_var_index", 0) > 0
             ):
