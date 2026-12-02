@@ -135,6 +135,10 @@ class FloodsConfig(BaseModel):
     write_figures: bool = Field(
         ..., description="Whether to generate and save diagnostic figures."
     )
+    representative_year: int | None = Field(
+        ...,
+        description="Year used for sea level rise adjustments of coastal return period flood maps. null: use the current model year.",
+    )
     return_periods: list[int] = Field(
         ...,
         description="Return periods for flood maps.",
