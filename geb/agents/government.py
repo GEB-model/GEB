@@ -41,6 +41,10 @@ class Government(AgentBaseClass):
         self.config = self.model.config["agents"]["government"]
         self.ratio_farmers_to_provide_subsidies_per_year = 0.05
         self._dike_investment_costs_USD = 0.0
+        self._dike_investment_costs_USD_discounted = 0.0
+        self._dike_investment_costs_USD_subbasins: dict[int, float] = {}
+        self._dike_investment_costs_USD_subbasins_discounted: dict[int, float] = {}
+
         # Year in which to start modeling adaptation behaviour
         self.start_adaptation_year = self.model.config["agents"][
             "start_adaptation_year"
@@ -687,8 +691,27 @@ class Government(AgentBaseClass):
                 )
             )
 
+            hh_config = self.model.config["agents"]["households"]
+            discount_rate = hh_config.get("discount_rate", 0.03)
+            base_year = hh_config.get("start_simulation_year", 2020)
+            elapsed_years = max(self.model.current_time.year - base_year, 0)
+            discount_factor = 1.0 / ((1.0 + discount_rate) ** elapsed_years)
+
             if self.subbasin_status.get(subbasin) == "adapted":
                 self._dike_investment_costs_USD += maintenance_cost_per_year
+                self._dike_investment_costs_USD_discounted += (
+                    maintenance_cost_per_year * discount_factor
+                )
+                self._dike_investment_costs_USD_subbasins[subbasin] = (
+                    self._dike_investment_costs_USD_subbasins.get(subbasin, 0.0)
+                    + maintenance_cost_per_year
+                )
+                self._dike_investment_costs_USD_subbasins_discounted[subbasin] = (
+                    self._dike_investment_costs_USD_subbasins_discounted.get(
+                        subbasin, 0.0
+                    )
+                    + maintenance_cost_per_year * discount_factor
+                )
 
             if not self.positive_npv_subbasins[subbasin]:
                 continue
@@ -725,6 +748,19 @@ class Government(AgentBaseClass):
                     altered_fps,
                 )
                 self._dike_investment_costs_USD += total_cost
+                self._dike_investment_costs_USD_discounted += (
+                    total_cost * discount_factor
+                )
+                self._dike_investment_costs_USD_subbasins[subbasin] = (
+                    self._dike_investment_costs_USD_subbasins.get(subbasin, 0.0)
+                    + total_cost
+                )
+                self._dike_investment_costs_USD_subbasins_discounted[subbasin] = (
+                    self._dike_investment_costs_USD_subbasins_discounted.get(
+                        subbasin, 0.0
+                    )
+                    + total_cost * discount_factor
+                )
                 self.subbasin_status[subbasin] = "adapted"
             else:
                 self.positive_npv_subbasins[subbasin] = False
@@ -914,9 +950,60 @@ class Government(AgentBaseClass):
 
     @property
     def dike_investment_costs_USD(self) -> float:
-        """Get the total dike investment costs in USD.
+        """Get cumulative undiscounted total dike investment and maintenance costs in USD.
 
         Returns:
-            Total dike investment costs in USD.
+            Cumulative undiscounted total dike costs in USD.
         """
-        return self._dike_investment_costs_USD
+        return np.float64(self._dike_investment_costs_USD)
+
+    @property
+    def dike_investment_costs_USD_discounted(self) -> float:
+        """Get cumulative discounted total dike investment and maintenance costs in USD.
+
+        Returns:
+            Cumulative discounted total dike costs in USD.
+        """
+        return np.float64(self._dike_investment_costs_USD_discounted)
+
+    @property
+    def dike_investment_costs_subbasins(self) -> pd.DataFrame:
+        """Get cumulative undiscounted dike costs per subbasin as a DataFrame.
+
+        Returns:
+            DataFrame with columns COMID and dike_investment_costs_USD.
+        """
+        comids = sorted(
+            set(self.flood_protection_standard_subbasins.keys())
+            | set(self._dike_investment_costs_USD_subbasins.keys())
+        )
+        return pd.DataFrame(
+            {
+                "COMID": comids,
+                "dike_investment_costs_USD": [
+                    self._dike_investment_costs_USD_subbasins.get(c, 0.0)
+                    for c in comids
+                ],
+            }
+        )
+
+    @property
+    def dike_investment_costs_subbasins_discounted(self) -> pd.DataFrame:
+        """Get cumulative discounted dike costs per subbasin as a DataFrame.
+
+        Returns:
+            DataFrame with columns COMID and dike_investment_costs_USD_discounted.
+        """
+        comids = sorted(
+            set(self.flood_protection_standard_subbasins.keys())
+            | set(self._dike_investment_costs_USD_subbasins_discounted.keys())
+        )
+        return pd.DataFrame(
+            {
+                "COMID": comids,
+                "dike_investment_costs_USD_discounted": [
+                    self._dike_investment_costs_USD_subbasins_discounted.get(c, 0.0)
+                    for c in comids
+                ],
+            }
+        )

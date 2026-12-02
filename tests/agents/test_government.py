@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -99,6 +100,15 @@ class _DummyGovernment:
         self.model = SimpleNamespace(
             agents=self.agents,
             logger=logging.getLogger("test_cba"),
+            current_time=datetime(2020, 1, 1),
+            config={
+                "agents": {
+                    "households": {
+                        "discount_rate": 0.03,
+                        "start_simulation_year": 2020,
+                    }
+                }
+            },
         )
         self.config: dict[str, Any] = {
             "adaptation": {
@@ -107,6 +117,9 @@ class _DummyGovernment:
             }
         }
         self._dike_investment_costs_USD = 0.0
+        self._dike_investment_costs_USD_discounted = 0.0
+        self._dike_investment_costs_USD_subbasins: dict[int, float] = {}
+        self._dike_investment_costs_USD_subbasins_discounted: dict[int, float] = {}
         self.flood_protection_standard_subbasins = (
             flood_risk_module.flood_protection_standard_subbasins
         )
@@ -224,3 +237,69 @@ def test_cost_benefit_adaptation_coastal_dike_cost_is_single_sided() -> None:
     # 2 segments * 100 m * 1.0 m height * 100 USD/m * 1 side = 20,000 USD (NOT 40,000 USD)
     assert fps_by_subbasin[101] == 50
     assert gov._dike_investment_costs_USD == pytest.approx(20_000.0)
+
+
+def test_cost_benefit_adaptation_tracks_undiscounted_and_discounted_subbasin_costs() -> (
+    None
+):
+    """Verify cumulative undiscounted and discounted dike costs per subbasin and in total."""
+    return_periods = np.array([10, 50, 100], dtype=np.int64)
+
+    households = SimpleNamespace(
+        return_periods=return_periods,
+        comid_of_household=np.array([101, 101, 202], dtype=np.int64),
+        var=SimpleNamespace(adapted=SimpleNamespace(data=np.array([0, 0, 0]))),
+    )
+
+    damages_do_not_adapt = np.array(
+        [
+            [50_000.0, 50_000.0, 100.0],  # RP = 10
+            [80_000.0, 80_000.0, 200.0],  # RP = 50
+            [100_000.0, 100_000.0, 300.0],  # RP = 100
+        ],
+        dtype=np.float64,
+    )
+    damages_adapt = damages_do_not_adapt * 0.5
+    fps_by_subbasin = {101: 10, 202: 10}
+
+    riverine_heights = {
+        10: {101: np.array([1.0, 1.0]), 202: np.array([1.0, 1.0])},
+        50: {101: np.array([2.0, 2.0]), 202: np.array([2.0, 2.0])},
+        100: {101: np.array([3.0, 3.0]), 202: np.array([3.0, 3.0])},
+    }
+
+    frm = _DummyFloodRiskModule(
+        households=households,
+        damages_do_not_adapt=damages_do_not_adapt,
+        damages_adapt=damages_adapt,
+        fps_by_subbasin=fps_by_subbasin,
+        riverine_heights=riverine_heights,
+    )
+    gov = _DummyGovernment(flood_risk_module=frm, households=households)
+
+    # Year 2020 (elapsed_years = 0): subbasin 101 upgrades 10 -> 50 (cost = 40,000 USD)
+    gov._cost_benefit_adaptation()
+    assert gov._dike_investment_costs_USD_subbasins == {101: pytest.approx(40_000.0)}
+    assert gov._dike_investment_costs_USD_subbasins_discounted == {
+        101: pytest.approx(40_000.0)
+    }
+    assert 202 not in gov._dike_investment_costs_USD_subbasins
+
+    # Year 2025 (elapsed_years = 5): subbasin 101 incurs maintenance (400 USD) + upgrades 50 -> 100 (40,000 USD)
+    gov.model.current_time = datetime(2025, 1, 1)
+    gov._cost_benefit_adaptation()
+
+    discount_2025 = 1.0 / (1.03**5)
+    expected_undiscounted_101 = 40_000.0 + 40_400.0
+    expected_discounted_101 = 40_000.0 + 40_400.0 * discount_2025
+
+    assert gov._dike_investment_costs_USD == pytest.approx(expected_undiscounted_101)
+    assert gov._dike_investment_costs_USD_discounted == pytest.approx(
+        expected_discounted_101
+    )
+    assert gov._dike_investment_costs_USD_subbasins[101] == pytest.approx(
+        expected_undiscounted_101
+    )
+    assert gov._dike_investment_costs_USD_subbasins_discounted[101] == pytest.approx(
+        expected_discounted_101
+    )

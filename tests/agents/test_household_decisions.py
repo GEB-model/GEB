@@ -485,22 +485,62 @@ def test_update_monetary_variables_requires_climrisk_config() -> None:
         households.update_monetary_variables_to_ssp()
 
 
-def test_total_investment_costs_uses_configured_loan_rate_and_duration() -> None:
-    """Verify total_investment_costs uses config loan_rate and loan_duration instead of hardcoded defaults."""
+def test_household_investment_costs_and_discounted_ead() -> None:
+    """Verify per-household undiscounted and discounted investment costs and cumulative discounted EAD."""
     households = Households.__new__(Households)
     households.config = {
         "loan_rate": 0.065,
+        "discount_rate": 0.03,
         "loan_duration": 20,
+        "start_simulation_year": 2020,
     }
+    households.model = SimpleNamespace(current_time=datetime(2020, 1, 1))
     households.var = SimpleNamespace(
+        locations=np.zeros((3, 2)),
+        factor_change=1.0,
         adaptation_costs=np.array([100.0, 200.0, 300.0], dtype=np.float32),
         time_adapted=np.array([1, 2, 1], dtype=np.int32),
     )
 
-    total = households.total_investment_costs
-    # Only households with time_adapted == 1 (100 + 300 = 400) are included
-    expected = 400.0 * (1.065**20)
-    assert total == pytest.approx(expected)
+    # Year 2020 (elapsed_years = 0): households 0 and 2 newly adapted; undiscounted == discounted
+    expected_2020 = np.array(
+        [100.0 * (1.065**20), 0.0, 300.0 * (1.065**20)], dtype=np.float32
+    )
+    np.testing.assert_allclose(households.total_investment_costs, expected_2020)
+    np.testing.assert_allclose(
+        households.total_investment_costs_discounted, expected_2020
+    )
+
+    # Calling again in the same year must be idempotent (no double-counting)
+    np.testing.assert_allclose(households.total_investment_costs, expected_2020)
+
+    # Advance to year 2025 (elapsed_years = 5) with GDP factor_change = 1.2 and household 1 newly adapting
+    households.model.current_time = datetime(2025, 1, 1)
+    households.var.factor_change = 1.2
+    households.var.time_adapted = np.array([6, 1, 6], dtype=np.int32)
+
+    discount_2025 = 1.0 / (1.03**5)
+    added_2025_undiscounted = np.array(
+        [0.0, (200.0 * 1.2) * (1.065**20), 0.0], dtype=np.float32
+    )
+    expected_2025_undiscounted = expected_2020 + added_2025_undiscounted
+    expected_2025_discounted = expected_2020 + added_2025_undiscounted * discount_2025
+
+    np.testing.assert_allclose(
+        households.total_investment_costs, expected_2025_undiscounted
+    )
+    np.testing.assert_allclose(
+        households.total_investment_costs_discounted, expected_2025_discounted
+    )
+
+    # Verify cumulative discounted EAD property
+    households._cumulative_ead_discounted = np.array(
+        [1_500.0, 2_500.0, 500.0], dtype=np.float64
+    )
+    np.testing.assert_allclose(
+        households.ead_usd_per_year_discounted,
+        np.array([1_500.0, 2_500.0, 500.0], dtype=np.float32),
+    )
 
 
 def test_decide_household_strategy_passes_separate_discount_and_loan_parameters() -> (
@@ -508,6 +548,17 @@ def test_decide_household_strategy_passes_separate_discount_and_loan_parameters(
 ):
     """Verify decide_household_strategy passes discount_rate, loan_duration, and decision_horizon from config."""
     recorded_calls: dict[str, dict[str, Any]] = {}
+
+    class _ArrayHolder:
+        def __init__(self, arr: np.ndarray) -> None:
+            self.data = arr
+
+        def __getitem__(self, key: Any) -> Any:
+            return self.data[key]
+
+        def __setitem__(self, key: Any, value: Any) -> None:
+            self.data[key] = value
+
 
     class _RecordingDecisionModule:
         def calcEU_adapt_flood(self, **kwargs: Any) -> np.ndarray:
@@ -546,6 +597,7 @@ def test_decide_household_strategy_passes_separate_discount_and_loan_parameters(
         "discount_rate": 0.03,
         "loan_duration": 20,
         "decision_horizon": 15,
+        "start_simulation_year": 2020,
     }
     households.start_adaptation_year = 2020
     households.return_periods = np.array([10, 50], dtype=np.int64)
@@ -577,20 +629,14 @@ def test_decide_household_strategy_passes_separate_discount_and_loan_parameters(
         wealth=SimpleNamespace(data=np.array([10_000.0, 20_000.0])),
         income=SimpleNamespace(data=np.array([5_000.0, 10_000.0])),
         risk_perception=SimpleNamespace(data=np.array([0.5, 0.5])),
-        adaptation_costs=SimpleNamespace(data=np.array([200.0, 200.0])),
+        adaptation_costs=_ArrayHolder(np.array([200.0, 200.0])),
         time_adapted=np.array([0, 0], dtype=np.int32),
         adapted=np.array([0, 0], dtype=np.int8),
         relocated=np.zeros(2, dtype=np.int8),
         adaptation_cost_scaler=1.0,
-        ead_usd_per_year=np.zeros(2),
+        ead_usd_per_year=_ArrayHolder(np.zeros(2)),
     )
 
-    households.sample_buildings_for_relocation = lambda **kwargs: (
-        np.zeros((2, 10), dtype=np.int64),
-        np.full((2, 10), 5000.0),
-        np.full((2, 10), 5000.0),
-        np.full((2, 10), 1000.0),
-    )
     households.update_risk_perceptions = lambda: None
     households.sample_buildings_for_relocation = lambda **kwargs: (
         np.zeros((2, 10), dtype=np.int64),
@@ -604,13 +650,10 @@ def test_decide_household_strategy_passes_separate_discount_and_loan_parameters(
 
     households.decide_household_strategy()
 
-    # Discount rate (0.03) must be passed as `r` rather than loan_rate (0.065)
     assert recorded_calls["adapt"]["r"] == pytest.approx(0.03)
     assert recorded_calls["adapt"]["loan_duration"] == 20
     assert recorded_calls["adapt"]["T"] == 15
-
     assert recorded_calls["do_nothing"]["r"] == pytest.approx(0.03)
     assert recorded_calls["do_nothing"]["T"] == 15
-
     assert recorded_calls["relocate"]["r"] == pytest.approx(0.03)
     assert recorded_calls["relocate"]["T"] == 15

@@ -1225,12 +1225,24 @@ class Households(AgentBaseClass):
 
         # update column in buildings
         self.update_building_adaptation_status(household_adapting)
-
+        self._update_investment_costs()
         # print percentage of households that adapted
         self.model.logger.info(f"N households that adapted: {len(household_adapting)}")
         self.var.ead_usd_per_year[:] = self.flood_risk_module.calculate_ead(
             damages_do_not_adapt, damages_adapt, self.var.adapted.data
         ).astype(np.float32)
+        discount_rate = self.config["discount_rate"]
+        base_year = self.config.get("start_simulation_year", 2020)
+        elapsed_years = max(self.model.current_time.year - base_year, 0)
+        discount_factor = 1.0 / ((1.0 + discount_rate) ** elapsed_years)
+        if (
+            not hasattr(self, "_cumulative_ead_discounted")
+            or self._cumulative_ead_discounted.shape[0] != self.n
+        ):
+            self._cumulative_ead_discounted = np.zeros(self.n, dtype=np.float64)
+        self._cumulative_ead_discounted += (
+            self.var.ead_usd_per_year.data * discount_factor
+        )
 
         # process relocation decisions
         self.move_households_to_new_buildings(
@@ -1846,20 +1858,69 @@ class Households(AgentBaseClass):
         )[0]
         return households_exposed_to_flooding
 
-    @property
-    def total_investment_costs(self) -> np.ndarray:
-        """Get the investment costs for each household.
+    def _update_investment_costs(self) -> None:
+        """Accumulate per-household undiscounted and discounted dry-floodproofing costs."""
+        current_year = self.model.current_time.year
+        if (
+            not hasattr(self, "_investment_costs_per_household")
+            or self._investment_costs_per_household.shape[0] != self.n
+        ):
+            self._investment_costs_per_household = np.zeros(self.n, dtype=np.float64)
+            self._investment_costs_per_household_discounted = np.zeros(
+                self.n, dtype=np.float64
+            )
+            self._last_investment_cost_year: int | None = None
 
-        Returns:
-            Array of investment costs for each household.
-        """
-        if not hasattr(self, "_total_investment_costs"):
-            self._total_investment_costs = 0
-        investment_costs = self.var.adaptation_costs[self.var.time_adapted == 1].sum()
-        # calculate the investment costs plus interest over the loan duration (20 years)
+        if self._last_investment_cost_year == current_year:
+            return
+
+        gdp_factor = float(getattr(self.var, "factor_change", 1.0))
         loan_duration = self.config["loan_duration"]
         interest_rate = self.config["loan_rate"]
-        self._total_investment_costs += (
-            investment_costs * (1 + interest_rate) ** loan_duration
+        discount_rate = self.config["discount_rate"]
+        base_year = self.config.get("start_simulation_year", 2020)
+        elapsed_years = max(current_year - base_year, 0)
+        discount_factor = 1.0 / ((1.0 + discount_rate) ** elapsed_years)
+
+        newly_adapted = self.var.time_adapted == 1
+        cohort_undiscounted = (
+            self.var.adaptation_costs[newly_adapted]
+            * gdp_factor
+            * ((1.0 + interest_rate) ** loan_duration)
         )
-        return self._total_investment_costs
+        self._investment_costs_per_household[newly_adapted] += cohort_undiscounted
+        self._investment_costs_per_household_discounted[newly_adapted] += (
+            cohort_undiscounted * discount_factor
+        )
+        self._last_investment_cost_year = current_year
+
+    @property
+    def total_investment_costs(self) -> np.ndarray:
+        """Get cumulative undiscounted dry-floodproofing investment costs per household.
+
+        Returns:
+            1D array of cumulative undiscounted investment costs per household.
+        """
+        self._update_investment_costs()
+        return self._investment_costs_per_household.astype(np.float32)
+
+    @property
+    def total_investment_costs_discounted(self) -> np.ndarray:
+        """Get cumulative discounted dry-floodproofing investment costs per household.
+
+        Returns:
+            1D array of cumulative discounted investment costs per household.
+        """
+        self._update_investment_costs()
+        return self._investment_costs_per_household_discounted.astype(np.float32)
+
+    @property
+    def ead_usd_per_year_discounted(self) -> np.ndarray:
+        """Get cumulative discounted expected annual damages (PV of EAD) per household.
+
+        Returns:
+            1D array of cumulative discounted expected annual damages per household.
+        """
+        if not hasattr(self, "_cumulative_ead_discounted"):
+            return np.zeros(self.n, dtype=np.float32)
+        return self._cumulative_ead_discounted.astype(np.float32)
