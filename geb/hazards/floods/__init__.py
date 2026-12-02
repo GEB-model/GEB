@@ -788,6 +788,11 @@ class Floods(Module):
                 continue
             return_periods_to_simulate.append(return_period)
 
+        if not return_periods_to_simulate:
+            if coastal:
+                sfincs_coastal_root_model.close()
+            return
+
         representative_year = self.config["representative_year"]
         if representative_year is None:
             representative_year = self.model.current_time.year
