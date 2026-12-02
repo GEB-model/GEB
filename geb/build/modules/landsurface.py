@@ -246,6 +246,9 @@ class LandSurface(BuildModelBase):
                         DEM_raster <= DEM["zmax"], DEM["zmax"]
                     )
             else:
+                self.logger.info(
+                    f"DEM name '{DEM['name']}' is not supported by default. Attempting to load custom DEM from path."
+                )
                 # custom DEMs must have a path
                 if "path" not in DEM:
                     raise ValueError(
