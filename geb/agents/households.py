@@ -485,8 +485,8 @@ class Households(AgentBaseClass):
             * self.var.adaptation_cost_scaler,  # Scaling to local costs
             np.float32,
         )
-        r_loan = 0.03  # interest rate
-        loan_duration = 20  # years
+        r_loan = self.config["loan_rate"]  # interest rate
+        loan_duration = self.config["loan_duration"]  # years
         annual_adaptation_costs = adaptation_costs * (
             r_loan * (1 + r_loan) ** loan_duration / ((1 + r_loan) ** loan_duration - 1)
         )
@@ -1121,10 +1121,10 @@ class Households(AgentBaseClass):
                 adaptation_costs=self.var.adaptation_costs.data
                 * GDP_i_t,  # scaled by change in gdp from base to current year
                 time_adapted=self.var.time_adapted.data,
-                loan_duration=20,
+                loan_duration=self.config["loan_duration"],
                 p_floods=1 / self.return_periods,
-                T=15,
-                r=self.config["loan_rate"],  # loan rate
+                T=self.config["decision_horizon"],
+                r=self.config["discount_rate"],  # time discount rate
                 sigma=1,
                 GDP_i_t=GDP_i_t,  # scaled by change in gdp from base to current year
             )
@@ -1142,8 +1142,8 @@ class Households(AgentBaseClass):
             expected_damages=damages_do_not_adapt,
             adapted=self.var.adapted.data,
             p_floods=1 / self.return_periods,
-            T=15,
-            r=self.config["loan_rate"],  # loan rate
+            T=self.config["decision_horizon"],
+            r=self.config["discount_rate"],  # time discount rate
             sigma=1,
             GDP_i_t=GDP_i_t,  # scaled by change in gdp from base to current year
         )
@@ -1174,8 +1174,8 @@ class Households(AgentBaseClass):
                 # Relocation costs are not affected by climate damages
                 * GDP_i_t  # scaled by change in gdp from base to current year
                 * self.var.adaptation_cost_scaler,  # Scaling to local costs
-                T=15,
-                r=self.config["loan_rate"],  # loan rate
+                T=self.config["decision_horizon"],
+                r=self.config["discount_rate"],  # time discount rate
                 sigma=1,
                 GDP_i_t=GDP_i_t,  # scaled by change in gdp from base to current year
             )
@@ -1857,8 +1857,8 @@ class Households(AgentBaseClass):
             self._total_investment_costs = 0
         investment_costs = self.var.adaptation_costs[self.var.time_adapted == 1].sum()
         # calculate the investment costs plus interest over the loan duration (20 years)
-        loan_duration = 20
-        interest_rate = 0.03
+        loan_duration = self.config["loan_duration"]
+        interest_rate = self.config["loan_rate"]
         self._total_investment_costs += (
             investment_costs * (1 + interest_rate) ** loan_duration
         )

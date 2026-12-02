@@ -146,6 +146,9 @@ agents:
     adaptation_cost_scaler: 1
     ammenity_value_scaling_factor: 0.254820579
     loan_rate: 0.03
+    discount_rate: 0.03
+    loan_duration: 16
+    decision_horizon: 15
     climrisk_socioeconomic_scenarios:
       project_values: false
       country_wide: false

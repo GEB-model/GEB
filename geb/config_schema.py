@@ -778,7 +778,22 @@ class HouseholdsConfig(BaseModel):
     loan_rate: float = Field(
         0.03,
         ge=0.0,
-        description="Household loan rate [1/100].",
+        description="Annual household loan interest rate for financing adaptation measures.",
+    )
+    discount_rate: float = Field(
+        0.03,
+        ge=0.0,
+        description="Annual subjective time discount rate used in household expected utility calculations.",
+    )
+    loan_duration: int = Field(
+        16,
+        gt=0,
+        description="Loan repayment duration in years for household adaptation investments.",
+    )
+    decision_horizon: int = Field(
+        15,
+        gt=0,
+        description="Time horizon in years over which households discount expected utility.",
     )
     adapt_to_actual_floods: bool = Field(
         ...,

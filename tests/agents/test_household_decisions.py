@@ -483,3 +483,134 @@ def test_update_monetary_variables_requires_climrisk_config() -> None:
         match="agents.households.climrisk_socioeconomic_scenarios.country_wide",
     ):
         households.update_monetary_variables_to_ssp()
+
+
+def test_total_investment_costs_uses_configured_loan_rate_and_duration() -> None:
+    """Verify total_investment_costs uses config loan_rate and loan_duration instead of hardcoded defaults."""
+    households = Households.__new__(Households)
+    households.config = {
+        "loan_rate": 0.065,
+        "loan_duration": 20,
+    }
+    households.var = SimpleNamespace(
+        adaptation_costs=np.array([100.0, 200.0, 300.0], dtype=np.float32),
+        time_adapted=np.array([1, 2, 1], dtype=np.int32),
+    )
+
+    total = households.total_investment_costs
+    # Only households with time_adapted == 1 (100 + 300 = 400) are included
+    expected = 400.0 * (1.065**20)
+    assert total == pytest.approx(expected)
+
+
+def test_decide_household_strategy_passes_separate_discount_and_loan_parameters() -> (
+    None
+):
+    """Verify decide_household_strategy passes discount_rate, loan_duration, and decision_horizon from config."""
+    recorded_calls: dict[str, dict[str, Any]] = {}
+
+    class _RecordingDecisionModule:
+        def calcEU_adapt_flood(self, **kwargs: Any) -> np.ndarray:
+            recorded_calls["adapt"] = kwargs
+            return np.array([-10.0, -5.0], dtype=np.float32)
+
+        def calcEU_do_nothing_flood(self, **kwargs: Any) -> np.ndarray:
+            recorded_calls["do_nothing"] = kwargs
+            return np.array([-4.0, -6.0], dtype=np.float32)
+
+        def calcEU_relocate(self, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
+            recorded_calls["relocate"] = kwargs
+            n = kwargs["n_agents"]
+            return np.zeros(n, dtype=np.int64), np.full(n, -20.0, dtype=np.float32)
+
+    class _TestHouseholds(Households):
+        @property
+        def household_distance_to_coastline_m(self) -> np.ndarray:
+            return np.array([500.0, 1000.0])
+
+        @property
+        def household_distance_to_river_m(self) -> np.ndarray:
+            return np.array([100.0, 200.0])
+
+        @property
+        def households_exposed_to_flooding(self) -> np.ndarray:
+            return np.array([0, 1], dtype=np.int64)
+
+    households = _TestHouseholds.__new__(_TestHouseholds)
+    households.config = {
+        "adapt": True,
+        "dry_floodproofing": True,
+        "relocate": True,
+        "intention_behavior_gap": 0.0,
+        "loan_rate": 0.065,
+        "discount_rate": 0.03,
+        "loan_duration": 20,
+        "decision_horizon": 15,
+    }
+    households.start_adaptation_year = 2020
+    households.return_periods = np.array([10, 50], dtype=np.int64)
+    households.decision_module = _RecordingDecisionModule()
+    dna = np.array([[1000.0, 2000.0], [3000.0, 4000.0]])
+    da = np.array([[200.0, 400.0], [600.0, 800.0]])
+    households.flood_risk_module = SimpleNamespace(
+        damages_do_not_adapt=dna,
+        damages_adapt=da,
+        calculate_building_flood_damages=lambda **kwargs: (dna, da),
+        calculate_ead=lambda *args, **kwargs: np.zeros(2),
+    )
+    households.model = SimpleNamespace(
+        current_time=datetime(2025, 1, 1),
+        logger=logging.getLogger("test"),
+        config={
+            "agents": {
+                "households": {
+                    "adapt_to_actual_floods": False,
+                    "export_building_damages": False,
+                    "export_building_damages_years": [],
+                }
+            }
+        },
+    )
+    households.var = SimpleNamespace(
+        locations=np.zeros((2, 2)),
+        factor_change=1.0,
+        wealth=SimpleNamespace(data=np.array([10_000.0, 20_000.0])),
+        income=SimpleNamespace(data=np.array([5_000.0, 10_000.0])),
+        risk_perception=SimpleNamespace(data=np.array([0.5, 0.5])),
+        adaptation_costs=SimpleNamespace(data=np.array([200.0, 200.0])),
+        time_adapted=np.array([0, 0], dtype=np.int32),
+        adapted=np.array([0, 0], dtype=np.int8),
+        relocated=np.zeros(2, dtype=np.int8),
+        adaptation_cost_scaler=1.0,
+        ead_usd_per_year=np.zeros(2),
+    )
+
+    households.sample_buildings_for_relocation = lambda **kwargs: (
+        np.zeros((2, 10), dtype=np.int64),
+        np.full((2, 10), 5000.0),
+        np.full((2, 10), 5000.0),
+        np.full((2, 10), 1000.0),
+    )
+    households.update_risk_perceptions = lambda: None
+    households.sample_buildings_for_relocation = lambda **kwargs: (
+        np.zeros((2, 10), dtype=np.int64),
+        np.full((2, 10), 5000.0),
+        np.full((2, 10), 5000.0),
+        np.full((2, 10), 1000.0),
+    )
+    households.relocate_households = lambda *args, **kwargs: None
+    households.update_building_adaptation_status = lambda *args, **kwargs: None
+    households.move_households_to_new_buildings = lambda *args, **kwargs: None
+
+    households.decide_household_strategy()
+
+    # Discount rate (0.03) must be passed as `r` rather than loan_rate (0.065)
+    assert recorded_calls["adapt"]["r"] == pytest.approx(0.03)
+    assert recorded_calls["adapt"]["loan_duration"] == 20
+    assert recorded_calls["adapt"]["T"] == 15
+
+    assert recorded_calls["do_nothing"]["r"] == pytest.approx(0.03)
+    assert recorded_calls["do_nothing"]["T"] == 15
+
+    assert recorded_calls["relocate"]["r"] == pytest.approx(0.03)
+    assert recorded_calls["relocate"]["T"] == 15
