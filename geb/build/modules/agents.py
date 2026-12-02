@@ -2713,12 +2713,11 @@ class Agents(BuildModelBase):
         (``upstream_area_km2``). Which reaches are protected is decided at run time from
         these data and the ``hydrology.routing.flood_protection`` configuration (see
         ``geb.workflows.flood_protection``).
-
-        Raises:
-            ValueError: If any river subbasin has no FLOPROS protection standard.
         """
         flopros: gpd.GeoDataFrame = self.data_catalog.fetch("flopros").read()
         subbasins: gpd.GeoDataFrame = self.geom["routing/subbasins"]
+        rivers: gpd.GeoDataFrame = self.geom["routing/rivers"]
+
         if flopros.crs != subbasins.crs:
             flopros = flopros.to_crs(subbasins.crs)
 
@@ -2734,6 +2733,8 @@ class Agents(BuildModelBase):
             .rename("flopros_standard")
             .to_frame()
         )
+        all_comids: pd.Index = subbasins.index.union(rivers.index)
+        protection_standards = protection_standards.reindex(all_comids)
         missing_comids: pd.Index = protection_standards.index[
             protection_standards["flopros_standard"].isna()
         ]
@@ -2742,12 +2743,12 @@ class Agents(BuildModelBase):
             mode_protection_standard: float = (
                 protection_standards["flopros_standard"].mode().values[0]
             )
-    
+
             for comid in missing_comids:
                 protection_standards.loc[comid, "flopros_standard"] = (
                     mode_protection_standard
                 )
-    
+
             self.logger.warning(
                 f"{len(missing_comids)} river subbasins do not intersect any FLOPROS "
                 f"polygon with a protection standard (e.g. COMIDs {list(missing_comids[:10])}). "
@@ -2859,7 +2860,7 @@ class Agents(BuildModelBase):
             protection_standards.index
         ).fillna(0.0)
         upstream_area_km2: pd.Series = (
-            self.geom["routing/rivers"]["uparea_m2"].loc[protection_standards.index]
+            self.geom["routing/rivers"]["uparea_m2"].reindex(protection_standards.index)
             / 1e6
         )
 

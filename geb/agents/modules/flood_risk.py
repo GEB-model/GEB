@@ -783,8 +783,6 @@ class FloodRiskModule:
         Returns:
             1D array of annual expected damages (USD) for each household.
         """
-        # Start with baseline (non-adapted) damages
-        # Use adapted damages for households that have adapted
         adapted_mask = adapted.astype(bool)
         if np.any(adapted_mask):
             all_damages = np.where(
@@ -793,25 +791,30 @@ class FloodRiskModule:
         else:
             all_damages = damages_do_not_adapt
 
-        # Apply higher flood protection standard if provided
+        # Integrate damages across return periods via equivalent trapezoid weights
+        probabilities = 1.0 / self.households.return_periods
+        sort_idx = np.argsort(probabilities)
+        p_sorted = probabilities[sort_idx]
+
+        weights_sorted = np.empty_like(p_sorted)
+        if p_sorted.size == 1:
+            weights_sorted[0] = 0.0
+        else:
+            weights_sorted[0] = 0.5 * (p_sorted[1] - p_sorted[0])
+            weights_sorted[1:-1] = 0.5 * (p_sorted[2:] - p_sorted[:-2])
+            weights_sorted[-1] = 0.5 * (p_sorted[-1] - p_sorted[-2])
+
+        weights = np.zeros_like(probabilities)
+        weights[sort_idx] = weights_sorted
+
         if altered_flood_protection_standard is not None:
-            # Zero out damages for return periods protected by the higher standard
             protected_mask = (
                 self.households.return_periods < altered_flood_protection_standard
             )
             if np.any(protected_mask):
-                if all_damages is damages_do_not_adapt:
-                    all_damages = damages_do_not_adapt.copy()
-                all_damages[protected_mask, :] = 0.0
+                weights = np.where(protected_mask, 0.0, weights)
 
-        # Integrate damages across return periods (exceedance probability integration)
-        probabilities = 1.0 / self.households.return_periods
-        sort_idx = np.argsort(probabilities)
-
-        # Calculate EAD via trapezoid integration
-        ead_usd_per_year = np.trapezoid(
-            y=all_damages[sort_idx, :], x=probabilities[sort_idx], axis=0
-        )
+        ead_usd_per_year = weights @ all_damages
         if update_gdl_ead:
             self.calculate_ead_per_gdl_region(ead_usd_per_year)
         return ead_usd_per_year
@@ -1243,16 +1246,28 @@ class FloodRiskModule:
         Returns:
             2D array of damages with values below the flood protection standard set to 0.
         """
-        comids = self.households.comid_of_household
+        comids = np.asarray(self.households.comid_of_household, dtype=np.int64)
+        fps_dict = self.flood_protection_standard_subbasins
 
-        household_thresholds = np.fromiter(
-            (self.flood_protection_standard_subbasins.get(int(c), -1) for c in comids),
-            dtype=float,
-            count=comids.size,
-        )
+        if fps_dict:
+            keys = np.fromiter(fps_dict.keys(), dtype=np.int64, count=len(fps_dict))
+            vals = np.fromiter(fps_dict.values(), dtype=np.float64, count=len(fps_dict))
+            order = np.argsort(keys)
+            keys_sorted = keys[order]
+            vals_sorted = vals[order]
+
+            pos = np.searchsorted(keys_sorted, comids)
+            valid = pos < keys_sorted.size
+            matched = np.zeros(comids.shape, dtype=bool)
+            matched[valid] = keys_sorted[pos[valid]] == comids[valid]
+
+            household_thresholds = np.full(comids.shape, -1.0, dtype=np.float64)
+            household_thresholds[matched] = vals_sorted[pos[matched]]
+        else:
+            household_thresholds = np.full(comids.shape, -1.0, dtype=np.float64)
 
         mask = self.households.return_periods[:, None] >= household_thresholds[None, :]
-        return damages * mask
+        return np.where(mask, damages, 0.0)
 
     @property
     def damages_do_not_adapt(self) -> np.ndarray:

@@ -1346,23 +1346,46 @@ class Households(AgentBaseClass):
         Returns:
             Tuple[np.ndarray, np.ndarray]: A tuple containing damage arrays for (unprotected buildings, flood-proofed buildings).
         """
-        # Use vectorized integer index lookup instead of repeated Series.map() calls
         hh_building_ids = agent_df["building_id_of_household"].to_numpy()
         b_ids = buildings_with_damages["id"].to_numpy()
         b_damages = buildings_with_damages["damages"].to_numpy()
         b_damages_fp = buildings_with_damages["damages_flood_proofed"].to_numpy()
 
-        # Sort building IDs once for O(N log M) binary search via searchsorted
-        sort_idx = np.argsort(b_ids)
-        b_ids_sorted = b_ids[sort_idx]
-        pos = np.searchsorted(b_ids_sorted, hh_building_ids)
-        valid = pos < b_ids_sorted.size
-        matched = np.zeros(hh_building_ids.shape, dtype=bool)
-        matched[valid] = b_ids_sorted[pos[valid]] == hh_building_ids[valid]
-
-        matched_rows = sort_idx[pos[matched]]
         damages_do_not_adapt = np.zeros(hh_building_ids.shape, dtype=b_damages.dtype)
         damages_adapt = np.zeros(hh_building_ids.shape, dtype=b_damages_fp.dtype)
+
+        if hh_building_ids.size == 0 or b_ids.size == 0:
+            return damages_do_not_adapt, damages_adapt
+
+        # Cache sorted building IDs across the 6 return-period calls
+        b_bytes = b_ids.tobytes()
+        cache = getattr(self, "_b_ids_lookup_cache", None)
+        if cache is None or cache[0] != b_bytes:
+            sort_idx = np.argsort(b_ids)
+            b_ids_sorted = b_ids[sort_idx]
+            cache = (b_bytes, sort_idx, b_ids_sorted)
+            self._b_ids_lookup_cache = cache
+        else:
+            _, sort_idx, b_ids_sorted = cache
+
+        # Cache searchsorted result when both hh_building_ids and b_ids are unchanged
+        hh_bytes = hh_building_ids.tobytes()
+        match_cache = getattr(self, "_hh_b_match_cache", None)
+        if (
+            match_cache is None
+            or match_cache[0] != hh_bytes
+            or match_cache[1] != b_bytes
+        ):
+            pos = np.searchsorted(b_ids_sorted, hh_building_ids)
+            valid = pos < b_ids_sorted.size
+            matched = np.zeros(hh_building_ids.shape, dtype=bool)
+            matched[valid] = b_ids_sorted[pos[valid]] == hh_building_ids[valid]
+            matched_rows = sort_idx[pos[matched]]
+            match_cache = (hh_bytes, b_bytes, matched, matched_rows)
+            self._hh_b_match_cache = match_cache
+        else:
+            _, _, matched, matched_rows = match_cache
+
         damages_do_not_adapt[matched] = b_damages[matched_rows]
         damages_adapt[matched] = b_damages_fp[matched_rows]
 

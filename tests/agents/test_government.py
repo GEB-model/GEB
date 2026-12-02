@@ -177,3 +177,50 @@ def test_cost_benefit_adaptation_upgrades_positive_npv_and_skips_negative_npv() 
     gov._cost_benefit_adaptation()
     assert fps_by_subbasin[101] == 100
     assert gov._dike_investment_costs_USD == pytest.approx(80_400.0)
+
+
+def test_cost_benefit_adaptation_coastal_dike_cost_is_single_sided() -> None:
+    """Verify coastal dike investment cost is single-sided (1x length, unlike double-sided river dikes)."""
+    return_periods = np.array([10, 50], dtype=np.int64)
+
+    households = SimpleNamespace(
+        return_periods=return_periods,
+        comid_of_household=np.array([101], dtype=np.int64),
+        var=SimpleNamespace(adapted=SimpleNamespace(data=np.array([0]))),
+    )
+
+    damages_do_not_adapt = np.array(
+        [
+            [50_000.0],  # RP = 10
+            [80_000.0],  # RP = 50
+        ],
+        dtype=np.float64,
+    )
+    damages_adapt = damages_do_not_adapt * 0.5
+    fps_by_subbasin = {101: 10}
+
+    # Zero riverine height difference; 2 coastal segments each raised by 1.0 m
+    riverine_heights = {
+        10: {101: np.array([1.0, 1.0])},
+        50: {101: np.array([1.0, 1.0])},
+    }
+    coastal_heights = {
+        10: {101: np.array([1.0, 1.0])},
+        50: {101: np.array([2.0, 2.0])},
+    }
+
+    frm = _DummyFloodRiskModule(
+        households=households,
+        damages_do_not_adapt=damages_do_not_adapt,
+        damages_adapt=damages_adapt,
+        fps_by_subbasin=fps_by_subbasin,
+        riverine_heights=riverine_heights,
+        coastal_heights=coastal_heights,
+    )
+    gov = _DummyGovernment(flood_risk_module=frm, households=households)
+
+    gov._cost_benefit_adaptation()
+
+    # 2 segments * 100 m * 1.0 m height * 100 USD/m * 1 side = 20,000 USD (NOT 40,000 USD)
+    assert fps_by_subbasin[101] == 50
+    assert gov._dike_investment_costs_USD == pytest.approx(20_000.0)

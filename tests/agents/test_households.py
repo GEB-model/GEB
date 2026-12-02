@@ -171,3 +171,87 @@ def test_assign_household_wealth_and_income_loads_usd_income_and_computes_wealth
     assert harness.var.wealth.data == pytest.approx(2.5 * disp_income_usd)
     assert harness.var.income.max_n == 10
     assert harness.var.wealth.max_n == 10
+
+
+def test_assign_damages_to_agents_caches_lookup_and_invalidates_on_relocation() -> None:
+    """Reuse cached household-to-building match when unchanged and refresh after relocation."""
+    harness = _DummyHouseholdsHarness.__new__(_DummyHouseholdsHarness)
+
+    agent_df = pd.DataFrame(
+        {"building_id_of_household": np.array([10, 20, 10], dtype=np.int64)}
+    )
+    buildings_rp10 = pd.DataFrame(
+        {
+            "id": np.array([10, 20], dtype=np.int64),
+            "damages": np.array([1_000.0, 2_000.0], dtype=np.float32),
+            "damages_flood_proofed": np.array([400.0, 800.0], dtype=np.float32),
+        }
+    )
+    buildings_rp50_same_order = pd.DataFrame(
+        {
+            "id": np.array([10, 20], dtype=np.int64),
+            "damages": np.array([3_000.0, 5_000.0], dtype=np.float32),
+            "damages_flood_proofed": np.array([1_200.0, 2_000.0], dtype=np.float32),
+        }
+    )
+    buildings_rp50_reordered = pd.DataFrame(
+        {
+            "id": np.array([20, 10], dtype=np.int64),
+            "damages": np.array([5_000.0, 3_000.0], dtype=np.float32),
+            "damages_flood_proofed": np.array([2_000.0, 1_200.0], dtype=np.float32),
+        }
+    )
+
+    # First call populates _hh_b_match_cache
+    dna_10, ad_10 = harness.assign_damages_to_agents(agent_df, buildings_rp10)
+    cached_tuple_first = harness._hh_b_match_cache
+    assert dna_10 == pytest.approx(
+        np.array([1_000.0, 2_000.0, 1_000.0], dtype=np.float32)
+    )
+    assert ad_10 == pytest.approx(np.array([400.0, 800.0, 400.0], dtype=np.float32))
+
+    # Second call with same building ID order reuses the exact cached tuple
+    dna_50, ad_50 = harness.assign_damages_to_agents(
+        agent_df, buildings_rp50_same_order
+    )
+    assert harness._hh_b_match_cache is cached_tuple_first
+    assert dna_50 == pytest.approx(
+        np.array([3_000.0, 5_000.0, 3_000.0], dtype=np.float32)
+    )
+    assert ad_50 == pytest.approx(
+        np.array([1_200.0, 2_000.0, 1_200.0], dtype=np.float32)
+    )
+
+    # Reordered building IDs refreshes the cache and still maps accurately
+    dna_50_reord, ad_50_reord = harness.assign_damages_to_agents(
+        agent_df, buildings_rp50_reordered
+    )
+    assert harness._hh_b_match_cache is not cached_tuple_first
+    assert dna_50_reord == pytest.approx(
+        np.array([3_000.0, 5_000.0, 3_000.0], dtype=np.float32)
+    )
+    assert ad_50_reord == pytest.approx(
+        np.array([1_200.0, 2_000.0, 1_200.0], dtype=np.float32)
+    )
+
+    # Simulate household 0 relocating from building 10 -> building 20
+    relocated_agent_df = pd.DataFrame(
+        {"building_id_of_household": np.array([20, 20, 10], dtype=np.int64)}
+    )
+    dna_reloc, ad_reloc = harness.assign_damages_to_agents(
+        relocated_agent_df, buildings_rp50_reordered
+    )
+    assert dna_reloc == pytest.approx(
+        np.array([5_000.0, 5_000.0, 3_000.0], dtype=np.float32)
+    )
+    assert ad_reloc == pytest.approx(
+        np.array([2_000.0, 2_000.0, 1_200.0], dtype=np.float32)
+    )
+
+    # Empty flooded buildings dataframe returns all zeros cleanly
+    empty_buildings = buildings_rp10.iloc[0:0]
+    dna_empty, ad_empty = harness.assign_damages_to_agents(
+        relocated_agent_df, empty_buildings
+    )
+    assert dna_empty == pytest.approx(np.zeros(3, dtype=np.float32))
+    assert ad_empty == pytest.approx(np.zeros(3, dtype=np.float32))

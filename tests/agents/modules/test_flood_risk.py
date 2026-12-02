@@ -22,6 +22,9 @@ class _DummyFloodRiskHarness:
     calculate_ead = FloodRiskModule.calculate_ead
     _calculate_dike_heights = FloodRiskModule._calculate_dike_heights
     dike_heights = FloodRiskModule.dike_heights
+    _adjust_damages_for_flood_protection = (
+        FloodRiskModule._adjust_damages_for_flood_protection
+    )
 
     def __init__(
         self,
@@ -245,3 +248,121 @@ def test_dike_heights_clips_coastal_and_caches_results(tmp_path: Path) -> None:
     coastal_2, riverine_2 = harness.dike_heights()
     assert coastal_2 is coastal_1
     assert riverine_2 is riverine_1
+
+
+def test_adjust_damages_for_flood_protection_zeros_below_threshold() -> None:
+    """Zero out damages strictly below each household's subbasin protection standard."""
+    return_periods = np.array([2, 10, 50, 100], dtype=np.int64)
+    harness = _DummyFloodRiskHarness(return_periods=return_periods)
+    # 4 households across 3 subbasins:
+    # - subbasin 101 -> threshold 10 (RP=2 zeroed; RP=10, 50, 100 kept)
+    # - subbasin 202 -> threshold 100 (RP=2, 10, 50 zeroed; RP=100 kept)
+    # - subbasin 999 -> missing from dict -> fallback threshold -1 (all RPs kept)
+    harness.households.comid_of_household = np.array(
+        [101, 202, 999, 101], dtype=np.int64
+    )
+    harness.flood_protection_standard_subbasins = {101: 10, 202: 100}
+
+    damages = np.array(
+        [
+            [10.0, 20.0, 30.0, 40.0],  # RP = 2
+            [100.0, 200.0, 300.0, 400.0],  # RP = 10
+            [500.0, 600.0, 700.0, 800.0],  # RP = 50
+            [1000.0, 2000.0, 3000.0, 4000.0],  # RP = 100
+        ],
+        dtype=np.float64,
+    )
+    original_snapshot = damages.copy()
+
+    adjusted = harness._adjust_damages_for_flood_protection(damages)
+
+    expected = np.array(
+        [
+            [0.0, 0.0, 30.0, 0.0],  # RP = 2
+            [100.0, 0.0, 300.0, 400.0],  # RP = 10
+            [500.0, 0.0, 700.0, 800.0],  # RP = 50
+            [1000.0, 2000.0, 3000.0, 4000.0],  # RP = 100
+        ],
+        dtype=np.float64,
+    )
+    np.testing.assert_allclose(adjusted, expected)
+    # Ensure input array is not mutated in place
+    np.testing.assert_array_equal(damages, original_snapshot)
+
+
+def test_adjust_damages_for_flood_protection_empty_dict_keeps_all_damages() -> None:
+    """Keep all return-period damages when flood_protection_standard_subbasins is empty."""
+    return_periods = np.array([5, 25, 100], dtype=np.int64)
+    harness = _DummyFloodRiskHarness(return_periods=return_periods)
+    harness.households.comid_of_household = np.array([101, 202], dtype=np.int64)
+    harness.flood_protection_standard_subbasins = {}
+
+    damages = np.array(
+        [
+            [50.0, 60.0],
+            [150.0, 160.0],
+            [250.0, 260.0],
+        ],
+        dtype=np.float64,
+    )
+
+    adjusted = harness._adjust_damages_for_flood_protection(damages)
+    np.testing.assert_allclose(adjusted, damages)
+
+
+def test_calculate_ead_matches_numpy_trapezoid_for_unsorted_and_edge_return_periods() -> (
+    None
+):
+    """Verify weight-based calculate_ead matches np.trapezoid for unsorted, single, and fully protected RPs."""
+    # 1. Unsorted return periods should produce identical results to sorted np.trapezoid
+    unsorted_rps = np.array([100, 10, 50], dtype=np.int64)
+    harness = _DummyFloodRiskHarness(return_periods=unsorted_rps)
+
+    damages_dna = np.array(
+        [
+            [1000.0, 1200.0],  # RP = 100
+            [100.0, 200.0],  # RP = 10
+            [500.0, 600.0],  # RP = 50
+        ],
+        dtype=np.float64,
+    )
+    damages_ad = damages_dna * 0.4
+    adapted = np.array([1, 0], dtype=np.int8)
+
+    ead = harness.calculate_ead(
+        damages_do_not_adapt=damages_dna,
+        damages_adapt=damages_ad,
+        adapted=adapted,
+        altered_flood_protection_standard=25,
+        update_gdl_ead=False,
+    )
+
+    # Reference calculation using explicit np.trapezoid
+    expected_damages = np.where(adapted[None, :].astype(bool), damages_ad, damages_dna)
+    expected_damages[unsorted_rps < 25, :] = 0.0
+    probs = 1.0 / unsorted_rps
+    order = np.argsort(probs)
+    expected_ead = np.trapezoid(y=expected_damages[order, :], x=probs[order], axis=0)
+    assert ead == pytest.approx(expected_ead)
+
+    # 2. Protection standard above all return periods yields zero EAD
+    ead_all_protected = harness.calculate_ead(
+        damages_do_not_adapt=damages_dna,
+        damages_adapt=damages_ad,
+        adapted=adapted,
+        altered_flood_protection_standard=500,
+        update_gdl_ead=False,
+    )
+    assert ead_all_protected == pytest.approx(np.zeros(2, dtype=np.float64))
+
+    # 3. Single return period yields zero trapezoid area
+    single_harness = _DummyFloodRiskHarness(
+        return_periods=np.array([50], dtype=np.int64)
+    )
+    ead_single = single_harness.calculate_ead(
+        damages_do_not_adapt=np.array([[500.0, 600.0]]),
+        damages_adapt=np.array([[250.0, 300.0]]),
+        adapted=np.array([0, 1], dtype=np.int8),
+        update_gdl_ead=False,
+    )
+    assert ead_single == pytest.approx(np.zeros(2, dtype=np.float64))

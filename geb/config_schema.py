@@ -731,6 +731,19 @@ class WarningSystemConfig(BaseModel):
     )
 
 
+class ClimriskSocioeconomicScenariosConfig(BaseModel):
+    """Configuration for ClimRisk socioeconomic projections for households."""
+
+    project_values: bool = Field(
+        False,
+        description="Whether to project future household economic variables using SSP GDP growth.",
+    )
+    country_wide: bool = Field(
+        False,
+        description="Whether to apply GDP per capita projections uniformly at the national scale rather than subnationally.",
+    )
+
+
 class HouseholdsConfig(BaseModel):
     """Configuration for households agent."""
 
@@ -781,9 +794,22 @@ class HouseholdsConfig(BaseModel):
         ...,
         description="Expected utility configuration.",
     )
-    dry_floodproofing: bool = Field(True)
-    relocate: bool = Field(True)
-    adapt_to_actual_floods: bool = Field(False)
+    dry_floodproofing: bool = Field(
+        True,
+        description="Whether households can adopt dry floodproofing to reduce building flood damages.",
+    )
+    relocate: bool = Field(
+        True,
+        description="Whether households can relocate away from flood-prone areas.",
+    )
+    start_simulation_year: int = Field(
+        2020,
+        description="Reference start year for household socioeconomic projections.",
+    )
+    climrisk_socioeconomic_scenarios: ClimriskSocioeconomicScenariosConfig = Field(
+        default_factory=ClimriskSocioeconomicScenariosConfig,
+        description="Configuration for ClimRisk SSP socioeconomic projections.",
+    )
 
 
 class MicrocreditConfig(BaseModel):
