@@ -486,12 +486,12 @@ def test_update_monetary_variables_requires_climrisk_config() -> None:
 
 
 def test_household_investment_costs_and_discounted_ead() -> None:
-    """Verify per-household undiscounted and discounted investment costs and cumulative discounted EAD."""
+    """Verify per-household undiscounted and discounted annuity investment costs and cumulative discounted EAD."""
     households = Households.__new__(Households)
     households.config = {
         "loan_rate": 0.065,
         "discount_rate": 0.03,
-        "loan_duration": 20,
+        "loan_duration": 16,
         "start_simulation_year": 2020,
     }
     households.model = SimpleNamespace(current_time=datetime(2020, 1, 1))
@@ -502,17 +502,26 @@ def test_household_investment_costs_and_discounted_ead() -> None:
         time_adapted=np.array([1, 2, 1], dtype=np.int32),
     )
 
-    # Year 2020 (elapsed_years = 0): households 0 and 2 newly adapted; undiscounted == discounted
-    expected_2020 = np.array(
-        [100.0 * (1.065**20), 0.0, 300.0 * (1.065**20)], dtype=np.float32
+    annuity_pv_factor = sum(1.0 / (1.03**k) for k in range(16))
+
+    # Year 2020 (elapsed_years = 0): households 0 and 2 newly adapted
+    expected_2020_undiscounted = np.array(
+        [100.0 * 16, 0.0, 300.0 * 16], dtype=np.float32
     )
-    np.testing.assert_allclose(households.total_investment_costs, expected_2020)
+    expected_2020_discounted = np.array(
+        [100.0 * annuity_pv_factor, 0.0, 300.0 * annuity_pv_factor], dtype=np.float32
+    )
     np.testing.assert_allclose(
-        households.total_investment_costs_discounted, expected_2020
+        households.total_investment_costs, expected_2020_undiscounted
+    )
+    np.testing.assert_allclose(
+        households.total_investment_costs_discounted, expected_2020_discounted
     )
 
     # Calling again in the same year must be idempotent (no double-counting)
-    np.testing.assert_allclose(households.total_investment_costs, expected_2020)
+    np.testing.assert_allclose(
+        households.total_investment_costs, expected_2020_undiscounted
+    )
 
     # Advance to year 2025 (elapsed_years = 5) with GDP factor_change = 1.2 and household 1 newly adapting
     households.model.current_time = datetime(2025, 1, 1)
@@ -520,11 +529,12 @@ def test_household_investment_costs_and_discounted_ead() -> None:
     households.var.time_adapted = np.array([6, 1, 6], dtype=np.int32)
 
     discount_2025 = 1.0 / (1.03**5)
-    added_2025_undiscounted = np.array(
-        [0.0, (200.0 * 1.2) * (1.065**20), 0.0], dtype=np.float32
+    added_2025_undiscounted = np.array([0.0, (200.0 * 1.2) * 16, 0.0], dtype=np.float32)
+    added_2025_discounted = np.array(
+        [0.0, (200.0 * 1.2) * annuity_pv_factor * discount_2025, 0.0], dtype=np.float32
     )
-    expected_2025_undiscounted = expected_2020 + added_2025_undiscounted
-    expected_2025_discounted = expected_2020 + added_2025_undiscounted * discount_2025
+    expected_2025_undiscounted = expected_2020_undiscounted + added_2025_undiscounted
+    expected_2025_discounted = expected_2020_discounted + added_2025_discounted
 
     np.testing.assert_allclose(
         households.total_investment_costs, expected_2025_undiscounted
@@ -559,8 +569,12 @@ def test_decide_household_strategy_passes_separate_discount_and_loan_parameters(
         def __setitem__(self, key: Any, value: Any) -> None:
             self.data[key] = value
 
-
     class _RecordingDecisionModule:
+        def calculate_migration_costs(self, **kwargs: Any) -> np.ndarray:
+            return np.full(
+                kwargs["distance_to_building_m"].shape, 1000.0, dtype=np.float32
+            )
+
         def calcEU_adapt_flood(self, **kwargs: Any) -> np.ndarray:
             recorded_calls["adapt"] = kwargs
             return np.array([-10.0, -5.0], dtype=np.float32)
@@ -657,3 +671,48 @@ def test_decide_household_strategy_passes_separate_discount_and_loan_parameters(
     assert recorded_calls["do_nothing"]["T"] == 15
     assert recorded_calls["relocate"]["r"] == pytest.approx(0.03)
     assert recorded_calls["relocate"]["T"] == 15
+
+
+def test_household_relocation_costs() -> None:
+    """Verify per-household undiscounted and discounted relocation costs."""
+    households = Households.__new__(Households)
+    households.config = {
+        "discount_rate": 0.03,
+        "start_simulation_year": 2020,
+    }
+    households.model = SimpleNamespace(current_time=datetime(2020, 1, 1))
+    households.var = SimpleNamespace(locations=np.zeros((3, 2)))
+
+    # Year 2020 (elapsed_years = 0): household 1 relocates with $10,000 cost
+    households._update_relocation_costs(
+        households_relocating=np.array([1], dtype=np.int64),
+        cohort_undiscounted=np.array([10_000.0], dtype=np.float64),
+    )
+    expected_2020 = np.array([0.0, 10_000.0, 0.0], dtype=np.float32)
+    np.testing.assert_allclose(households.total_relocation_costs, expected_2020)
+    np.testing.assert_allclose(
+        households.total_relocation_costs_discounted, expected_2020
+    )
+
+    # Calling again in the same year must be idempotent (no double-counting)
+    households._update_relocation_costs(
+        households_relocating=np.array([1], dtype=np.int64),
+        cohort_undiscounted=np.array([10_000.0], dtype=np.float64),
+    )
+    np.testing.assert_allclose(households.total_relocation_costs, expected_2020)
+
+    # Advance to year 2025 (elapsed_years = 5): household 2 relocates with $20,000 cost
+    households.model.current_time = datetime(2025, 1, 1)
+    households._update_relocation_costs(
+        households_relocating=np.array([2], dtype=np.int64),
+        cohort_undiscounted=np.array([20_000.0], dtype=np.float64),
+    )
+    discount_2025 = 1.0 / (1.03**5)
+    np.testing.assert_allclose(
+        households.total_relocation_costs,
+        np.array([0.0, 10_000.0, 20_000.0], dtype=np.float32),
+    )
+    np.testing.assert_allclose(
+        households.total_relocation_costs_discounted,
+        np.array([0.0, 10_000.0, 20_000.0 * discount_2025], dtype=np.float32),
+    )

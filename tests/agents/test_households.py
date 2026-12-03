@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -255,3 +256,148 @@ def test_assign_damages_to_agents_caches_lookup_and_invalidates_on_relocation() 
     )
     assert dna_empty == pytest.approx(np.zeros(3, dtype=np.float32))
     assert ad_empty == pytest.approx(np.zeros(3, dtype=np.float32))
+
+
+def test_decide_household_strategy_charges_investment_costs_only_once() -> None:
+    """Verify already-adapted households in household_adapting are never charged again."""
+
+    class _ArrayHolder:
+        def __init__(self, arr: np.ndarray) -> None:
+            self.data = arr
+
+        def __getitem__(self, key: Any) -> Any:
+            return self.data[key]
+
+        def __setitem__(self, key: Any, value: Any) -> None:
+            self.data[key] = value
+
+    eu_adapt_values = np.array([-10.0, -2.0], dtype=np.float32)
+
+    class _StubDecisionModule:
+        def calculate_migration_costs(self, **kwargs: Any) -> np.ndarray:
+            return np.full(
+                kwargs["distance_to_building_m"].shape, 1000.0, dtype=np.float32
+            )
+
+        def calcEU_adapt_flood(self, **kwargs: Any) -> np.ndarray:
+            return eu_adapt_values.copy()
+
+        def calcEU_do_nothing_flood(self, **kwargs: Any) -> np.ndarray:
+            return np.array([-5.0, -6.0], dtype=np.float32)
+
+        def calcEU_relocate(self, **kwargs: Any) -> tuple[np.ndarray, np.ndarray]:
+            n = kwargs["n_agents"]
+            return np.zeros(n, dtype=np.int64), np.full(n, -20.0, dtype=np.float32)
+
+    class _TestHouseholds(Households):
+        @property
+        def household_distance_to_coastline_m(self) -> np.ndarray:
+            return np.array([500.0, 1000.0])
+
+        @property
+        def household_distance_to_river_m(self) -> np.ndarray:
+            return np.array([100.0, 200.0])
+
+        @property
+        def households_exposed_to_flooding(self) -> np.ndarray:
+            return np.array([0, 1], dtype=np.int64)
+
+    households = _TestHouseholds.__new__(_TestHouseholds)
+    households.config = {
+        "adapt": True,
+        "dry_floodproofing": True,
+        "relocate": True,
+        "intention_behavior_gap": 0.0,
+        "loan_rate": 0.065,
+        "discount_rate": 0.03,
+        "loan_duration": 16,
+        "decision_horizon": 16,
+        "start_simulation_year": 2020,
+    }
+    households.start_adaptation_year = 2020
+    households.return_periods = np.array([10, 50], dtype=np.int64)
+    households.decision_module = _StubDecisionModule()
+    dna = np.array([[1000.0, 2000.0], [3000.0, 4000.0]])
+    da = np.array([[200.0, 400.0], [600.0, 800.0]])
+    households.flood_risk_module = SimpleNamespace(
+        damages_do_not_adapt=dna,
+        damages_adapt=da,
+        calculate_building_flood_damages=lambda **kwargs: (dna.copy(), da.copy()),
+        calculate_ead=lambda *args, **kwargs: np.zeros(2),
+    )
+    households.model = SimpleNamespace(
+        current_time=datetime(2025, 1, 1),
+        logger=logging.getLogger("test"),
+        config={
+            "agents": {
+                "households": {
+                    "adapt_to_actual_floods": False,
+                    "export_building_damages": False,
+                    "export_building_damages_years": [],
+                }
+            }
+        },
+    )
+    households.var = SimpleNamespace(
+        locations=np.zeros((2, 2)),
+        factor_change=1.0,
+        wealth=_ArrayHolder(np.array([10_000.0, 20_000.0])),
+        income=_ArrayHolder(np.array([5_000.0, 10_000.0])),
+        risk_perception=_ArrayHolder(np.array([0.5, 0.5])),
+        adaptation_costs=_ArrayHolder(np.array([100.0, 200.0], dtype=np.float32)),
+        time_adapted=_ArrayHolder(np.array([0, 0], dtype=np.int32)),
+        adapted=_ArrayHolder(np.array([0, 0], dtype=np.int8)),
+        relocated=_ArrayHolder(np.zeros(2, dtype=np.int8)),
+        adaptation_cost_scaler=1.0,
+        ead_usd_per_year=_ArrayHolder(np.zeros(2, dtype=np.float32)),
+    )
+    households.update_risk_perceptions = lambda: None
+    households.sample_buildings_for_relocation = lambda **kwargs: (
+        np.zeros((2, 10), dtype=np.int64),
+        np.full((2, 10), 5000.0),
+        np.full((2, 10), 5000.0),
+        np.full((2, 10), 1000.0),
+    )
+    households.relocate_households = lambda *args, **kwargs: None
+    households.update_building_adaptation_status = lambda *args, **kwargs: None
+    households.move_households_to_new_buildings = lambda *args, **kwargs: None
+
+    annuity_pv_factor = sum(1.0 / (1.03**k) for k in range(16))
+
+    # Year 2025: household 1 adapts for the first time
+    households.decide_household_strategy()
+    expected_2025_undisc = np.array([0.0, 200.0 * 16], dtype=np.float32)
+    expected_2025_disc = np.array(
+        [0.0, 200.0 * annuity_pv_factor / (1.03**5)], dtype=np.float32
+    )
+    np.testing.assert_allclose(households.total_investment_costs, expected_2025_undisc)
+    np.testing.assert_allclose(
+        households.total_investment_costs_discounted, expected_2025_disc
+    )
+
+    # Year 2026: household 1 remains in household_adapting (cumulative stock), no new adopters
+    households.model.current_time = datetime(2026, 1, 1)
+    households.var.factor_change = 1.5
+    households.decide_household_strategy()
+    np.testing.assert_allclose(households.total_investment_costs, expected_2025_undisc)
+    np.testing.assert_allclose(
+        households.total_investment_costs_discounted, expected_2025_disc
+    )
+
+    # Year 2027: household 0 newly adapts while household 1 stays adapted
+    households.model.current_time = datetime(2027, 1, 1)
+    households.var.factor_change = 2.0
+    eu_adapt_values[0] = -1.0
+    households.decide_household_strategy()
+    expected_2027_undisc = np.array([(100.0 * 2.0) * 16, 200.0 * 16], dtype=np.float32)
+    expected_2027_disc = np.array(
+        [
+            (100.0 * 2.0) * annuity_pv_factor / (1.03**7),
+            200.0 * annuity_pv_factor / (1.03**5),
+        ],
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(households.total_investment_costs, expected_2027_undisc)
+    np.testing.assert_allclose(
+        households.total_investment_costs_discounted, expected_2027_disc
+    )

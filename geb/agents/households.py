@@ -1190,12 +1190,27 @@ class Households(AgentBaseClass):
         EU_relocate_full = np.full(self.n, -np.inf, dtype=np.float32)
         building_idx_full = np.full(self.n, -1, dtype=np.int32)
         building_ids_full = np.full(self.n, -1, dtype=np.int32)
+        relocation_costs_full = np.zeros(self.n, dtype=np.float64)
 
         # fill the array with the calculated relocation utility for households exposed to flooding
         EU_relocate_full[households_exposed_to_flooding] = EU_relocate
         building_ids_full[households_exposed_to_flooding] = sampled_building_ids[
             np.arange(len(building_idx)), building_idx
         ]
+        if (
+            self.config["relocate"]
+            or self.model.current_time.year <= self.start_adaptation_year
+        ) and households_exposed_to_flooding.size > 0:
+            chosen_distances = sampled_distances[
+                np.arange(len(building_idx)), building_idx
+            ]
+            max_migration_costs = 500_000 * GDP_i_t * self.var.adaptation_cost_scaler
+            relocation_costs_full[households_exposed_to_flooding] = (
+                self.decision_module.calculate_migration_costs(
+                    distance_to_building_m=chosen_distances,
+                    max_migration_cost=max_migration_costs,
+                )
+            )
 
         # execute strategy
         households_relocating = np.where(
@@ -1219,13 +1234,19 @@ class Households(AgentBaseClass):
         household_adapting = np.where(
             np.logical_and(EU_adapt > EU_do_not_adapt, EU_adapt > EU_relocate_full)
         )[0]
+        newly_adapting = household_adapting[
+            self.var.adapted.data[household_adapting] == 0
+        ]
         self.var.relocated[households_relocating] = 1
         self.var.adapted[household_adapting] = 1
         self.var.time_adapted[household_adapting] += 1
 
         # update column in buildings
         self.update_building_adaptation_status(household_adapting)
-        self._update_investment_costs()
+        self._update_investment_costs(newly_adapting)
+        self._update_relocation_costs(
+            households_relocating, relocation_costs_full[households_relocating]
+        )
         # print percentage of households that adapted
         self.model.logger.info(f"N households that adapted: {len(household_adapting)}")
         self.var.ead_usd_per_year[:] = self.flood_risk_module.calculate_ead(
@@ -1858,8 +1879,15 @@ class Households(AgentBaseClass):
         )[0]
         return households_exposed_to_flooding
 
-    def _update_investment_costs(self) -> None:
-        """Accumulate per-household undiscounted and discounted dry-floodproofing costs."""
+    def _update_investment_costs(
+        self, household_adapting: np.ndarray | None = None
+    ) -> None:
+        """Accumulate per-household undiscounted and discounted dry-floodproofing costs.
+
+        Note:
+            self.var.adaptation_costs stores the annualized loan payment ($/year) over
+            loan_duration years (already amortized at loan_rate).
+        """
         current_year = self.model.current_time.year
         if (
             not hasattr(self, "_investment_costs_per_household")
@@ -1874,25 +1902,88 @@ class Households(AgentBaseClass):
         if self._last_investment_cost_year == current_year:
             return
 
-        gdp_factor = float(getattr(self.var, "factor_change", 1.0))
-        loan_duration = self.config["loan_duration"]
-        interest_rate = self.config["loan_rate"]
-        discount_rate = self.config["discount_rate"]
-        base_year = self.config.get("start_simulation_year", 2020)
-        elapsed_years = max(current_year - base_year, 0)
-        discount_factor = 1.0 / ((1.0 + discount_rate) ** elapsed_years)
+        if household_adapting is None:
+            household_adapting = np.where(self.var.time_adapted == 1)[0]
 
-        newly_adapted = self.var.time_adapted == 1
-        cohort_undiscounted = (
-            self.var.adaptation_costs[newly_adapted]
-            * gdp_factor
-            * ((1.0 + interest_rate) ** loan_duration)
-        )
-        self._investment_costs_per_household[newly_adapted] += cohort_undiscounted
-        self._investment_costs_per_household_discounted[newly_adapted] += (
-            cohort_undiscounted * discount_factor
-        )
+        if len(household_adapting) > 0:
+            gdp_factor = float(getattr(self.var, "factor_change", 1.0))
+            loan_duration = self.config["loan_duration"]
+            discount_rate = self.config["discount_rate"]
+            base_year = self.config.get("start_simulation_year", 2020)
+            elapsed_years = max(current_year - base_year, 0)
+            discount_factor = 1.0 / ((1.0 + discount_rate) ** elapsed_years)
+
+            annual_payment = self.var.adaptation_costs[household_adapting] * gdp_factor
+            annuity_pv_factor = sum(
+                1.0 / ((1.0 + discount_rate) ** k) for k in range(loan_duration)
+            )
+            self._investment_costs_per_household[household_adapting] += (
+                annual_payment * loan_duration
+            )
+            self._investment_costs_per_household_discounted[household_adapting] += (
+                annual_payment * annuity_pv_factor * discount_factor
+            )
+
         self._last_investment_cost_year = current_year
+
+    def _update_relocation_costs(
+        self,
+        households_relocating: np.ndarray | None = None,
+        cohort_undiscounted: np.ndarray | None = None,
+    ) -> None:
+        """Accumulate per-household undiscounted and discounted relocation costs."""
+        current_year = self.model.current_time.year
+        if (
+            not hasattr(self, "_relocation_costs_per_household")
+            or self._relocation_costs_per_household.shape[0] != self.n
+        ):
+            self._relocation_costs_per_household = np.zeros(self.n, dtype=np.float64)
+            self._relocation_costs_per_household_discounted = np.zeros(
+                self.n, dtype=np.float64
+            )
+            self._last_relocation_cost_year: int | None = None
+
+        if self._last_relocation_cost_year == current_year:
+            return
+
+        if (
+            households_relocating is not None
+            and cohort_undiscounted is not None
+            and len(households_relocating) > 0
+        ):
+            discount_rate = self.config["discount_rate"]
+            base_year = self.config.get("start_simulation_year", 2020)
+            elapsed_years = max(current_year - base_year, 0)
+            discount_factor = 1.0 / ((1.0 + discount_rate) ** elapsed_years)
+
+            self._relocation_costs_per_household[households_relocating] += (
+                cohort_undiscounted
+            )
+            self._relocation_costs_per_household_discounted[households_relocating] += (
+                cohort_undiscounted * discount_factor
+            )
+
+        self._last_relocation_cost_year = current_year
+
+    @property
+    def total_relocation_costs(self) -> np.ndarray:
+        """Get cumulative undiscounted relocation costs per household.
+
+        Returns:
+            1D float32 array of cumulative undiscounted relocation costs (USD) per household.
+        """
+        self._update_relocation_costs()
+        return self._relocation_costs_per_household.astype(np.float32)
+
+    @property
+    def total_relocation_costs_discounted(self) -> np.ndarray:
+        """Get cumulative discounted relocation costs per household.
+
+        Returns:
+            1D float32 array of cumulative discounted relocation costs (USD, PV) per household.
+        """
+        self._update_relocation_costs()
+        return self._relocation_costs_per_household_discounted.astype(np.float32)
 
     @property
     def total_investment_costs(self) -> np.ndarray:
