@@ -1266,7 +1266,7 @@ class Floods(Module):
             tile_path: Path of the .npy file to spill the maximum flood depth to.
             tiles: List to which the spilled maximum flood depth is appended.
         """
-        simulation.run(gpu=self.config.get("SFINCS", {}).get("gpu", "auto"))
+        simulation.run(gpu=self.config["SFINCS"]["gpu"])
         max_flood_depth: xr.DataArray = simulation.read_max_flood_depth(
             self.config["minimum_flood_depth"]
         )
