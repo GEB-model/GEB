@@ -8,16 +8,29 @@ import contextily as ctx
 import geopandas as gpd
 import matplotlib.animation as manimation
 import matplotlib.colors as mcolors
-import matplotlib.lines as mlines
 import matplotlib.patches as mpatches
+import matplotlib.patheffects as patheffects
 import matplotlib.pyplot as plt
+import matplotlib.text as mtext
 import numpy as np
 import pandas as pd
 import xarray as xr
 from hydromt_sfincs import SfincsModel
+from matplotlib import font_manager
 from matplotlib.colors import BoundaryNorm, LightSource, ListedColormap
+from matplotlib.image import BboxImage
+from matplotlib.legend_handler import HandlerBase
 from matplotlib.lines import Line2D
+from matplotlib.offsetbox import (
+    AnchoredOffsetbox,
+    AuxTransformBox,
+    HPacker,
+    TextArea,
+    VPacker,
+)
+from matplotlib.transforms import Bbox, TransformedBbox
 from pyproj import Transformer
+from rasterio.enums import Resampling
 from rasterio.features import geometry_mask
 from rioxarray.exceptions import NoDataInBounds
 
@@ -171,6 +184,532 @@ def parse_flood_forecast_initialisation(
     return forecast_init, member, event_start, event_end, event_name
 
 
+for _font_file in (Path(__file__).parent / "fonts").glob("*.ttf"):
+    font_manager.fontManager.addfont(str(_font_file))
+
+_HALO: list[patheffects.AbstractPathEffect] = [
+    patheffects.withStroke(linewidth=3, foreground="white")
+]
+
+
+def _scale_bar_length_m(width_m: float) -> float:
+    """Round scale bar length (1, 2 or 5 times a power of ten) of at most a fifth of the map.
+
+    Args:
+        width_m: Width of the map (m).
+
+    Returns:
+        Length of the scale bar (m).
+    """
+    power: float = 10 ** np.floor(np.log10(width_m / 5))
+    return max(m * power for m in (1, 2, 5) if m * power <= width_m / 5)
+
+
+def _observed_sample(hillshade: np.ndarray, not_observed: np.ndarray) -> np.ndarray:
+    """A typical block of the observed hillshade, for the legend.
+
+    Args:
+        hillshade: Hillshade of the map.
+        not_observed: Areas without observation.
+
+    Returns:
+        Of the most observed blocks, the one with the median relief, at 24 x 36 pixels.
+    """
+    n_rows, n_cols = hillshade.shape
+    step: int = max(1, n_rows // (12 * 24))
+    rows, cols = min(24 * step, n_rows), min(36 * step, n_cols)
+    blocks: list[tuple[float, float, int, int]] = [
+        (
+            1 - float(not_observed[row : row + rows, col : col + cols].mean()),
+            float(np.nanstd(hillshade[row : row + rows, col : col + cols])),
+            row,
+            col,
+        )
+        for row in range(0, n_rows - rows + 1, max(rows // 2, 1))
+        for col in range(0, n_cols - cols + 1, max(cols // 2, 1))
+    ]
+    most_observed: float = max(block[0] for block in blocks)
+    candidates = sorted(block for block in blocks if block[0] == most_observed)
+    _, _, row, col = candidates[len(candidates) // 2]
+    return hillshade[row : row + rows : step, col : col + cols : step]
+
+
+class _ImageLegendHandler(HandlerBase):
+    """Legend symbol showing an image."""
+
+    def __init__(self, image: np.ndarray) -> None:
+        """Stores the image.
+
+        Args:
+            image: Hillshade block to show.
+        """
+        super().__init__()
+        self.image = image
+
+    def create_artists(
+        self,
+        legend: Any,
+        orig_handle: Any,
+        xdescent: float,
+        ydescent: float,
+        width: float,
+        height: float,
+        fontsize: float,
+        trans: Any,
+    ) -> list[Any]:
+        """Creates the image with a thin border.
+
+        Args:
+            legend: The legend.
+            orig_handle: The legend handle.
+            xdescent: Horizontal offset of the symbol.
+            ydescent: Vertical offset of the symbol.
+            width: Width of the symbol.
+            height: Height of the symbol.
+            fontsize: Font size of the legend.
+            trans: Transform of the symbol.
+
+        Returns:
+            The image and its border.
+        """
+        image = BboxImage(
+            TransformedBbox(
+                Bbox.from_bounds(-xdescent, -ydescent, width, height), trans
+            ),
+            cmap="gray",
+            norm=mcolors.Normalize(vmin=-0.2, vmax=1.25),
+            interpolation="bilinear",
+        )
+        image.set_data(self.image)
+        border = mpatches.Rectangle(
+            (-xdescent, -ydescent),
+            width,
+            height,
+            facecolor="none",
+            edgecolor="#b0b0b0",
+            linewidth=0.5,
+            transform=trans,
+        )
+        return [image, border]
+
+
+class _TextLegendHandler(HandlerBase):
+    """Legend row of text that starts at the left edge of the symbols."""
+
+    def __init__(self, text: str) -> None:
+        """Stores the text.
+
+        Args:
+            text: The text.
+        """
+        super().__init__()
+        self.text = text
+        self.artist: mtext.Text | None = None
+
+    def create_artists(
+        self,
+        legend: Any,
+        orig_handle: Any,
+        xdescent: float,
+        ydescent: float,
+        width: float,
+        height: float,
+        fontsize: float,
+        trans: Any,
+    ) -> list[Any]:
+        """Creates the text.
+
+        Args:
+            legend: The legend.
+            orig_handle: The legend handle.
+            xdescent: Horizontal offset of the symbol.
+            ydescent: Vertical offset of the symbol.
+            width: Width of the symbol.
+            height: Height of the symbol.
+            fontsize: Font size of the legend.
+            trans: Transform of the symbol.
+
+        Returns:
+            The text.
+        """
+        self.artist = mtext.Text(
+            -xdescent,
+            -ydescent + height / 2,
+            self.text,
+            fontproperties=legend.prop,
+            verticalalignment="center",
+            transform=trans,
+            path_effects=_HALO,
+        )
+        return [self.artist]
+
+
+def _north_arrow_and_scale_bar(
+    ax: plt.Axes,
+    extent: tuple[float, float, float, float],
+    is_projected: bool,
+    location: str,
+) -> AnchoredOffsetbox:
+    """Scale bar with a north arrow beside it.
+
+    Args:
+        ax: Axes of the map.
+        extent: Extent of the map (left, right, bottom, top).
+        is_projected: Whether the map is in metres (otherwise only the north arrow).
+        location: Location in the axes, as for a legend.
+
+    Returns:
+        The scale bar and north arrow.
+    """
+    north_arrow = VPacker(
+        children=[
+            TextArea("N", textprops=dict(size=10, weight="bold", path_effects=_HALO)),
+            TextArea("↑", textprops=dict(size=18, path_effects=_HALO)),
+        ],
+        align="center",
+        pad=0,
+        sep=0,
+    )
+    if not is_projected:
+        return AnchoredOffsetbox(loc=location, child=north_arrow, frameon=False)
+    length_m: float = _scale_bar_length_m(extent[1] - extent[0])
+    # as thick as the stem of the arrow (67 of 1000 font units at 18 pt)
+    line_width: float = 18 * 0.067
+    bar = AuxTransformBox(ax.transData)
+    bar.add_artist(
+        Line2D(
+            [0, length_m],
+            [0, 0],
+            color="black",
+            linewidth=line_width,
+            solid_capstyle="butt",
+            path_effects=[
+                patheffects.withStroke(linewidth=line_width + 2, foreground="white")
+            ],
+        )
+    )
+    label: str = f"{length_m / 1000:g} km" if length_m >= 1000 else f"{length_m:g} m"
+    scale_bar = VPacker(
+        children=[
+            bar,
+            TextArea(label, textprops=dict(size=10, weight="bold", path_effects=_HALO)),
+        ],
+        align="center",
+        pad=0,
+        sep=4,
+    )
+    return AnchoredOffsetbox(
+        loc=location,
+        child=HPacker(children=[scale_bar, north_arrow], align="center", pad=0, sep=12),
+        pad=0.4,
+        borderpad=0.8,
+        frameon=False,
+    )
+
+
+def plot_flood_validation_map(
+    output_path: Path,
+    hillshade: np.ndarray,
+    extent: tuple[float, float, float, float],
+    hits: np.ndarray,
+    misses: np.ndarray,
+    false_alarms: np.ndarray,
+    not_observed: np.ndarray,
+    metrics: dict[str, float],
+    is_projected: bool,
+    excluded: np.ndarray | None = None,
+    river: np.ndarray | None = None,
+    dpi: int = 600,
+) -> None:
+    """Plots a flood extent validation map (PNG and PDF).
+
+    Args:
+        output_path: Path of the PNG; a PDF is written next to it.
+        hillshade: Hillshade of the elevation (0-1).
+        extent: Extent of the arrays (left, right, bottom, top).
+        hits: Simulated and observed flooded.
+        misses: Observed, not simulated flooded.
+        false_alarms: Simulated, not observed flooded.
+        not_observed: Areas without observation.
+        metrics: 'csi_pct', 'hit_rate_pct' and 'false_alarm_ratio_pct' (percent).
+        is_projected: Whether the map is in metres (for the scale bar).
+        excluded: Observed areas excluded from the validation, or None.
+        river: River channels left out of the validation, or None.
+        dpi: Resolution.
+
+    Raises:
+        ValueError: If the hillshade does not match the results, or nothing is observed.
+    """
+    if hillshade.shape != hits.shape:
+        raise ValueError(
+            f"The hillshade {hillshade.shape} must have the shape of the results {hits.shape}."
+        )
+    colors: dict[str, str] = {  # Okabe-Ito, distinct with colour-vision deficiencies
+        "hit": "#0072B2",
+        "miss": "#E69F00",
+        "false_alarm": "#CC79A7",
+        "river": "#C6DBEF",
+    }
+
+    # crop to the observed area with a margin of 3 % of the map
+    rows, cols = np.nonzero(
+        ~not_observed if excluded is None else ~not_observed | excluded
+    )
+    if rows.size == 0:
+        raise ValueError("Nothing is observed: there is no area to show.")
+    margin: int = int(np.ceil(0.03 * max(hits.shape)))
+    row_slice = slice(
+        max(rows.min() - margin, 0), min(rows.max() + 1 + margin, hits.shape[0])
+    )
+    col_slice = slice(
+        max(cols.min() - margin, 0), min(cols.max() + 1 + margin, hits.shape[1])
+    )
+    pixel_width: float = (extent[1] - extent[0]) / hits.shape[1]
+    pixel_height: float = (extent[3] - extent[2]) / hits.shape[0]
+    extent = (
+        extent[0] + col_slice.start * pixel_width,
+        extent[0] + col_slice.stop * pixel_width,
+        extent[3] - row_slice.stop * pixel_height,
+        extent[3] - row_slice.start * pixel_height,
+    )
+    hillshade, hits, misses, false_alarms, not_observed = (
+        array[row_slice, col_slice]
+        for array in (hillshade, hits, misses, false_alarms, not_observed)
+    )
+    if excluded is not None:
+        excluded = excluded[row_slice, col_slice]
+    if river is not None:
+        river = river[row_slice, col_slice] & ~not_observed
+    show_river: bool = river is not None and bool(river.any())
+    show_excluded: bool = excluded is not None and bool(excluded.any())
+
+    with plt.rc_context({"font.family": "Inconsolata"}):
+        fig, ax = plt.subplots(figsize=(8, 8))
+        ax.imshow(
+            hillshade,
+            cmap="gray",
+            vmin=-0.2,
+            vmax=1.25,
+            extent=extent,
+            interpolation="bilinear",
+        )
+        ax.imshow(
+            np.where(not_observed, 1.0, np.nan),
+            cmap=ListedColormap(["white"]),
+            alpha=0.85,
+            extent=extent,
+            interpolation="nearest",
+        )
+        if show_excluded:
+            ax.imshow(
+                np.where(excluded, 1.0, np.nan),
+                cmap=ListedColormap(["white"]),
+                alpha=0.85,
+                extent=extent,
+                interpolation="nearest",
+            )
+            with plt.rc_context({"hatch.color": "#7f7f7f", "hatch.linewidth": 0.5}):
+                ax.contourf(
+                    np.linspace(extent[0], extent[1], excluded.shape[1]),
+                    np.linspace(extent[3], extent[2], excluded.shape[0]),
+                    excluded.astype(np.float32),
+                    levels=[0.5, 1.5],
+                    colors="none",
+                    hatches=["//////"],
+                )
+        if show_river:
+            ax.imshow(
+                np.where(river, 1.0, np.nan),
+                cmap=ListedColormap([colors["river"]]),
+                extent=extent,
+                interpolation="nearest",
+            )
+        # results shaded with the relief (soft light); intensity 0.5 keeps a colour, so
+        # the shading is centred on flat ground (hillshade sin 45 deg)
+        rgba: np.ndarray = np.zeros((*hits.shape, 4))
+        for mask, key in (
+            (false_alarms, "false_alarm"),
+            (misses, "miss"),
+            (hits, "hit"),
+        ):
+            rgba[mask] = (*mcolors.to_rgb(colors[key]), 1.0)
+        flat: float = np.sin(np.radians(45))
+        intensity: np.ndarray = np.clip(
+            0.5 + np.nan_to_num(hillshade, nan=flat) - flat, 0, 1
+        )
+        shaded: np.ndarray = LightSource().blend_soft_light(
+            rgba[..., :3], intensity[..., None]
+        )
+        rgba[..., :3] = np.where(rgba[..., 3:] > 0, shaded, 0.0)
+        ax.imshow(rgba, extent=extent, interpolation="nearest")
+        ax.set_xlim(extent[0], extent[1])
+        ax.set_ylim(extent[2], extent[3])
+        ax.set_aspect("equal")
+        ax.set_axis_off()
+
+        handles: list[Any] = [
+            mpatches.Patch(facecolor=colors[key], label=label)
+            for key, label in (
+                ("hit", "Hit"),
+                ("miss", "Miss"),
+                ("false_alarm", "False alarm"),
+            )
+        ]
+        observed_handle = mpatches.Patch(label="Other observed")
+        handles.append(observed_handle)
+        if show_river:
+            handles.append(
+                mpatches.Patch(facecolor=colors["river"], label="River (not evaluated)")
+            )
+        if show_excluded:
+            handles.append(
+                mpatches.Patch(
+                    facecolor="white",
+                    edgecolor="#7f7f7f",
+                    hatch="//////",
+                    label="Excluded from validation",
+                )
+            )
+        # an empty row, then the scores as rows of text starting at the symbol column
+        handles.append(mpatches.Patch(facecolor="none", edgecolor="none", label=""))
+        score_handlers: dict[Any, _TextLegendHandler] = {}
+        for name, key in (
+            ("CSI", "csi_pct"),
+            ("Hit rate", "hit_rate_pct"),
+            ("False alarm ratio", "false_alarm_ratio_pct"),
+        ):
+            score_handle = mpatches.Patch(label="")
+            handles.append(score_handle)
+            score_handlers[score_handle] = _TextLegendHandler(
+                f"{name + ':':<18} {metrics[key] / 100:.2f}"
+            )
+        legend_style: dict[str, Any] = dict(
+            handles=handles,
+            frameon=False,
+            handlelength=1.4,
+            handler_map={
+                observed_handle: _ImageLegendHandler(
+                    _observed_sample(hillshade, not_observed)
+                ),
+                **score_handlers,
+            },
+        )
+
+        shown: np.ndarray = hits | misses | false_alarms
+        if show_river:
+            shown = shown | river
+
+        def free_share(boxes: list[Bbox]) -> float:
+            """Share of the area under boxes that is not observed.
+
+            Args:
+                boxes: Extents (display coordinates).
+
+            Returns:
+                The share, or -inf if the boxes leave the map or cover results.
+            """
+            union: Bbox = Bbox.union(boxes)
+            if not (
+                ax.bbox.contains(union.x0, union.y0)
+                and ax.bbox.contains(union.x1, union.y1)
+            ):
+                return -np.inf
+            corners = ax.transData.inverted().transform(union.get_points())
+            n_rows, n_cols = shown.shape
+            col = (corners[:, 0] - extent[0]) / (extent[1] - extent[0]) * n_cols
+            row = (extent[3] - corners[:, 1]) / (extent[3] - extent[2]) * n_rows
+            cols = slice(max(int(col.min()), 0), min(int(np.ceil(col.max())), n_cols))
+            rows = slice(max(int(row.min()), 0), min(int(np.ceil(row.max())), n_rows))
+            if shown[rows, cols].size == 0 or shown[rows, cols].mean() > 0.001:
+                return -np.inf
+            return float(not_observed[rows, cols].mean())
+
+        def legend_boxes(legend: Any) -> list[Bbox]:
+            """Extents of the legend and its score rows (which may reach beyond it).
+
+            Args:
+                legend: A drawn legend.
+
+            Returns:
+                The extents.
+            """
+            boxes: list[Bbox] = [legend.get_window_extent()]
+            for handler in score_handlers.values():
+                assert handler.artist is not None
+                boxes.append(handler.artist.get_window_extent())
+            return boxes
+
+        # the largest legend (18 to 10 pt) that fits inside the map on unobserved area;
+        # standard locations first, then a grid. The map layers are hidden meanwhile,
+        # which makes the trial drawings fast.
+        locations: list[dict[str, Any]] = [
+            {"loc": loc}
+            for loc in (
+                "upper left",
+                "upper right",
+                "lower left",
+                "lower right",
+                "upper center",
+                "lower center",
+                "center left",
+                "center right",
+            )
+        ] + [
+            {"loc": "center", "bbox_to_anchor": (x, y)}
+            for y in np.linspace(0.9, 0.1, 9)
+            for x in np.linspace(0.1, 0.9, 9)
+        ]
+        layers: list[Any] = [*ax.images, *ax.collections]
+        for layer in layers:
+            layer.set_visible(False)
+        placement: dict[str, Any] = {
+            "loc": "upper left",
+            "bbox_to_anchor": (1.01, 1.0),
+            "fontsize": 10,
+        }
+        for fontsize in range(18, 9, -1):
+            shares: list[float] = []
+            for location in locations:
+                legend = ax.legend(**location, fontsize=fontsize, **legend_style)
+                fig.canvas.draw()
+                shares.append(free_share(legend_boxes(legend)))
+                legend.remove()
+            if max(shares) >= 0.95:
+                placement = {**locations[int(np.argmax(shares))], "fontsize": fontsize}
+                break
+        legend = ax.legend(**placement, **legend_style)
+        for text in legend.get_texts():
+            text.set_path_effects(_HALO)
+
+        # scale bar and north arrow in the freest corner that does not overlap the legend
+        corner_shares: dict[str, float] = {}
+        for corner in ("lower left", "lower right", "upper left", "upper right"):
+            furniture = _north_arrow_and_scale_bar(ax, extent, is_projected, corner)
+            ax.add_artist(furniture)
+            fig.canvas.draw()
+            box: Bbox = furniture.get_window_extent()
+            corner_shares[corner] = (
+                -np.inf
+                if any(box.overlaps(b) for b in legend_boxes(legend))
+                else free_share([box])
+            )
+            furniture.remove()
+        ax.add_artist(
+            _north_arrow_and_scale_bar(
+                ax,
+                extent,
+                is_projected,
+                max(corner_shares, key=corner_shares.__getitem__),
+            )
+        )
+        for layer in layers:
+            layer.set_visible(True)
+
+        fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
+        fig.savefig(output_path.with_suffix(".pdf"), dpi=dpi, bbox_inches="tight")
+        plt.close(fig)
+
+
 def calculate_performance_metrics(
     observation: xr.DataArray,
     simulated: xr.DataArray,
@@ -180,7 +719,7 @@ def calculate_performance_metrics(
     minimum_flood_depth: float,
     visualization_type: Literal["Hillshade", "OSM"] = "Hillshade",
     name: str = "simulation",
-    dpi: int = 300,
+    dpi: int = 600,
 ) -> dict[str, float | int] | None:
     """Calculate performance metrics for flood maps against observations and generate visualizations.
 
@@ -193,7 +732,7 @@ def calculate_performance_metrics(
         elevation_data: Elevation data as an xarray DataArray for hillshade visualization.
         visualization_type: Type of visualization for plotting (default is "Hillshade").
         name: Name of the simulation for filename purposes.
-        dpi: Resolution of the output figure in dots per inch (default is 300).
+        dpi: Resolution of the output figure in dots per inch (default is 600).
 
     Returns:
         Dictionary containing performance metrics:
@@ -239,7 +778,11 @@ def calculate_performance_metrics(
 
     # remove river areas from both simulated and observed flood maps to focus on overland flooding performance
     simulated = simulated.where(~river_mask).fillna(0)
-    observation: xr.DataArray = observation.where(~river_mask).fillna(0)
+    # river pixels count as dry in the observation, except where it has no data
+    # (outside the image, clouds), so that they are not shown as observed
+    observation: xr.DataArray = observation.where(
+        ~river_mask | (observation < 0) | observation.isnull(), 0
+    )
 
     # Clip out region from observations
     try:
@@ -429,8 +972,6 @@ def calculate_performance_metrics(
             ]
             labels: list[str] = [str(handle.get_label()) for handle in handles]
 
-            import matplotlib.text as mtext
-
             # Add a separator and the metrics using empty patches
             text_marker = mtext.Text()
             handles.extend([text_marker] * 4)  # 1 for spacer, 3 for metrics
@@ -444,7 +985,6 @@ def calculate_performance_metrics(
             )
             from matplotlib.artist import Artist
             from matplotlib.legend import Legend
-            from matplotlib.legend_handler import HandlerBase
             from matplotlib.transforms import Transform
 
             class TextOnlyHandler(HandlerBase):
@@ -502,104 +1042,39 @@ def calculate_performance_metrics(
             )
 
         elif visualization_type == "Hillshade":
-            green_cmap = mcolors.ListedColormap(["green"])  # Hits
-            orange_cmap = mcolors.ListedColormap(["orange"])  # False alarms
-            red_cmap = mcolors.ListedColormap(["red"])  # Misses
-
-            fig, ax = plt.subplots(figsize=(10, 10))
-
-            # Pad invalid mask to cover the entire plot extent
-            invalid_mask_plotting = invalid_mask.rio.pad_box(
-                minx=flood_extent[0],
-                miny=flood_extent[2],
-                maxx=flood_extent[1],
-                maxy=flood_extent[3],
-                constant_values=1,
+            elevation_data = elevation_data.rio.reproject_match(
+                observation, resampling=Resampling.bilinear
             )
-
-            # Save results to file and plot the results
-            elevation_data = elevation_data.rio.reproject_match(observation)
-
             elevation_array = (
                 elevation_data.squeeze().astype("float32").compute().values
             )
-
             hillshade = LightSource(azdeg=315, altdeg=45).hillshade(
                 elevation_array, vert_exag=1, dx=1, dy=1
             )
-
-            ax.imshow(
-                hillshade,
-                cmap="gray",
+            simulated_values: np.ndarray = simulated.squeeze().values
+            observed_values: np.ndarray = observation.squeeze().values
+            plot_flood_validation_map(
+                output_path=output_folder / f"{name}_validation_floodextent_plot.png",
+                hillshade=hillshade,
                 extent=flood_extent,
-            )
-
-            subbasins.boundary.plot(
-                ax=ax, edgecolor="black", linewidth=2, label="Region Boundary"
-            )
-
-            # Clouds: white, opaque
-            cloud_cmap = mcolors.ListedColormap(["white"])
-            cloud_mask.where(cloud_mask == 1).plot(
-                ax=ax, cmap=cloud_cmap, add_colorbar=False, add_labels=False, zorder=1.1
-            )
-
-            # Invalid: grey, half transparent
-            invalid_cmap = mcolors.ListedColormap(["grey"])
-            invalid_mask_plotting.where(invalid_mask_plotting == 1).plot(
-                ax=ax,
-                cmap=invalid_cmap,
-                add_colorbar=False,
-                add_labels=False,
-                alpha=0.5,
-                zorder=1.2,
-            )
-            ax.imshow(
-                simulation_masked,
-                extent=flood_extent,
-                cmap=orange_cmap,
-                interpolation="none",
-                zorder=2,
-            )
-            ax.imshow(
-                hits,
-                extent=flood_extent,
-                cmap=green_cmap,
-                interpolation="none",
-                zorder=3,
-            )
-            ax.imshow(
-                misses_masked,
-                extent=flood_extent,
-                cmap=red_cmap,
-                interpolation="none",
-                zorder=4,
-            )
-
-            ax.set_aspect("equal")
-            ax.axis("off")
-            handles = [
-                mpatches.Patch(color=green_cmap(0.5)),
-                mpatches.Patch(color=red_cmap(0.5)),
-                mpatches.Patch(color=orange_cmap(0.5)),
-                mpatches.Patch(color="white"),
-                mpatches.Patch(color="grey", alpha=0.5),
-                mlines.Line2D([], [], color="black", linewidth=2),
-            ]
-
-            labels: list[str] = [
-                "Hits",
-                "Misses",
-                "False alarms",
-                "Clouds",
-                "No data",
-                "Region",
-            ]
-
-            plt.legend(handles=handles, labels=labels, loc="upper right", fontsize=16)
-
-            plt.savefig(
-                output_folder / f"{name}_validation_floodextent_plot.png", dpi=dpi
+                hits=(simulated_values == 1) & (observed_values == 1),
+                misses=(simulated_values == 0) & (observed_values == 1),
+                false_alarms=(simulated_values == 1) & (observed_values == 0),
+                not_observed=observed_values == -1,
+                metrics={
+                    "csi_pct": csi_pct,
+                    "hit_rate_pct": hit_rate_pct,
+                    "false_alarm_ratio_pct": false_alarm_ratio_pct,
+                },
+                is_projected=bool(target_crs.is_projected),
+                river=geometry_mask(
+                    rivers.to_crs(target_crs).geometry,
+                    out_shape=observed_values.shape,
+                    transform=observation.rio.transform(recalc=True),
+                    all_touched=True,
+                    invert=True,
+                ),
+                dpi=dpi,
             )
             print(
                 f"Figure with {visualization_type} saved as: {output_folder / f'{name}_validation_floodextent_plot.png'}"
