@@ -706,7 +706,7 @@ class SFINCSRootModel:
                     write_dep_tif=True,
                     write_man_tif=True,
                     nr_subgrid_pixels=grid_size_multiplier,
-                    nr_levels=20,
+                    nr_levels=10,
                     nrmax=2000,
                 )
 
