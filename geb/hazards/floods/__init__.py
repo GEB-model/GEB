@@ -1064,7 +1064,9 @@ class Floods(Module):
             The hash, or None if any SFINCS root model has no hash, in which case it
             cannot be determined whether the maps are up to date.
         """
-        if any(model_hash is None for model_hash in model_hashes.values()):
+        if not model_hashes or any(
+            model_hash is None for model_hash in model_hashes.values()
+        ):
             return None
 
         parameters: dict[str, Any] = {
