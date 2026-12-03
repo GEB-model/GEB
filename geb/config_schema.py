@@ -127,7 +127,7 @@ class FloodsConfig(BaseModel):
     )
     overwrite: bool | Literal["auto"] = Field(
         ...,
-        description="Whether to overwrite existing flood model. True, False, 'auto'. If 'auto', it will check if a GPU is available using nvidia-smi.",
+        description="Whether to overwrite existing flood model. True, False, 'auto'. If 'auto', it will check if a GPU is available using nvidia-smi. Also applies to the return period flood maps of estimate_return_periods: True regenerates all maps, False only generates missing maps, and 'auto' also regenerates existing maps when a SFINCS model was rebuilt or the inputs of the maps (e.g., discharge, hydrograph settings, representative_year) changed.",
     )
     coastal_only: bool = Field(
         ..., description="Whether to simulate coastal floods only."

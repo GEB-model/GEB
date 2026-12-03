@@ -35,8 +35,11 @@ from geb.workflows.io import read_geom, read_table
 
 from ...hydrology.landcovers import OPEN_WATER as OPEN_WATER, SEALED as SEALED
 from ...workflows.io import (
+    create_hash_from_parameters,
+    read_hash,
     read_params,
     read_zarr,
+    write_hash,
     write_zarr,
 )
 from ...workflows.raster import reclassify
@@ -679,13 +682,30 @@ class Floods(Module):
                 )
 
     def get_return_period_maps(
-        self, run_name: str, overwrite_flood_maps: bool = False
+        self, run_name: str, overwrite_flood_maps: bool | Literal["auto"] = False
     ) -> None:
         """Generates flood maps for specified return periods using the SFINCS model.
 
+        The maps are generated in two passes. First, all SFINCS root models (the
+        coastal model and one per inland subbasin) are built or read, without
+        simulating. Each return period map is a mosaic of all root models, so only
+        once all models are known can it be decided which maps must be (re)generated.
+        Then, the root models are read one at a time and the return periods that need
+        it are simulated.
+
+        Next to each map, a hash is written of everything the map depends on: the
+        hashes of the SFINCS root models (see `SFINCSRootModel.build`), the discharge,
+        the settings for the hydrographs and, for coastal models, the coastal forcing
+        and representative year. The hash is only written when all root models have a
+        hash, i.e., when they were built with overwrite='auto'.
+
         Args:
             run_name: The name of the run to use for estimating return periods (e.g., "spinup").
-            overwrite_flood_maps: Whether to overwrite existing flood maps for the specified return periods. Defaults to False.
+            overwrite_flood_maps: Whether to overwrite existing flood maps for the specified
+                return periods. True: always regenerate all maps. False: only generate
+                maps that do not exist yet. 'auto': also regenerate existing maps when any
+                SFINCS root model was rebuilt, or when the hash of the map inputs differs
+                from the hash written with the map. Defaults to False.
 
         """
         # load model settings
@@ -696,6 +716,10 @@ class Floods(Module):
         coastal = subbasins["is_coastal"].any()
 
         rivers = self.model.hydrology.routing.var.rivers
+
+        # hash of each SFINCS root model, by model name, and whether any was rebuilt
+        model_hashes: dict[str, str | None] = {}
+        any_model_rebuilt: bool = False
         # if coastal load files
         if coastal:
             # Load mask of lower elevation coastal zones to activate cells for the different sfincs model regions
@@ -769,6 +793,11 @@ class Floods(Module):
                 low_elevation_coastal_zone_mask=low_elevation_coastal_zone_mask,
                 initial_water_level=initial_water_level,
             )
+            any_model_rebuilt |= sfincs_coastal_root_model.is_build_from_scratch
+            model_hashes[model_name] = sfincs_coastal_root_model.model_hash
+            sfincs_coastal_root_model.close()
+            del sfincs_coastal_root_model
+            gc.collect()
 
             if coastal_only:
                 # subset subbasins to those touching the low elevation coastal zone mask
@@ -776,32 +805,106 @@ class Floods(Module):
                     subbasins.intersects(low_elevation_coastal_zone_mask.union_all())
                 ].copy()
 
-        return_periods_to_simulate: list[int] = []
-        for return_period in self.config["return_periods"]:
-            flood_map_path: Path = (
-                self.model.output_folder / "flood_maps" / f"{return_period}.zarr"
-            )
-            if not overwrite_flood_maps and flood_map_path.exists():
-                self.model.logger.info(
-                    f"Flood map for return period {return_period} already exists at {flood_map_path}. Skipping."
-                )
-                continue
-            return_periods_to_simulate.append(return_period)
+        # Pass 1: build (or read) the inland SFINCS root models without simulating.
+        # For each subbasin, a separate SFINCS model is built with its downstream basin.
+        # When there is no downstream basin (ocean), no inland model is built.
 
-        if not return_periods_to_simulate:
-            if coastal:
-                sfincs_coastal_root_model.close()
-            return
+        # Subset subbasins to only subbasins that are either represented in the grid,
+        # or have upstream rivers that are.
+        riverine_active_subbasin: gpd.GeoDataFrame = subbasins[
+            subbasins.index.isin(self.model.hydrology.routing.get_active_rivers().index)
+        ]
+
+        inland_model_names: list[str] = []
+        for subbasin_id, subbasin in riverine_active_subbasin.iterrows():
+            downstream_basin = rivers.loc[subbasin_id]["downstream_ID"]
+            assert downstream_basin != None
+            if not (downstream_basin in subbasins.index or downstream_basin == -1):
+                all_subbasins = read_geom(self.model.files["geom"]["routing/subbasins"])
+                region_subbasins = all_subbasins[
+                    all_subbasins.index.isin([subbasin_id, downstream_basin])
+                ].copy()
+                if not downstream_basin in all_subbasins.index:
+                    downstream_basin = (
+                        -1
+                    )  # set to -1 if downstream basin is not in the subbasins file
+                    self.model.logger.warning(
+                        f"Downstream basin {downstream_basin} for subbasin {subbasin_id} is not in the subbasins file. Setting downstream basin to -1 (assuming coastal outflow). This may lead to incorrect results if the downstream basin is actually a river basin."
+                    )
+            else:
+                region_subbasins = subbasins[
+                    subbasins.index.isin([subbasin_id, downstream_basin])
+                ].copy()
+
+            # if there is no downstream basin, no inland model is built
+            if downstream_basin == -1:
+                continue
+
+            region_rivers = rivers.copy()
+
+            # mark the downstream basin as downstream outflow subbasin
+            region_subbasins.at[downstream_basin, "is_downstream_outflow"] = True
+            region_rivers.at[downstream_basin, "is_downstream_outflow"] = True
+
+            sfincs_inland_root_model: SFINCSRootModel = self.build(
+                name=f"inland_subbasin_{subbasin_id}",
+                subbasins=region_subbasins,
+                all_rivers=region_rivers,
+                coastal=False,
+            )
+            del region_rivers, region_subbasins
+
+            any_model_rebuilt |= sfincs_inland_root_model.is_build_from_scratch
+            model_hashes[sfincs_inland_root_model.name] = (
+                sfincs_inland_root_model.model_hash
+            )
+            inland_model_names.append(sfincs_inland_root_model.name)
+
+            # release the root model (including its grid and subgrid data) before
+            # moving on to the next subbasin
+            sfincs_inland_root_model.close()
+            del sfincs_inland_root_model
+            gc.collect()
+
+        discharge_for_return_periods: pd.DataFrame | None = None
+        if inland_model_names:
+            discharge_for_return_periods = self._load_discharge_for_return_periods(
+                run_name
+            )
 
         representative_year = self.config["representative_year"]
         if representative_year is None:
             representative_year = self.model.current_time.year
 
-        # SFINCS root models are processed one at a time: each model is built (or read),
-        # all return periods are simulated, and the resulting maximum flood depth maps
-        # are spilled to disk before the model is released from memory. The spilled
-        # maps are merged per return period at the end. This keeps memory use
-        # independent of the number of subbasins.
+        flood_maps_hash: str | None = self._get_return_period_maps_hash(
+            model_hashes=model_hashes,
+            discharge_for_return_periods=discharge_for_return_periods,
+            representative_year=representative_year if coastal else None,
+            coastal_forcing_locations=coastal_forcing_locations if coastal else None,
+            sea_level_rise=sea_level_rise if coastal else None,
+        )
+
+        return_periods_to_simulate: list[int] = self._get_return_periods_to_simulate(
+            overwrite_flood_maps=overwrite_flood_maps,
+            any_model_rebuilt=any_model_rebuilt,
+            flood_maps_hash=flood_maps_hash,
+        )
+        if not return_periods_to_simulate:
+            self.model.logger.info(
+                "All return period flood maps are up to date. Nothing to simulate."
+            )
+            return
+
+        # Remove the hashes of the maps that are regenerated, so that a map that is
+        # only partially written (e.g., when the run crashes) is never seen as up to date.
+        for return_period in return_periods_to_simulate:
+            self._return_period_map_hash_path(return_period).unlink(missing_ok=True)
+
+        # Pass 2: the SFINCS root models are read one at a time, all return periods
+        # are simulated, and the resulting maximum flood depth maps are spilled to
+        # disk before the model is released from memory. The spilled maps are merged
+        # per return period at the end. This keeps memory use independent of the
+        # number of subbasins.
         with tempfile.TemporaryDirectory(
             dir=self.simulation_root, prefix="return_period_flood_depth_"
         ) as tmp_dir:
@@ -811,6 +914,9 @@ class Floods(Module):
             }
 
             if coastal:
+                sfincs_coastal_root_model = SFINCSRootModel(
+                    self.simulation_root, model_name, logger=self.model.logger
+                ).read()
                 for return_period in return_periods_to_simulate:
                     sfincs_coastal_simulation: SFINCSSimulation = sfincs_coastal_root_model.create_coastal_return_period_simulation(
                         self.model.output_folder,
@@ -830,67 +936,15 @@ class Floods(Module):
                 sfincs_coastal_root_model.close()
                 del sfincs_coastal_root_model
 
-            # for each subbasin, build a separate sfincs model with its downstream basin
-            # when there is no downstream basin (ocean), only build for the subbasin itself
-
-            # Subset subbasins to only subbasins that are either represented in the grid,
-            # or have upstream rivers that are.
-            riverine_active_subbasin: gpd.GeoDataFrame = subbasins[
-                subbasins.index.isin(
-                    self.model.hydrology.routing.get_active_rivers().index
-                )
-            ]
-
             # Location (root, name) of the first inland root model, used for figures.
             figure_root_model_location: tuple[Path, str] | None = None
-            discharge_for_return_periods: pd.DataFrame | None = None
 
-            for subbasin_id, subbasin in riverine_active_subbasin.iterrows():
-                downstream_basin = rivers.loc[subbasin_id]["downstream_ID"]
-                assert downstream_basin != None
-                if not (downstream_basin in subbasins.index or downstream_basin == -1):
-                    all_subbasins = read_geom(
-                        self.model.files["geom"]["routing/subbasins"]
-                    )
-                    region_subbasins = all_subbasins[
-                        all_subbasins.index.isin([subbasin_id, downstream_basin])
-                    ].copy()
-                    if not downstream_basin in all_subbasins.index:
-                        downstream_basin = (
-                            -1
-                        )  # set to -1 if downstream basin is not in the subbasins file
-                        self.model.logger.warning(
-                            f"Downstream basin {downstream_basin} for subbasin {subbasin_id} is not in the subbasins file. Setting downstream basin to -1 (assuming coastal outflow). This may lead to incorrect results if the downstream basin is actually a river basin."
-                        )
-                else:
-                    region_subbasins = subbasins[
-                        subbasins.index.isin([subbasin_id, downstream_basin])
-                    ].copy()
+            for inland_model_name in inland_model_names:
+                assert discharge_for_return_periods is not None
+                sfincs_inland_root_model = SFINCSRootModel(
+                    self.simulation_root, inland_model_name, logger=self.model.logger
+                ).read()
 
-                # if there is no downstream basin, no inland model is built
-                if downstream_basin == -1:
-                    continue
-
-                region_rivers = rivers.copy()
-
-                # mark the downstream basin as downstream outflow subbasin
-                region_subbasins.at[downstream_basin, "is_downstream_outflow"] = True
-                region_rivers.at[downstream_basin, "is_downstream_outflow"] = True
-
-                sfincs_inland_root_model: SFINCSRootModel = self.build(
-                    name=f"inland_subbasin_{subbasin_id}",
-                    subbasins=region_subbasins,
-                    all_rivers=region_rivers,
-                    coastal=False,
-                )
-                del region_rivers, region_subbasins
-
-                if discharge_for_return_periods is None:
-                    discharge_for_return_periods = (
-                        self._load_discharge_for_return_periods(run_name)
-                    )
-
-                _shape_config = self.config.get("hydrograph_shape", {})
                 sfincs_inland_root_model.estimate_discharge_for_return_periods(
                     discharge_by_river=discharge_for_return_periods,
                     return_periods=self.config["return_periods"],
@@ -909,30 +963,31 @@ class Floods(Module):
                         sfincs_inland_root_model.name,
                     )
 
-                if return_periods_to_simulate:
-                    inflow_nodes: gpd.GeoDataFrame = (
-                        sfincs_inland_root_model.active_rivers.copy()
-                    )
-                    inflow_nodes["geometry"] = inflow_nodes["geometry"].apply(
-                        get_start_point
-                    )
+                inflow_nodes: gpd.GeoDataFrame = (
+                    sfincs_inland_root_model.active_rivers.copy()
+                )
+                inflow_nodes["geometry"] = inflow_nodes["geometry"].apply(
+                    get_start_point
+                )
 
-                    for return_period in return_periods_to_simulate:
-                        sfincs_inland_simulation: SFINCSSimulation = self._create_inland_return_period_simulation(
+                for return_period in return_periods_to_simulate:
+                    sfincs_inland_simulation: SFINCSSimulation = (
+                        self._create_inland_return_period_simulation(
                             sfincs_inland_root_model=sfincs_inland_root_model,
                             return_period=return_period,
                             inflow_nodes=inflow_nodes,
                             rivers=rivers,
                             discharge_for_return_periods=discharge_for_return_periods,
                         )
-                        self._run_and_spill_max_flood_depth(
-                            sfincs_inland_simulation,
-                            tile_dir
-                            / f"{sfincs_inland_root_model.name}_rp{return_period}.npy",
-                            tiles_by_return_period[return_period],
-                        )
-                        del sfincs_inland_simulation
-                    del inflow_nodes
+                    )
+                    self._run_and_spill_max_flood_depth(
+                        sfincs_inland_simulation,
+                        tile_dir
+                        / f"{sfincs_inland_root_model.name}_rp{return_period}.npy",
+                        tiles_by_return_period[return_period],
+                    )
+                    del sfincs_inland_simulation
+                del inflow_nodes
 
                 # release the root model (including its grid and subgrid data) before
                 # moving on to the next subbasin
@@ -950,7 +1005,134 @@ class Floods(Module):
                     else None,
                     figure_root_model_location=figure_root_model_location,
                 )
+                # the hash is written only after the map is completely written
+                if flood_maps_hash is not None:
+                    write_hash(
+                        self._return_period_map_hash_path(return_period),
+                        flood_maps_hash,
+                    )
                 gc.collect()
+
+    def _return_period_map_path(self, return_period: int) -> Path:
+        """Gets the path of the flood map for a return period.
+
+        Args:
+            return_period: The return period of the flood map.
+
+        Returns:
+            The path of the flood map.
+        """
+        return self.model.output_folder / "flood_maps" / f"{return_period}.zarr"
+
+    def _return_period_map_hash_path(self, return_period: int) -> Path:
+        """Gets the path of the hash of the inputs of the flood map for a return period.
+
+        Args:
+            return_period: The return period of the flood map.
+
+        Returns:
+            The path of the hash file.
+        """
+        return self.model.output_folder / "flood_maps" / f"{return_period}.hash"
+
+    def _get_return_period_maps_hash(
+        self,
+        model_hashes: dict[str, str | None],
+        discharge_for_return_periods: pd.DataFrame | None,
+        representative_year: int | None,
+        coastal_forcing_locations: gpd.GeoDataFrame | None,
+        sea_level_rise: pd.DataFrame | None,
+    ) -> str | None:
+        """Creates a hash of all inputs of the return period flood maps.
+
+        The return periods themselves are not part of the hash: whether a map exists
+        is checked per return period.
+
+        Args:
+            model_hashes: The hash of each SFINCS root model, by model name. None for
+                models that were not built with overwrite='auto'.
+            discharge_for_return_periods: Discharge per river used to estimate the
+                hydrographs. None if there are no inland models.
+            representative_year: Year used for sea level rise of the coastal forcing.
+                None if there is no coastal model.
+            coastal_forcing_locations: Locations and water levels of the coastal
+                forcing. None if there is no coastal model.
+            sea_level_rise: Sea level rise per station and year. None if there is no
+                coastal model.
+
+        Returns:
+            The hash, or None if any SFINCS root model has no hash, in which case it
+            cannot be determined whether the maps are up to date.
+        """
+        if any(model_hash is None for model_hash in model_hashes.values()):
+            return None
+
+        parameters: dict[str, Any] = {
+            "model_hashes": model_hashes,
+            "discharge_for_return_periods": discharge_for_return_periods,
+            "representative_year": representative_year,
+            "coastal_forcing_locations": coastal_forcing_locations,
+            "sea_level_rise": sea_level_rise,
+            "minimum_flood_depth": self.config["minimum_flood_depth"],
+            "p_value_threshold": self.config["p_value_threshold"],
+            "selection_strategy": self.config["selection_strategy"],
+            "fixed_shape": self.config["fixed_shape"],
+            "hydrograph_shape": self.config["hydrograph_shape"],
+            "coastal_only": self.config["coastal_only"],
+        }
+        return create_hash_from_parameters(parameters, code_path=Path(__file__).parent)
+
+    def _get_return_periods_to_simulate(
+        self,
+        overwrite_flood_maps: bool | Literal["auto"],
+        any_model_rebuilt: bool,
+        flood_maps_hash: str | None,
+    ) -> list[int]:
+        """Determines for which return periods the flood map must be (re)generated.
+
+        Args:
+            overwrite_flood_maps: True: all maps. False: only maps that do not exist.
+                'auto': also existing maps when a SFINCS root model was rebuilt or the
+                inputs of the map changed.
+            any_model_rebuilt: Whether any SFINCS root model was (re)built in this run.
+            flood_maps_hash: The hash of the current inputs of the maps, or None if it
+                is unknown.
+
+        Returns:
+            The return periods to simulate.
+        """
+        return_periods_to_simulate: list[int] = []
+        for return_period in self.config["return_periods"]:
+            flood_map_path: Path = self._return_period_map_path(return_period)
+            if overwrite_flood_maps is True:
+                reason: str | None = "overwrite is True"
+            elif not flood_map_path.exists():
+                reason = "map does not exist"
+            elif overwrite_flood_maps is False:
+                reason = None
+            elif any_model_rebuilt:
+                reason = "a SFINCS model was rebuilt"
+            elif flood_maps_hash is None:
+                reason = "not all SFINCS models have a hash, so map inputs are unknown"
+            else:
+                hash_path: Path = self._return_period_map_hash_path(return_period)
+                if not hash_path.exists():
+                    reason = "map has no hash"
+                elif read_hash(hash_path) != flood_maps_hash:
+                    reason = "map inputs changed"
+                else:
+                    reason = None
+
+            if reason is None:
+                self.model.logger.info(
+                    f"Flood map for return period {return_period} is up to date at {flood_map_path}. Skipping."
+                )
+            else:
+                self.model.logger.info(
+                    f"Generating flood map for return period {return_period} ({reason})."
+                )
+                return_periods_to_simulate.append(return_period)
+        return return_periods_to_simulate
 
     def _load_discharge_for_return_periods(self, run_name: str) -> pd.DataFrame:
         """Loads the discharge used to estimate the return period hydrographs.

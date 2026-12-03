@@ -175,6 +175,28 @@ class SFINCSRootModel:
         return folder
 
     @property
+    def hash_path(self) -> Path:
+        """Gets the path of the file with the hash of the model inputs and code.
+
+        The hash is only written when the model is built with overwrite='auto'.
+
+        Returns:
+            The path to the model hash file.
+        """
+        return self.path / "model.hash"
+
+    @property
+    def model_hash(self) -> str | None:
+        """Gets the hash of the inputs and code the model on disk was built with.
+
+        Returns:
+            The model hash, or None if the model was not built with overwrite='auto'.
+        """
+        if not self.hash_path.exists():
+            return None
+        return read_hash(self.hash_path)
+
+    @property
     def figures_path(self) -> Path:
         """Gets the directory for the SFINCS model diagnostic figures.
 
@@ -338,7 +360,7 @@ class SFINCSRootModel:
         elif overwrite == "auto":
             parameters: dict[str, Any] = locals()
             parameters.pop("self")
-            hash_file: Path = self.path / "model.hash"
+            hash_file: Path = self.hash_path
             current_hash: str = create_hash_from_parameters(
                 parameters, code_path=Path(__file__).parent
             )
@@ -366,6 +388,11 @@ class SFINCSRootModel:
                 "Overwrite is False and model exists, reading existing model..."
             )
             return self.read()
+
+        # a model built without 'auto' has no hash of its inputs, so remove any stale
+        # hash file left by an earlier (partial) build
+        if overwrite != "auto":
+            self.hash_path.unlink(missing_ok=True)
 
         if not isinstance(grid_size_multiplier, int) or grid_size_multiplier <= 0:
             raise ValueError("grid_size_multiplier must be a positive integer")

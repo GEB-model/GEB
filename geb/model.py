@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import time
 from types import TracebackType
-from typing import Any, cast, overload
+from typing import Any, Literal, cast, overload
 
 import geopandas as gpd
 import numpy as np
@@ -34,6 +34,37 @@ from geb.workflows.io import read_geom, read_params, read_zarr
 from .evaluate import Evaluate
 from .forcing import Forcing
 from .hydrology import Hydrology
+
+
+def parse_overwrite_argument(name: str, value: bool | str) -> bool | Literal["auto"]:
+    """Parse an overwrite argument that may be passed as a string from the CLI.
+
+    Values passed with `geb exec <method> --method-arg KEY=VALUE` arrive as strings,
+    so these are converted to a boolean or 'auto' here.
+
+    Args:
+        name: Name of the argument, used in the error message.
+        value: The value to parse. Either a boolean, 'auto', or a string such as
+            "true" or "false".
+
+    Returns:
+        The parsed value: True, False or 'auto'.
+
+    Raises:
+        ValueError: If the value cannot be interpreted as a boolean or 'auto'.
+    """
+    if isinstance(value, bool):
+        return value
+    normalized: str = str(value).strip().lower()
+    if normalized in ("true", "1", "yes"):
+        return True
+    if normalized in ("false", "0", "no"):
+        return False
+    if normalized == "auto":
+        return "auto"
+    raise ValueError(
+        f"Invalid value {value!r} for {name}, expected true, false or auto."
+    )
 
 
 class GEBModelVariables(Bucket):
@@ -1023,15 +1054,30 @@ class GEBModel(Module):
                 f"Run start time does not match the stored time range. Stored: {self.var._run_start}, Configured: {self.run_start}"
             )
 
-    def estimate_return_periods(self, run_name: str = "spinup") -> None:
+    def estimate_return_periods(
+        self,
+        run_name: str = "spinup",
+        overwrite_flood_maps: bool | str | None = None,
+    ) -> None:
         """Estimate flood maps for different return periods.
 
         Args:
             run_name: Name of the run. Defaults to "spinup".
+            overwrite_flood_maps: Whether to regenerate flood maps that already exist
+                in the output folder: true, false or 'auto' (regenerate when a SFINCS
+                model was rebuilt or the inputs of the maps changed). Can be passed
+                from the CLI with `--method-arg overwrite_flood_maps=true`. If None,
+                `hazards.floods.overwrite` from the config is used.
 
         Raises:
             FileNotFoundError: If the initial conditions checkpoint folder does not exist.
         """
+        if overwrite_flood_maps is None:
+            overwrite_flood_maps = self.config["hazards"]["floods"]["overwrite"]
+        overwrite: bool | Literal["auto"] = parse_overwrite_argument(
+            "overwrite_flood_maps", overwrite_flood_maps
+        )
+
         current_time: datetime.datetime = self.run_start
 
         checkpoint_path: Path = self.get_checkpoint_path(
@@ -1060,7 +1106,9 @@ class GEBModel(Module):
         if subbasins["is_coastal"].any():
             generate_storm_surge_hydrographs(self)
 
-        self.hazard_driver.floods.get_return_period_maps(run_name)
+        self.hazard_driver.floods.get_return_period_maps(
+            run_name, overwrite_flood_maps=overwrite
+        )
 
     def evaluate(self, *args: Any, **kwargs: Any) -> Any:
         """Call the evaluator to evaluate the model results.
