@@ -644,9 +644,9 @@ def test_decide_household_strategy_passes_separate_discount_and_loan_parameters(
         income=SimpleNamespace(data=np.array([5_000.0, 10_000.0])),
         risk_perception=SimpleNamespace(data=np.array([0.5, 0.5])),
         adaptation_costs=_ArrayHolder(np.array([200.0, 200.0])),
-        time_adapted=np.array([0, 0], dtype=np.int32),
-        adapted=np.array([0, 0], dtype=np.int8),
-        relocated=np.zeros(2, dtype=np.int8),
+        time_adapted=_ArrayHolder(np.array([0, 0], dtype=np.int32)),
+        adapted=_ArrayHolder(np.array([0, 0], dtype=np.int8)),
+        relocated=_ArrayHolder(np.zeros(2, dtype=np.int8)),
         adaptation_cost_scaler=1.0,
         ead_usd_per_year=_ArrayHolder(np.zeros(2)),
     )
