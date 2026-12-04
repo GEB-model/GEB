@@ -232,7 +232,12 @@ class RiverWidthConfig(BaseModel):
 
     default_alpha: float = Field(
         ...,
-        description="Default alpha parameter for bankfull width = alpha * Q^beta.",
+        description=(
+            "Default alpha of the width relation W = alpha * Q^beta: used where no "
+            "observed width can be reached along the river network, for the wetted "
+            "width of the small streams and lake outlets, and for the placeholders of "
+            "the first spinup year (no simulated discharge yet)."
+        ),
     )
     beta: float = Field(
         ...,
@@ -254,13 +259,6 @@ class RiverDepthConfig(BaseModel):
         ...,
         gt=0.0,
         description="Power-law cross-sectional shape exponent r (0.5 for parabolic channel).",
-    )
-    use_observed_width_as_bankfull: bool = Field(
-        ...,
-        description=(
-            "Whether to use observed channel width directly as bankfull width. If False, "
-            "reverts to using reach-specific alpha for expected width."
-        ),
     )
 
 
@@ -292,7 +290,8 @@ class FloodProtectionConfig(BaseModel):
         ge=0.0,
         description=(
             "River reaches with a smaller upstream area (km2) are natural: no levees, "
-            "the channel holds the bankfull (about 2-year) discharge."
+            "the channel holds the bankfull discharge (return period 1.0-3.2 years, "
+            "depending on the climate)."
         ),
     )
     building_density_threshold_per_km2: float = Field(
@@ -336,15 +335,32 @@ class RoutingConfig(BaseModel):
         ),
     )
     mannings_n_multiplier: float = Field(
-        ..., ge=0.0, description="Manning's n multiplier."
+        ...,
+        ge=0.0,
+        description=(
+            "Factor on the Manning roughness of the channels and small streams;"
+            " 1.0 (default) is the physically based value. Only for calibration in "
+            "individual case studies; the model is developed and evaluated with 1.0."
+        ),
     )
     bankfull_discharge_multiplier: float = Field(
         ...,
         gt=0.0,
-        description="Calibration multiplier for bankfull discharge (Q_bf) used to determine channel geometry and overbank spill capacity.",
+        description=(
+            "Factor on the bankfull discharge (Q_bf) that sizes the channels (width, "
+            "depth and levee height);"
+            " 1.0 (default) is the physically based value. Only for calibration in "
+            "individual case studies; the model is developed and evaluated with 1.0."
+        ),
     )
     lake_outflow_multiplier: float = Field(
-        ..., ge=0.0, description="Lake outflow multiplier."
+        ...,
+        ge=0.0,
+        description=(
+            "Factor on the outflow coefficient of the lakes;"
+            " 1.0 (default) is the physically based value. Only for calibration in "
+            "individual case studies; the model is developed and evaluated with 1.0."
+        ),
     )
     retention_basins: RetentionBasinsConfig = Field(
         ..., description="Retention basins configuration."
@@ -381,7 +397,7 @@ class LandSurfaceConfig(BaseModel):
     interflow_structural_depth_m: float = Field(
         ...,
         gt=0.0,
-        description="e-folding depth (m) of the structural lateral conductivity used for interflow: K_structure(z) = K_structure(0) exp(-z / depth) at the middle of each layer.",
+        description="e-folding depth (m) of the soil structure (macropores, root and animal channels). Sets how interflow, structural drainage and macropore storage decline with depth.",
     )
     max_snow_holding_capacity_m: float = Field(
         ...,
@@ -397,17 +413,12 @@ class LandSurfaceConfig(BaseModel):
     crust_formation_rain_mm: float = Field(
         ...,
         gt=0.0,
-        description="Rain on exposed soil (mm) over which a surface crust develops after the soil surface was loosened by frost or tillage: the conductivity of exposed soil falls towards the fully crusted value as exp(-rain / this value).",
+        description="Rain on exposed soil (mm) over which a surface crust develops after frost or tillage loosened the surface (e-folding amount).",
     )
     grassland_root_depth_m: float = Field(
         ...,
         gt=0.0,
         description="Rooting depth of grassland and of cropland outside the growing season (m).",
-    )
-    regolith_vertical_conductivity_divisor: float = Field(
-        ...,
-        ge=1.0,
-        description="Factor by which the vertical saturated conductivity of the weathered-rock (regolith) layer below 2 m is lower than that of its fine earth, outside karst. Water then perches on the weathered rock and leaves as interflow. Karst keeps the full conductivity (area-weighted by the karst fraction). Applied in the spinup.",
     )
     slope_dependent_soil_depth_factor: float = Field(
         ...,
@@ -485,21 +496,17 @@ class KarstConfig(BaseModel):
         le=1.0,
         description="Fraction of runoff and interflow captured on karst land below the swallowing ceiling (0–1).",
     )
-    release_time_days: float = Field(
+    epikarst_release_time_days: float = Field(
         ...,
         gt=0.0,
         allow_inf_nan=False,
-        description="Exponential release time (days): after this many dry days, exp(-1) of the initial storage remains (about 36.8%).",
+        description="Release time (days) of the epikarst, the store between the soil and the karst conduits (Fiorillo, 2014).",
     )
-    vertical_conductivity_multiplier: float = Field(
-        ...,
-        ge=1.0,
-        description="Multiplier for vertical saturated hydraulic conductivity in karst areas (>= 1.0).",
-    )
-    drainage_response_time_days: float = Field(
+    conduit_spacing_m: float = Field(
         ...,
         gt=0.0,
-        description="Time in which groundwater above the drain level leaves the karst part (karst fraction) of a cell (days); conduits drain much faster than the rock matrix.",
+        allow_inf_nan=False,
+        description="Distance between karst conduits (m); sets how fast the rock matrix drains to them (Kovacs et al., 2005).",
     )
 
 

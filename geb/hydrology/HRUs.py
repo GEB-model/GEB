@@ -768,6 +768,7 @@ class HRUVariables(Bucket):
     lambda_pore_size_distribution: TwoDArrayFloat32
     horizontal_saturated_hydraulic_conductivity_m_per_s: TwoDArrayFloat32
     vertical_saturated_hydraulic_conductivity_m_per_s: TwoDArrayFloat32
+    regolith_fine_earth_vertical_conductivity_m_per_s: ArrayFloat32
     organic_matter_percentage: TwoDArrayFloat32
     bulk_density_kg_per_dm3: TwoDArrayFloat32
     thermal_conductivity_saturated_unfrozen_W_per_m_K: TwoDArrayFloat32
@@ -800,6 +801,8 @@ class HRUVariables(Bucket):
     wetting_front_suction_head_m: ArrayFloat32
     wetting_front_moisture_deficit: ArrayFloat32
     crust_rain_m: ArrayFloat32
+    macropore_contact_time_s: ArrayFloat32
+    macropore_storage_m: ArrayFloat32
     green_ampt_active_layer_idx: ArrayInt32
     hillslope_length_m: ArrayFloat32
 

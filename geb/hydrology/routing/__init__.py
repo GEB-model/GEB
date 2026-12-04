@@ -32,32 +32,49 @@ from geb.module import Module
 from geb.numba_config import NUMBA_CACHE
 from geb.store import Bucket
 from geb.workflows import TimingModule, balance_check
-from geb.workflows.extreme_value_analysis import ReturnPeriodModel
-from geb.workflows.flood_protection import read_flood_protection_standards
+from geb.workflows.extreme_value_analysis import (
+    ReturnPeriodModel,
+    gpd_return_level as gpd_return_level,
+)
+from geb.workflows.flood_protection import (
+    read_flood_protection,
+)
 from geb.workflows.io import read_geom, read_table
-from geb.workflows.river_network import propagate_downstream, propagate_upstream
+from geb.workflows.river_network import (
+    propagate_downstream as propagate_downstream,
+    propagate_upstream as propagate_upstream,
+)
 from geb.workflows.roughness import get_floodplain_mannings_n
 
+from .channels import Channels
 from .geometry import (
-    NUM_FLOODPLAIN_LEVELS,
-    bankfull_mean_depth_for_jarrett_roughness,
-    bankfull_width_from_upstream_area,
+    FLOODPLAIN_PROFILE_DEPTHS as FLOODPLAIN_PROFILE_DEPTHS,
+    NUM_FLOODPLAIN_LEVELS as NUM_FLOODPLAIN_LEVELS,
+    bankfull_mean_depth_for_roughness as bankfull_mean_depth_for_roughness,
+    bankfull_width_from_upstream_area as bankfull_width_from_upstream_area,
     channel_mannings_n,
     compute_hydraulic_geometry_width,
     compute_top_width_from_depth,
     estimate_outflow_height,
     get_lake_factor,
     get_lake_outlet_width,
+    normal_channel_depth_m as normal_channel_depth_m,
 )
 from .kinematic import update_node_kinematic as update_node_kinematic
 from .local_inertial import LocalInertial as LocalInertial
-from .solver import solve_steady_backwater_network
+from .river_surface import (
+    MINIMUM_KINEMATIC_SLOPE_M_PER_M,
+    MINIMUM_RESOLVED_CHANNEL_WIDTH_M,
+    MINIMUM_WATER_SURFACE_SLOPE_M_PER_M as MINIMUM_WATER_SURFACE_SLOPE_M_PER_M,
+    get_bank_height_m,
+    get_meander_roughness_factor as get_meander_roughness_factor,
+    get_reach_sinuosity as get_reach_sinuosity,
+    get_river_surface_slope_m_per_m,
+    place_channels_below_bank_top,
+)
 
 if TYPE_CHECKING:
     from geb.model import GEBModel, Hydrology
-
-
-MINIMUM_KINEMATIC_SLOPE_M_PER_M: np.float32 = np.float32(1e-4)
 
 
 def get_discharge_per_river(
@@ -150,7 +167,7 @@ def get_river_representative_xys(
     return xys
 
 
-@njit(fastmath=True, parallel=True)
+@njit(parallel=True, cache=NUMBA_CACHE)
 def calculate_wetted_channel_area(
     use_kinematic: ArrayBool,
     water_stage_m: ArrayFloat32,
@@ -228,7 +245,39 @@ def calculate_wetted_channel_area(
         )
 
 
-@njit(fastmath=True, parallel=True)
+@njit(parallel=True, cache=NUMBA_CACHE)
+def update_max_depth_above_bank(
+    water_stage_m: ArrayFloat32,
+    bed_elevation_m: ArrayFloat32,
+    bankfull_depth_m: ArrayFloat32,
+    is_river_channel: ArrayBool,
+    max_depth_above_bank_m: ArrayFloat32,
+) -> None:
+    """Raises the running maximum of the water depth above the bank top in place.
+
+    The depth above the bank top is the water stage minus the bank top (channel bed
+    plus bankfull depth); it is negative while the water stays within the banks.
+    The bank top is not the levee crest: on a river with levees a positive value means
+    the water stands above the banks between the levees, not that the floodplain
+    behind them is flooded. Cells that are not river channels are left unchanged.
+
+    Args:
+        water_stage_m: Water surface elevation per cell (m).
+        bed_elevation_m: Channel bed elevation per cell (m).
+        bankfull_depth_m: Bankfull channel depth per cell (m).
+        is_river_channel: Whether a cell is a river channel of the local inertial routing.
+        max_depth_above_bank_m: Running maximum per cell (m), updated in place.
+    """
+    for i in prange(water_stage_m.size):
+        if is_river_channel[i]:
+            depth_above_bank_m = water_stage_m[i] - (
+                bed_elevation_m[i] + bankfull_depth_m[i]
+            )
+            if depth_above_bank_m > max_depth_above_bank_m[i]:
+                max_depth_above_bank_m[i] = depth_above_bank_m
+
+
+@njit(parallel=True, cache=NUMBA_CACHE)
 def calculate_potential_river_evaporation(
     potential_evaporation_m: ArrayFloat32,
     wetted_channel_area_m2: ArrayFloat32,
@@ -248,7 +297,7 @@ def calculate_potential_river_evaporation(
         )
 
 
-@njit(fastmath=True, parallel=True)
+@njit(parallel=True, cache=NUMBA_CACHE)
 def calculate_potential_river_transmission_loss(
     wetted_channel_area_m2: ArrayFloat32,
     riverbed_hydraulic_conductivity_m_s: ArrayFloat32,
@@ -321,7 +370,7 @@ def calculate_potential_river_transmission_loss(
         )
 
 
-@njit(fastmath=True)
+@njit(cache=NUMBA_CACHE)
 def _accumulate_waterbody_runoff_and_evaporation(
     active_wb_cells: ArrayInt32,
     wb_cell_indices: ArrayInt32,
@@ -376,7 +425,7 @@ def _accumulate_waterbody_runoff_and_evaporation(
             wb_act_evap_buf[w] = np.float32(0.0)
 
 
-@njit(fastmath=True)
+@njit(cache=NUMBA_CACHE)
 def _compute_retention_basin_evaporation(
     retention_cell_indices: ArrayInt32,
     retention_cell_basin_ids: ArrayInt32,
@@ -491,6 +540,11 @@ class RoutingVariables(Bucket):
 
     discharge_step_count: int
     sum_of_all_discharge_steps: ArrayFloat64
+    annual_peak_discharge_m3_s: ArrayFloat32
+    water_surface_slope_at_annual_peak_m_per_m: ArrayFloat32
+    sum_of_log_flood_slope: ArrayFloat64
+    flood_slope_years: ArrayInt32
+    closed_flood_slope_years: int
     rivers: gpd.GeoDataFrame
     river_ids: ArrayInt32
     river_ids_no_waterbodies_removed: ArrayInt32
@@ -653,9 +707,11 @@ class Routing(Module):
     var: RoutingVariables
     inflow: dict[tuple[int, int], ArrayFloat32]
     floodplain_profile_widths_m: TwoDArrayFloat32
+    floodplain_dead_storage_areas_m2: TwoDArrayFloat32
     floodplain_side_slope_m_per_m: ArrayFloat32
     use_kinematic: ArrayBool
     shape_exponent: ArrayFloat32
+    daily_max_depth_above_bank_m: ArrayFloat32
 
     def __init__(self, model: GEBModel, hydrology: Hydrology) -> None:
         """Initialize the Routing module.
@@ -868,14 +924,13 @@ class Routing(Module):
         if self.model.in_spinup:
             self.spinup()
 
-    def load_rivers(
-        self,
-        grid_linear_mapping: TwoDArrayInt32,
-    ) -> tuple[gpd.GeoDataFrame, ArrayInt32, ArrayInt32]:
-        """Load the river network geometries.
+    @cached_property
+    def channels(self) -> Channels:
+        """Channel sizing: bankfull discharge, width, depth and levees (see Channels)."""
+        return Channels(self)
 
-        Args:
-            grid_linear_mapping: A 2D array mapping grid cells to linear indices.
+    def load_rivers(self) -> tuple[gpd.GeoDataFrame, ArrayInt32, ArrayInt32]:
+        """Load the river network geometries.
 
         Returns:
             A GeoDataFrame containing the river network geometries, the updated river IDs and the original river IDs before removing waterbodies.
@@ -889,7 +944,6 @@ class Routing(Module):
         is_waterbody: TwoDArrayBool = np.isin(raw_wb_id, active_ids)
 
         rivers: gpd.GeoDataFrame = read_geom(self.model.files["geom"]["routing/rivers"])
-        rivers["return_period_2_years_daily_m3_per_s"] = np.nan
         rivers["width_is_observed"] = rivers["width"].notnull()
         rivers["levee_depth"] = np.nan
 
@@ -955,19 +1009,16 @@ class Routing(Module):
         rivers["represented_in_grid"] = rivers["hydrography_xy"].apply(
             lambda xys: len(xys) > 0
         )
-        rivers["hydrography_linear"] = rivers["hydrography_xy"].apply(
-            lambda xys: np.array(
-                [grid_linear_mapping[xy[1], xy[0]].item() for xy in xys]
-            )
-        )
-        self._assign_flood_protection_standards(rivers)
         return rivers, river_ids_compressed, river_ids_no_waterbodies_removed
 
     def _assign_flood_protection_standards(self, rivers: gpd.GeoDataFrame) -> None:
-        """Assign flood protection standards (years) to the rivers in place.
+        """Assign flood protection standards (years) and flags to the rivers in place.
 
-        The standards follow from the reach data of the build and the flood protection
-        configuration (see ``geb.workflows.flood_protection``), capped at 100 years.
+        The standards (``flood_protection_standard``) and whether a reach is protected
+        (``has_flood_protection``) follow from the reach data of the build and the flood
+        protection configuration (see ``geb.workflows.flood_protection``), with the
+        standards capped at 100 years. Assigned at every model start (set_router), so a
+        run uses the current configuration.
 
         Every river reach represented in the routing grid must have a protection standard
         in whole years in the table, because protected reaches are designed for the
@@ -984,7 +1035,9 @@ class Routing(Module):
                 a protection standard that is not a whole number of years.
         """
         table_key: str = "flood_protection_standards/flood_protection_standards"
-        protection_standards: pd.Series = read_flood_protection_standards(
+        protection_standards: pd.Series
+        protected_reaches: pd.Series
+        protection_standards, protected_reaches = read_flood_protection(
             table_path=self.model.files["table"][table_key],
             flood_protection_config=self.config["flood_protection"],
         )
@@ -1015,976 +1068,125 @@ class Routing(Module):
         rivers["flood_protection_standard"] = (
             rivers.index.to_series().map(protection_standards).values.astype(np.float32)
         )
-
-    def _update_rivers_geometry(
-        self,
-        width_grid: ArrayFloat32,
-        depth_grid: ArrayFloat32,
-        manning_grid: ArrayFloat32,
-        floodplain_profile_widths_grid_m: TwoDArrayFloat32,
-        floodplain_side_slope_grid_m_per_m: ArrayFloat32,
-        levee_depth_grid: ArrayFloat32,
-        shape_exponent_grid: ArrayFloat32,
-    ) -> None:
-        """Update bankfull width, depth, and Manning's n on river reaches GeoDataFrame from routing grid arrays.
-
-        Aggregates bankfull width (meters), depth (meters), Manning roughness, and 10-point floodplain profile
-        widths across all grid cells belonging to each river reach, assigning reach-average values directly
-        to self.var.rivers.
-
-        Notes:
-            During model execution, channel geometry is updated dynamically during the spinup period.
-            When fix_river_geometry_after_spinup is True (the default), river geometry is kept
-            fixed after spinup and this method is not called during the run period.
-
-        Args:
-            width_grid: Bankfull channel width per routing grid cell (meters).
-            depth_grid: Bankfull channel depth per routing grid cell (meters).
-            manning_grid: Channel Manning roughness per routing grid cell (s/m^(1/3)).
-            floodplain_profile_widths_grid_m: 10-point cross-sectional top widths at fixed depth levels per routing grid cell (meters).
-            floodplain_side_slope_grid_m_per_m: Valley side-slope ratio z per routing grid cell (m/m horizontal:vertical).
-            levee_depth_grid: Levee crest channel depth per routing grid cell (meters), assigned as
-                reach averages to self.var.rivers['levee_depth'].
-            shape_exponent_grid: Power-law cross-sectional shape exponent of the channel
-                per routing grid cell (dimensionless, 0.5: parabolic), assigned as reach
-                averages to self.var.rivers['shape_exponent'].
-        """
-        valid_river_cell_mask: ArrayBool = self.var.river_ids != -1
-        valid_reach_ids: ArrayInt32 = self.var.river_ids[valid_river_cell_mask]
-        valid_widths: ArrayFloat32 = width_grid[valid_river_cell_mask]
-        valid_depths: ArrayFloat32 = depth_grid[valid_river_cell_mask]
-        valid_mannings: ArrayFloat32 = manning_grid[valid_river_cell_mask]
-
-        raw_slope: ArrayFloat32 = self.grid.var.river_slope_m_per_m
-        assert raw_slope.shape == valid_river_cell_mask.shape, (
-            f"river_slope_m_per_m shape {raw_slope.shape} does not match routing grid {valid_river_cell_mask.shape}"
+        # Kept apart from the standard: a protected reach with a FLOPROS standard of 2
+        # years has the same standard as a natural reach (see get_protected_rivers).
+        rivers["has_flood_protection"] = (
+            rivers.index.to_series()
+            .map(protected_reaches)
+            .fillna(False)
+            .to_numpy(dtype=bool)
         )
-        grid_dict: dict[str, Any] = {
-            "river_id": valid_reach_ids,
-            "width": valid_widths,
-            "depth": valid_depths,
-            "manning": valid_mannings,
-            "slope": raw_slope[valid_river_cell_mask],
-            "river_width_alpha": self.var.river_width_alpha[valid_river_cell_mask],
-            "river_width_beta": self.var.river_width_beta[valid_river_cell_mask],
-            "levee_depth": levee_depth_grid[valid_river_cell_mask],
-            "shape_exponent": shape_exponent_grid[valid_river_cell_mask],
-        }
-        grid_dict["floodplain_side_slope_m_per_m"] = floodplain_side_slope_grid_m_per_m[
-            valid_river_cell_mask
-        ]
-        cols: list[str] = [
-            "width",
-            "depth",
-            "manning",
-            "slope",
-            "river_width_alpha",
-            "river_width_beta",
-            "floodplain_side_slope_m_per_m",
-            "levee_depth",
-            "shape_exponent",
-        ]
-        for k in range(NUM_FLOODPLAIN_LEVELS):
-            col_k: str = f"floodplain_profile_width_{k}_m"
-            grid_dict[col_k] = floodplain_profile_widths_grid_m[
-                valid_river_cell_mask, k
-            ]
-            cols.append(col_k)
-
-        df_grid: pd.DataFrame = pd.DataFrame(grid_dict)
-        reach_means: pd.DataFrame = df_grid.groupby("river_id").mean()
-        self.var.rivers.loc[reach_means.index, cols] = reach_means[cols].astype(
-            np.float64
-        )
-
-        has_observed_cell: ArrayBool = ~np.isnan(
-            self.var.observed_average_river_width[valid_river_cell_mask]
-        )
-        df_grid["width_is_observed"] = has_observed_cell
-        reach_obs: pd.Series | pd.DataFrame = df_grid.groupby("river_id")[
-            "width_is_observed"
-        ].any()
-        self.var.rivers.loc[reach_obs.index, "width_is_observed"] = reach_obs.astype(
-            bool
-        )
-
-        self._estimate_unrepresented_rivers_geometry()
-
-        represented_rivers: pd.DataFrame = self.var.rivers[
-            self.var.rivers["represented_in_grid"]
-        ]
-        assert (
-            represented_rivers["width"].notnull().all()
-            and represented_rivers["depth"].notnull().all()
-            and represented_rivers["manning"].notnull().all()
-        ), (
-            "All rivers represented in the grid must have width, depth, and manning defined."
-        )
-
-    def _estimate_unrepresented_rivers_geometry(self) -> None:
-        """Estimate bankfull discharge and hydraulic geometry for rivers not represented in grid.
-
-        Traverses unrepresented river reaches in topological order (using Shreve stream order)
-        and calculates bankfull discharge, river width parameters (alpha, beta), and Manning
-        roughness based on their upstream river network. Width is estimated using downstream
-        hydraulic geometry and depth is derived via Manning normal depth inversion:
-            h_bf = (r + 1) * (n * Q_bf / (W * sqrt(S)))^0.6
-        Reaches without upstream rivers are not assigned geometry and retain NaN.
-
-        Notes:
-            Bankfull discharge is the sum of upstream bankfull discharges (m3/s).
-            Parameters (alpha, beta, manning) are combined using discharge-weighted
-            averaging across upstream segments, which ensures scaling consistency.
-        """
-        unrepresented_mask: pd.Series = ~self.var.rivers["represented_in_grid"]
-        if not unrepresented_mask.any():
-            return
-
-        depth_params: dict[str, Any] = self.config["river_depth"]
-        min_depth_m: float = float(depth_params["min_depth_m"])
-        default_missing_width: float = float(self.default_missing_channel_width)
-        shape_exponent: float = float(depth_params["shape_exponent"])
-        shape_factor: float = shape_exponent + 1.0
-
-        rivers: gpd.GeoDataFrame = self.var.rivers
-
-        # Build upstream adjacency mapping: downstream reach -> list of upstream reaches
-        downstream_ids: dict[int, Any] = rivers["downstream_ID"].to_dict()
-        upstream_map: dict[int, list[int]] = {}
-        for u_idx, ds_id in downstream_ids.items():
-            if pd.notna(ds_id):
-                upstream_map.setdefault(int(ds_id), []).append(int(u_idx))
-
-        # Traverse unrepresented reaches from upstream to downstream using shreve_stream_order
-        unrepresented_reaches: pd.Index = (
-            rivers.loc[unrepresented_mask].sort_values("shreve_stream_order").index
-        )
-
-        for reach_id in unrepresented_reaches:
-            upstream_reaches: list[int] = upstream_map.get(reach_id, [])
-            if not upstream_reaches:
-                continue
-
-            up: pd.DataFrame = rivers.loc[upstream_reaches]
-            valid_up: pd.DataFrame = up[up["width"].notnull() & up["depth"].notnull()]
-            if valid_up.empty:
-                continue
-
-            assert (valid_up["width"] > 0).all(), (
-                f"Upstream river widths for reach {reach_id} must be strictly positive."
-            )
-            assert (valid_up["river_width_alpha"] > 0).all(), (
-                f"Upstream river_width_alpha for reach {reach_id} must be strictly positive."
-            )
-            assert (valid_up["river_width_beta"] > 0).all(), (
-                f"Upstream river_width_beta for reach {reach_id} must be strictly positive."
-            )
-
-            # Upstream discharge: simulated Q2 or width inversion proxy
-            q_inv: pd.Series = (valid_up["width"] / valid_up["river_width_alpha"]) ** (
-                1.0 / valid_up["river_width_beta"]
-            )
-            q_sim: pd.Series = valid_up["return_period_2_years_daily_m3_per_s"]
-            upstream_q: np.ndarray = np.where(
-                q_sim.notnull() & (q_sim > 0), q_sim, q_inv
-            )
-            raw_summed_q: float = float(upstream_q.sum())
-            assert raw_summed_q > 0.0, (
-                f"Combined bankfull discharge for reach {reach_id} must be strictly positive."
-            )
-
-            weights: np.ndarray = upstream_q / raw_summed_q
-
-            # Discharge-weighted average parameters
-            combined_alpha: float = float(
-                (weights * valid_up["river_width_alpha"]).sum()
-            )
-            combined_beta: float = float((weights * valid_up["river_width_beta"]).sum())
-            combined_manning: float = max(
-                float((weights * valid_up["manning"]).sum()), 0.01
-            )
-
-            # Calibrated bankfull discharge for deriving geometry
-            bankfull_q: float = raw_summed_q * float(self.bankfull_discharge_multiplier)
-            assert bankfull_q > 0.0, (
-                f"Bankfull discharge for reach {reach_id} must be strictly positive."
-            )
-
-            # Width: propagate observed width or estimate from downstream hydraulic geometry
-            has_observed_upstream: bool = bool(valid_up["width_is_observed"].any())
-            reach_already_observed: bool = bool(
-                rivers.loc[reach_id, "width_is_observed"]
-            ) and bool(pd.notnull(rivers.loc[reach_id, "width"]))
-
-            is_observed: bool = False
-            estimated_width: float
-            if reach_already_observed:
-                estimated_width = float(rivers.loc[reach_id, "width"])
-                is_observed = True
-            elif has_observed_upstream:
-                # Inherit and combine upstream channel widths using Leopold-Maddock power-law
-                # summation W = (sum W_i^(1/beta))^beta (simplified to sqrt(sum W_i^2) for beta=0.5).
-                sum_w_powers: float = float(
-                    (valid_up["width"] ** (1.0 / valid_up["river_width_beta"])).sum()
-                )
-                estimated_width = max(
-                    sum_w_powers**combined_beta,
-                    default_missing_width,
-                )
-                is_observed = True
-            else:
-                estimated_width = max(
-                    combined_alpha * (bankfull_q**combined_beta),
-                    default_missing_width,
-                )
-
-            assert estimated_width > 0.0, (
-                f"Estimated width for reach {reach_id} must be strictly positive."
-            )
-
-            reach_slope_raw: Any = (
-                rivers.loc[reach_id, "slope"] if "slope" in rivers.columns else np.nan
-            )
-            if pd.notnull(reach_slope_raw) and float(reach_slope_raw) > 0.0:
-                slope_val: float = float(reach_slope_raw)
-            elif "slope" in valid_up and valid_up["slope"].notnull().any():
-                slope_val = float(valid_up["slope"].mean())
-            else:
-                slope_val = float(MINIMUM_KINEMATIC_SLOPE_M_PER_M)
-
-            eff_slope: float = max(slope_val, float(MINIMUM_KINEMATIC_SLOPE_M_PER_M))
-            mean_channel_depth: float = (
-                (combined_manning * bankfull_q)
-                / (estimated_width * float(np.sqrt(eff_slope)))
-            ) ** 0.6
-            estimated_depth: float = max(
-                shape_factor * mean_channel_depth,
-                min_depth_m,
-            )
-
-            alpha_to_assign: float = (
-                estimated_width / (bankfull_q**combined_beta)
-                if is_observed and bankfull_q > 0.0
-                else combined_alpha
-            )
-
-            rivers.loc[
-                reach_id,
-                [
-                    "width",
-                    "depth",
-                    "manning",
-                    "river_width_alpha",
-                    "river_width_beta",
-                    "return_period_2_years_daily_m3_per_s",
-                    "width_is_observed",
-                    "shape_exponent",
-                ],
-            ] = [
-                float(estimated_width),
-                float(estimated_depth),
-                float(combined_manning),
-                float(alpha_to_assign),
-                float(combined_beta),
-                float(raw_summed_q),
-                bool(is_observed),
-                shape_exponent,
-            ]
-
-            # Levee height scales with the discharge-weighted upstream levee-to-bankfull depth ratio
-            levee_ratio: float = float(
-                (weights * (valid_up["levee_depth"] / valid_up["depth"])).sum()
-            )
-            rivers.loc[reach_id, "levee_depth"] = float(estimated_depth * levee_ratio)
-
-    @property
-    def bankfull_discharge_multiplier(self) -> float:
-        """Calibration multiplier for bankfull discharge.
-
-        Returns:
-            The bankfull discharge multiplier (dimensionless).
-        """
-        return self.model.config["hydrology"]["routing"][
-            "bankfull_discharge_multiplier"
-        ]
-
-    @property
-    def has_simulated_bankfull_q(self) -> bool:
-        """Whether simulated 2-year flood return periods are available for represented rivers."""
-        return bool(
-            self.var.rivers.loc[
-                self.var.rivers["represented_in_grid"],
-                "return_period_2_years_daily_m3_per_s",
-            ]
-            .notnull()
-            .any()
-        )
-
-    def calculate_bankfull_width(
-        self,
-        use_simulated_bankfull_q: bool,
-    ) -> ArrayFloat32:
-        """Calculate bankfull top channel width across the routing grid.
-
-        Uses observed widths where available. For unobserved channels, estimates width
-        via downstream hydraulic geometry (W = alpha * Q2^beta) if simulated 2-year flood
-        discharge is available, or defaults to default_missing_channel_width otherwise.
-        The coefficient alpha comes from the rivers with an observed width, filled along
-        the river network (see get_width_coefficient_from_observed_rivers).
-        The estimated width is not limited by the floodplain profile: the lowest levels
-        of the profile come from a 1 arc-second elevation model and are about one pixel
-        wide for rivers narrower than that. The floodplain widths are instead kept at
-        least as wide as the channel.
-
-        Args:
-            use_simulated_bankfull_q: Whether to estimate unobserved widths using
-                simulated 2-year flood return periods from self.var.rivers.
-
-        Returns:
-            Bankfull top channel width per routing grid cell (meters).
-
-        Raises:
-            ValueError: If use_simulated_bankfull_q is True but
-                'return_period_2_years_daily_m3_per_s' contains null values in self.var.rivers.
-        """
-        if use_simulated_bankfull_q:
-            q2_col: pd.Series = self.var.rivers.loc[
-                self.var.rivers["represented_in_grid"],
-                "return_period_2_years_daily_m3_per_s",
-            ]
-            if q2_col.isnull().any():
-                raise ValueError(
-                    "use_simulated_bankfull_q is True, but 'return_period_2_years_daily_m3_per_s' contains null values in self.var.rivers."
-                )
-            bankfull_discharge_m3_s: ArrayFloat32 = q2_col.reindex(
-                self.var.river_ids
-            ).values.astype(np.float32) * np.float32(self.bankfull_discharge_multiplier)
-            width_params: dict[str, Any] = self.config["river_width"]
-            default_alpha: np.float32 = np.float32(width_params["default_alpha"])
-            default_beta: np.float32 = np.float32(width_params["beta"])
-            use_observed_width_as_bankfull: bool = bool(
-                self.config["river_depth"]["use_observed_width_as_bankfull"]
-            )
-            alpha: ArrayFloat32 | np.float32 = (
-                self.get_width_coefficient_from_observed_rivers(
-                    bankfull_discharge_m3_s=bankfull_discharge_m3_s,
-                    default_alpha=default_alpha,
-                    beta=default_beta,
-                )
-                if use_observed_width_as_bankfull
-                else self.var.river_width_alpha
-            )
-            beta: ArrayFloat32 | np.float32 = (
-                default_beta
-                if use_observed_width_as_bankfull
-                else self.var.river_width_beta
-            )
-            estimated_width: ArrayFloat32 = np.maximum(
-                alpha * (np.maximum(bankfull_discharge_m3_s, np.float32(0.0)) ** beta),
-                np.float32(self.default_missing_channel_width),
-            )
-            raw_width = np.where(
-                np.isnan(self.var.observed_average_river_width),
-                np.where(
-                    self.var.river_ids == -1,
-                    np.float32(self.default_missing_channel_width),
-                    estimated_width,
-                ),
-                self.var.observed_average_river_width,
-            ).astype(np.float32)
-        else:
-            upstream_area_km2: ArrayFloat32 = (
-                self.grid.var.upstream_area / np.float32(1e6)
-            ).astype(np.float32)
-            estimated_width_from_area: ArrayFloat32 = np.maximum(
-                bankfull_width_from_upstream_area(upstream_area_km2),
-                np.float32(self.default_missing_channel_width),
-            )
-            raw_width = np.where(
-                np.isnan(self.var.observed_average_river_width),
-                np.where(
-                    self.var.river_ids == -1,
-                    np.float32(self.default_missing_channel_width),
-                    estimated_width_from_area,
-                ),
-                self.var.observed_average_river_width,
-            ).astype(np.float32)
-
-        return raw_width
-
-    def get_width_coefficient_from_observed_rivers(
-        self,
-        bankfull_discharge_m3_s: ArrayFloat32,
-        default_alpha: np.float32,
-        beta: np.float32,
-    ) -> ArrayFloat32:
-        """Coefficient of the width relation W = alpha * Q2^beta, filled along the river network.
-
-        Rivers differ in how wide they are for their discharge (incised gravel-bed rivers
-        are narrow, sand-bed lowland rivers wide), and neighbouring reaches of one river
-        system are alike. Where a river has an observed width, alpha = W / Q2^beta. This
-        is filled along the river network: first downstream (a reach below an observed
-        reach takes its value), then upstream (tributaries and headwaters take the value
-        of the river they flow into). River systems without any observed width keep the
-        default. Lakes and reservoirs are left out: their width is not that of a channel.
-
-        Args:
-            bankfull_discharge_m3_s: Bankfull (2-year flood) discharge per grid cell (m³/s).
-            default_alpha: Coefficient where no observed width can be reached along the network.
-            beta: Exponent of the width relation (-).
-
-        Returns:
-            The width coefficient alpha per grid cell.
-        """
-        observed_width: ArrayFloat32 = self.var.observed_average_river_width
-        is_river: ArrayBool = self.var.river_ids != -1
-        has_observed_width: ArrayBool = (
-            is_river
-            & ~np.isnan(observed_width)
-            & (observed_width > 0)
-            & (self.grid.var.waterbody_ids == -1)
-            & (bankfull_discharge_m3_s > 0)
-        )
-        alpha: ArrayFloat32 = np.full(observed_width.shape, np.nan, dtype=np.float32)
-        alpha[has_observed_width] = (
-            observed_width[has_observed_width]
-            / bankfull_discharge_m3_s[has_observed_width] ** beta
-        )
-        for propagate in (propagate_downstream, propagate_upstream):
-            alpha = propagate(
-                data=alpha,
-                idxs_ds=self._compressed_ds,
-                upstream_area=self.grid.var.upstream_area,
-                missing_val=np.nan,
-                mask=is_river,
-            )
-        return np.where(np.isnan(alpha), default_alpha, alpha).astype(np.float32)
-
-    def set_small_stream_geometry(
-        self,
-        bankfull_top_width_m: ArrayFloat32,
-        use_simulated_bankfull_q: bool,
-    ) -> None:
-        """Set the channel width and roughness of the small streams for the kinematic wave.
-
-        Cells that are not routed rivers carry the small streams (up to a few tens of
-        km2). Their water is routed with a kinematic wave, Q = (A / alpha)^(1 / beta) with
-        alpha = (n W^(2/3) / sqrt(S))^beta for a wide channel of width W. A stream that
-        keeps a width of half a metre at every flow gets ever deeper and faster, so each
-        small stream gets the width and roughness of its own channel:
-
-        - bankfull discharge: the 2-year flood per unit of upstream area of the river
-          the stream drains into, times its own upstream area; before a 2-year flood
-          has been simulated, the discharge that goes with the width below;
-        - width: W = alpha * Q2^beta with the coefficient of the river it drains into
-          (see get_width_coefficient_from_observed_rivers); before a 2-year flood has
-          been simulated, the width from the upstream area (Bieger et al., 2015, see
-          bankfull_width_from_upstream_area), as for unobserved rivers;
-        - roughness: Jarrett (1984) with the stream's own slope and bankfull depth.
-
-        Above the banks the water of a small stream also flows over its valley floor
-        (see update_node_kinematic); the valley floor comes from the floodplain profile
-        of the cell.
-
-        Sets the Manning coefficient of the cells that are not rivers, the storage
-        coefficient alpha of all cells and the channel and valley floor of the streams.
-
-        Args:
-            bankfull_top_width_m: Bankfull top channel width per cell (meters).
-            use_simulated_bankfull_q: Whether simulated 2-year floods are available.
-        """
-        width_params: dict[str, Any] = self.config["river_width"]
-        default_alpha: np.float32 = np.float32(width_params["default_alpha"])
-        beta: np.float32 = np.float32(width_params["beta"])
-        is_river: ArrayBool = self.var.river_ids != -1
-        upstream_area_m2: ArrayFloat32 = np.maximum(
-            self.grid.var.upstream_area, np.float32(1.0)
-        ).astype(np.float32)
-
-        width_from_area: ArrayFloat32 = np.maximum(
-            bankfull_width_from_upstream_area(upstream_area_m2 / np.float32(1e6)),
-            np.float32(self.default_missing_channel_width),
-        )
-        discharge_m3_s: ArrayFloat32 = (width_from_area / default_alpha) ** (
-            np.float32(1.0) / beta
-        )
-        stream_width_m: ArrayFloat32 = width_from_area
-        if use_simulated_bankfull_q:
-            two_year_discharge_m3_s: ArrayFloat32 = (
-                self.var.rivers.loc[
-                    self.var.rivers["represented_in_grid"],
-                    "return_period_2_years_daily_m3_per_s",
-                ]
-                .reindex(self.var.river_ids)
-                .values.astype(np.float32)
-            )
-            specific_q2: ArrayFloat32 = np.where(
-                is_river & (two_year_discharge_m3_s > 0),
-                two_year_discharge_m3_s / upstream_area_m2,
-                np.nan,
-            ).astype(np.float32)
-            width_coefficient: ArrayFloat32 = np.where(
-                is_river,
-                self.get_width_coefficient_from_observed_rivers(
-                    bankfull_discharge_m3_s=np.nan_to_num(
-                        two_year_discharge_m3_s, nan=0.0
-                    ),
-                    default_alpha=default_alpha,
-                    beta=beta,
-                ),
-                np.nan,
-            ).astype(np.float32)
-            # a small stream takes the values of the river it drains into
-            specific_q2 = propagate_upstream(
-                data=specific_q2,
-                idxs_ds=self._compressed_ds,
-                upstream_area=self.grid.var.upstream_area,
-                missing_val=np.nan,
-            )
-            width_coefficient = propagate_upstream(
-                data=width_coefficient,
-                idxs_ds=self._compressed_ds,
-                upstream_area=self.grid.var.upstream_area,
-                missing_val=np.nan,
-            )
-            has_river_below: ArrayBool = ~np.isnan(specific_q2) & ~np.isnan(
-                width_coefficient
-            )
-            discharge_m3_s = np.where(
-                has_river_below,
-                np.maximum(
-                    specific_q2 * upstream_area_m2,
-                    np.float32(self.default_minimum_discharge_m3_per_s),
-                ),
-                discharge_m3_s,
-            ).astype(np.float32)
-            stream_width_m = np.where(
-                has_river_below,
-                np.maximum(
-                    width_coefficient * discharge_m3_s**beta,
-                    np.float32(self.default_missing_channel_width),
-                ),
-                width_from_area,
-            ).astype(np.float32)
-
-        stream_mannings: ArrayFloat32 = channel_mannings_n(
-            slope_m_per_m=self.grid.var.river_slope_m_per_m,
-            hydraulic_radius_m=bankfull_mean_depth_for_jarrett_roughness(
-                slope_m_per_m=self.grid.var.river_slope_m_per_m,
-                discharge_m3_s=discharge_m3_s,
-                river_width_m=stream_width_m,
-            ),
-        ) * np.float32(
-            self.model.config["hydrology"]["routing"]["mannings_n_multiplier"]
-        )
-        self.grid.var.river_mannings = np.where(
-            is_river, self.grid.var.river_mannings, stream_mannings
-        ).astype(np.float32)
-        channel_width_m: ArrayFloat32 = np.where(
-            is_river, bankfull_top_width_m, stream_width_m
-        )
-        self.var.river_storage_alpha = (
-            (
-                self.grid.var.river_mannings
-                * channel_width_m ** np.float32(2.0 / 3.0)
-                / np.sqrt(self.grid.var.river_slope_m_per_m)
-            )
-            ** self.var.river_storage_beta
-        ).astype(np.float32)
-
-        # Valley floor of the small streams: above the banks the water also flows over
-        # the valley floor next to the channel, with the roughness of a floodplain. Its
-        # width is that of the valley profile half a metre above the stream, so steep
-        # streams in narrow valleys have none and streams in flat valley floors a wide one.
-        valley_width_m: ArrayFloat32 = np.nan_to_num(
-            self.floodplain_profile_widths_m[:, 2], nan=0.0
-        ).astype(np.float32)
-        floodplain_width_m: ArrayFloat32 = np.where(
-            is_river, np.float32(0.0), np.maximum(valley_width_m - stream_width_m, 0.0)
-        ).astype(np.float32)
-        self._stream_width_m: ArrayFloat32 = channel_width_m.astype(np.float32)
-        self._stream_floodplain_width_m: ArrayFloat32 = floodplain_width_m
-        self._stream_floodplain_conveyance: ArrayFloat32 = (
-            np.sqrt(self.grid.var.river_slope_m_per_m)
-            * floodplain_width_m
-            / self.get_floodplain_manning_n()
-        ).astype(np.float32)
-        # bankfull depth of the wide channel that carries the bankfull discharge
-        self._stream_bankfull_depth_m: ArrayFloat32 = np.where(
-            floodplain_width_m > 0,
-            self.var.river_storage_alpha
-            * discharge_m3_s**self.var.river_storage_beta
-            / channel_width_m,
-            np.inf,
-        ).astype(np.float32)
 
     @cached_property
-    def bank_elevation_m(self) -> ArrayFloat32:
-        """Bank elevation (DEM river surface) with lakes and reservoirs flattened to their outflow level.
-
-        The bankfull and levee depths are solved on this level; the router places the bed of
-        the river channels one bankfull depth below it. Read from disk once and cached: it is
-        used every day in the spinup (bankfull and levee depth) and is static.
+    def raw_dem_water_surface_m(self) -> ArrayFloat32:
+        """Water surface of the elevation model along the rivers (read once, static).
 
         Returns:
-            Bank elevation per grid cell (m).
+            Water surface elevation per grid cell (m).
         """
-        bed_elevation: ArrayFloat32 = self.grid.load2d(
-            self.model.files["grid"]["routing/bankfull_river_elevation_m"]
+        return self.grid.load2d(
+            self.model.files["grid"]["routing/dem_water_surface_elevation_m"]
         )
-        if self.hydrology.waterbodies.n > 0:
-            bed_elevation = self.hydrology.waterbodies.flatten_waterbody_elevations(
-                bed_elevation
-            )
-        return bed_elevation
 
-    def calculate_bankfull_depth(
-        self,
-        bankfull_top_width_m: ArrayFloat32,
-        use_simulated_bankfull_q: bool,
-    ) -> ArrayFloat32:
-        """Calculate bankfull channel depth across the routing grid.
+    @cached_property
+    def river_surface_m(self) -> ArrayFloat32:
+        """Water surface of the rivers without the steps of the elevation model.
 
-        Solves the 1D steady-state local inertial momentum equation (Standard Step Method)
-        along the river network for local inertial reaches (river_ids != -1) from downstream
-        boundary controls (ocean, lake, or terminal sinks) upstream to headwaters, capturing M1
-        backwater deepening and relaxing to Manning normal depth on steep reaches:
-            h_norm = (r + 1) * (n * Q / (W * sqrt(S)))^0.6
-        For kinematic wave reaches (river_ids == -1), bankfull depth is directly calculated via
-        Manning's normal depth inversion, which matches the kinematic wave conveyance equation.
-
-        When use_simulated_bankfull_q is True, simulated 2-year flood discharge Q_2 (from
-        self.var.rivers['return_period_2_years_daily_m3_per_s']) is mapped to grid cells.
-        When False (e.g. during the first year of simulation or during spinup), empirical
-        width inversion proxy is used.
-
-        Args:
-            bankfull_top_width_m: Bankfull top channel width per cell (meters).
-            use_simulated_bankfull_q: Whether to use simulated 2-year flood return periods from
-                self.var.rivers. Must be False during the first year of simulation or spinup.
+        The stream level of the whole model (routing, groundwater, lakes), made in the
+        build (setup_river_surface).
 
         Returns:
-            Bankfull centerline channel depth per cell (meters).
-
-        Raises:
-            ValueError: If use_simulated_bankfull_q is True but
-                'return_period_2_years_daily_m3_per_s' contains null values in self.var.rivers,
-                or if calculated bankfull depth exceeds 250 m.
+            Water surface elevation per grid cell (m).
         """
-        width_params: dict[str, Any] = self.config["river_width"]
-        default_alpha: np.float32 = np.float32(width_params["default_alpha"])
-        default_beta: np.float32 = np.float32(width_params["beta"])
-
-        depth_params: dict[str, Any] = self.config["river_depth"]
-        min_depth_m: np.float32 = np.float32(depth_params["min_depth_m"])
-        shape_exponent_value: np.float32 = np.float32(depth_params["shape_exponent"])
-        use_observed_width_as_bankfull: bool = bool(
-            depth_params["use_observed_width_as_bankfull"]
-        )
-
-        discharge_from_width_m3_s: ArrayFloat32
-        alpha: ArrayFloat32 | None = None
-        beta: ArrayFloat32 | None = None
-        discharge_multiplier: np.float32 = np.float32(
-            self.bankfull_discharge_multiplier
-        )
-        if use_observed_width_as_bankfull:
-            # Downstream hydraulic geometry width inversion proxy Q_proxy = (W / alpha)^(1 / beta):
-            discharge_from_width_m3_s = (bankfull_top_width_m / default_alpha) ** (
-                np.float32(1.0) / default_beta
-            )
-        else:
-            width_alpha: ArrayFloat32 = self.var.river_width_alpha
-            width_beta: ArrayFloat32 = self.var.river_width_beta
-            alpha = np.maximum(width_alpha, np.float32(1.0))
-            beta = np.maximum(width_beta, np.float32(0.1))
-            discharge_from_width_m3_s = (bankfull_top_width_m / alpha) ** (
-                np.float32(1.0) / beta
-            )
-
-        if use_simulated_bankfull_q:
-            q2_col: pd.Series = self.var.rivers.loc[
-                self.var.rivers["represented_in_grid"],
-                "return_period_2_years_daily_m3_per_s",
-            ]
-            if q2_col.isnull().any():
-                raise ValueError(
-                    "use_simulated_bankfull_q is True, but 'return_period_2_years_daily_m3_per_s' contains null values in self.var.rivers."
-                )
-            q2_mapped: ArrayFloat32 = q2_col.reindex(self.var.river_ids).values.astype(
-                np.float32
-            )
-            bankfull_discharge_m3_s: ArrayFloat32 = (
-                np.where(
-                    self.var.river_ids == -1,
-                    discharge_from_width_m3_s,
-                    q2_mapped,
-                ).astype(np.float32)
-                * discharge_multiplier
-            )
-        else:
-            bankfull_discharge_m3_s = discharge_from_width_m3_s * discharge_multiplier
-
-        # Roughness of river channels from their slope and their own hydraulic radius
-        # (the mean depth at bankfull discharge); other cells keep the first estimate.
-        is_river: ArrayBool = self.var.river_ids != -1
-        self.grid.var.river_mannings = np.where(
-            is_river,
-            channel_mannings_n(
-                slope_m_per_m=self.grid.var.river_slope_m_per_m,
-                hydraulic_radius_m=bankfull_mean_depth_for_jarrett_roughness(
-                    slope_m_per_m=self.grid.var.river_slope_m_per_m,
-                    discharge_m3_s=bankfull_discharge_m3_s,
-                    river_width_m=bankfull_top_width_m,
-                ),
-            )
-            * np.float32(
-                self.model.config["hydrology"]["routing"]["mannings_n_multiplier"]
-            ),
-            self.grid.var.river_mannings,
+        return self.grid.load2d(
+            self.model.files["grid"]["routing/river_surface_elevation_m"]
         ).astype(np.float32)
 
-        # For a power-law channel W(y) = W_bf * (y / h_bf)^r, cross-sectional area is A_bf = (1 / (r + 1)) * W_bf * h_bf.
-        # Mean bankfull depth is h_mean = A_bf / W_bf = h_bf / (r + 1).
-        # Hence maximum centerline depth is h_bf = (r + 1) * h_mean (factor of 1.5 for a parabolic channel r = 0.5):
-        shape_factor: np.float32 = shape_exponent_value + np.float32(1.0)
-
-        bed_elevation: ArrayFloat32 = self.bank_elevation_m
-
-        is_kinematic: ArrayBool = self.var.river_ids == -1
-        bankfull_depth_m: ArrayFloat32 = solve_steady_backwater_network(
-            compressed_seq=self._compressed_routing_seq,
-            compressed_ds=self._compressed_ds,
-            discharge=bankfull_discharge_m3_s,
-            width=bankfull_top_width_m,
-            bed_elevation=bed_elevation,
-            reach_length=self.grid.var.river_length,
-            manning_n=self.grid.var.river_mannings,
-            shape_exponent=shape_exponent_value,
-            min_depth_m=min_depth_m,
-            is_kinematic=is_kinematic,
-            min_kinematic_slope_m_per_m=MINIMUM_KINEMATIC_SLOPE_M_PER_M,
-        )
-
-        # The Congo River is the deepest river in the world, with maximum recorded depths
-        # reaching ~220 m (and up to ~250 m in canyon sections). Calculated bankfull channel
-        # depths exceeding 250 m indicate something is wrong.
-        max_realistic_depth_m: np.float32 = np.float32(250.0)
-        if not bool(np.all(bankfull_depth_m <= max_realistic_depth_m)):
-            max_idx: tuple[int, ...] = tuple(
-                int(i)
-                for i in np.unravel_index(
-                    int(np.nanargmax(bankfull_depth_m)), bankfull_depth_m.shape
-                )
-            )
-            river_id: int = int(self.var.river_ids[max_idx])
-            observed_width_m: float = float(
-                self.var.observed_average_river_width[max_idx]
-            )
-            alpha_val: float = (
-                float(default_alpha)
-                if use_observed_width_as_bankfull or alpha is None
-                else float(alpha[max_idx])
-            )
-            beta_val: float = (
-                float(default_beta)
-                if use_observed_width_as_bankfull or beta is None
-                else float(beta[max_idx])
-            )
-            diagnostics: list[str] = [
-                f"Calculated bankfull river depth exceeds realistic bounds ({max_realistic_depth_m} m; "
-                f"the Congo River is the deepest river in the world at ~220-250 m).",
-                f"Max depth found: {float(bankfull_depth_m[max_idx]):.2f} m.",
-                "Diagnostics for river segment with highest depth:",
-                f"  - River ID: {river_id}",
-                f"  - Grid index: {max_idx}",
-                f"  - Bankfull depth: {float(bankfull_depth_m[max_idx]):.2f} m",
-                f"  - Bankfull top width (W_actual): {float(bankfull_top_width_m[max_idx]):.2f} m",
-                f"  - Observed average river width: {observed_width_m}",
-                f"  - Bankfull discharge (Q): {float(bankfull_discharge_m3_s[max_idx]):.2f} m3/s",
-                f"  - Discharge proxy (Q_proxy): {float(discharge_from_width_m3_s[max_idx]):.2f} m3/s",
-                f"  - Bed elevation: {float(bed_elevation[max_idx]):.2f} m",
-                f"  - Reach length: {float(self.grid.var.river_length[max_idx]):.2f} m",
-                f"  - Manning n: {float(self.grid.var.river_mannings[max_idx]):.4f}",
-                f"  - Shape factor (r + 1): {float(shape_factor):.2f}",
-                f"  - Width alpha: {alpha_val:.2f}",
-                f"  - Width beta: {beta_val:.2f}",
-                f"  - Bankfull discharge multiplier: {float(self.bankfull_discharge_multiplier):.2f}",
-                f"  - Min depth: {float(min_depth_m):.2f} m",
-                f"  - Shape exponent (r): {float(shape_exponent_value):.2f}",
-                f"  - use_observed_width_as_bankfull: {use_observed_width_as_bankfull}",
-                f"  - use_simulated_bankfull_q: {use_simulated_bankfull_q}",
-            ]
-            raise ValueError("\n".join(diagnostics))
-
-        return bankfull_depth_m
-
-    def calculate_levee_depth(
+    def _load_floodplain_profiles(
         self,
-        bankfull_top_width_m: ArrayFloat32,
-        bankfull_depth_m: ArrayFloat32,
-        use_simulated_bankfull_q: bool,
-    ) -> ArrayFloat32:
-        """Calculate levee crest depth corresponding to flood protection standards across the routing grid.
+    ) -> tuple[TwoDArrayFloat32, TwoDArrayFloat32, ArrayFloat32]:
+        """Floodplain profiles of the build, measured from the elevation model's water surface.
 
-        Separates geomorphic bankfull depth (h_bf corresponding to the ~2-year flood) from flood protection
-        levee depth (h_levee corresponding to flood protection standards T_prot from FLOPROS or user configuration).
-        Flow between bankfull and levee crest remains confined within embankments with expanding hydraulic radius
-        and full conveyance, only spilling onto the HAND floodplain once levee crest is overtopped.
-
-        For reaches with protection standards T_prot <= 2 years, cells outside river reaches, or when
-        flood protection is disabled, levee depth is identical to bankfull depth. For protected reaches
-        (T_prot > 2 years), the steady backwater network solver is run with the design discharge Q_prot
-        to determine the levee crest profile. Q_prot is the simulated discharge of return period T_prot
-        once discharge has been simulated; before that, the bankfull discharge proxy is scaled from
-        T = 2 to T_prot with a Gumbel/exponential-tail growth factor, analogous to the bankfull depth
-        initialization.
-
-        Args:
-            bankfull_top_width_m: Bankfull top channel width per cell (meters).
-            bankfull_depth_m: Bankfull channel depth per cell (meters).
-            use_simulated_bankfull_q: Whether to use simulated flood return period discharges from
-                self.var.rivers. Must be False during the first year of simulation or spinup.
+        The build gives every river cell a profile. Cells without a river have none
+        (NaN), which the routing does not use there: they get no floodplain width or
+        storage, and a side slope of 2.
 
         Returns:
-            Levee crest channel depth per cell (meters), bounded below by bankfull_depth_m.
-
-        Raises:
-            ValueError: If simulated design discharges are missing for protected reaches, or if
-                calculated levee depth exceeds 250 m.
+            The floodplain widths per cell and level (cells, levels; m), the storage
+            per metre of river at the same levels (the integral of the widths plus the
+            dead storage of depressions behind sills; m2 per m), and the valley side
+            slope above the highest level per cell (m/m).
         """
-        # Map flood protection standards to routing grid cells; cells outside river reaches are unprotected
-        is_river_cell: ArrayBool = self.var.river_ids != -1
-        protection_standard_grid: ArrayFloat32 = np.full(
-            self.var.river_ids.shape, np.float32(2.0), dtype=np.float32
-        )
-        protection_standard_grid[is_river_cell] = (
-            self.var.rivers["flood_protection_standard"]
-            .reindex(self.var.river_ids[is_river_cell])
-            .values
-        )
-        is_protected: ArrayBool = protection_standard_grid > np.float32(2.0)
-
-        # If no cells exceed 2-year protection, levee depth equals bankfull depth everywhere
-        if not bool(np.any(is_protected)):
-            return bankfull_depth_m.copy()
-
-        width_params: dict[str, Any] = self.config["river_width"]
-        default_alpha: np.float32 = np.float32(width_params["default_alpha"])
-        default_beta: np.float32 = np.float32(width_params["beta"])
-
-        depth_params: dict[str, Any] = self.config["river_depth"]
-        min_depth_m: np.float32 = np.float32(depth_params["min_depth_m"])
-        shape_exponent_value: np.float32 = np.float32(depth_params["shape_exponent"])
-        use_observed_width_as_bankfull: bool = bool(
-            depth_params["use_observed_width_as_bankfull"]
+        has_river: ArrayBool = self.var.river_ids != -1
+        raw_profile_widths: TwoDArrayFloat32 = self.grid.load3d(
+            self.model.files["grid"]["routing/floodplain_profile_widths_m"],
+            compress=True,
+        ).astype(np.float32)
+        raw_storage_areas: TwoDArrayFloat32 = self.grid.load3d(
+            self.model.files["grid"]["routing/floodplain_storage_areas_m2_per_m"],
+            compress=True,
+        ).astype(np.float32)
+        raw_side_slope: ArrayFloat32 = self.grid.load2d(
+            self.model.files["grid"]["routing/floodplain_side_slope_m_per_m"]
+        ).astype(np.float32)
+        assert bool(
+            np.isfinite(raw_profile_widths[:, has_river]).all()
+            and np.isfinite(raw_storage_areas[:, has_river]).all()
+            and np.isfinite(raw_side_slope[has_river]).all()
+        ), "River cells without a floodplain profile: rerun setup_floodplains."
+        return (
+            np.nan_to_num(raw_profile_widths, nan=0.0).T,
+            np.nan_to_num(raw_storage_areas, nan=0.0).T,
+            np.nan_to_num(raw_side_slope, nan=2.0),
         )
 
-        discharge_multiplier: np.float32 = np.float32(
-            self.bankfull_discharge_multiplier
-        )
+    def _get_resolved_channels(
+        self, profile_widths_m: TwoDArrayFloat32, is_river_cell: ArrayBool
+    ) -> ArrayBool:
+        """River cells whose channel is resolved by the elevation model.
 
-        # Bankfull discharge proxy from width inversion, as in calculate_bankfull_depth
-        discharge_from_width_m3_s: ArrayFloat32
-        if use_observed_width_as_bankfull:
-            discharge_from_width_m3_s = (bankfull_top_width_m / default_alpha) ** (
-                np.float32(1.0) / default_beta
+        Rivers at least MINIMUM_RESOLVED_CHANNEL_WIDTH_M wide at about the mean flow
+        (get_mean_flow_water_width_m), the flow at which the elevation model saw them,
+        whose floodplain profile has a bank top (get_bank_height_m; a river in a
+        narrow valley has none). Narrower streams, whose profile shows the pixel width
+        and not their banks, are not resolved.
+
+        The set is chosen from the placeholder widths of calculate_bankfull_width (the
+        observed width, or the width from the upstream area), not from the simulated
+        discharge, so the spinup and every run started from it get the same set.
+
+        Args:
+            profile_widths_m: Floodplain widths per cell (cells, levels) above the
+                water surface of the elevation model (m).
+            is_river_cell: Cells with a river channel (not in a lake or reservoir).
+
+        Returns:
+            Whether the channel of each cell is resolved.
+        """
+        placeholder_width_m: ArrayFloat32 = self.channels.calculate_bankfull_width(
+            use_simulated_bankfull_q=False
+        )
+        is_wide: ArrayBool = is_river_cell & (
+            self.channels.get_mean_flow_water_width_m(
+                bankfull_top_width_m=placeholder_width_m,
+                use_simulated_bankfull_q=False,
             )
-        else:
-            width_alpha: ArrayFloat32 = self.var.river_width_alpha
-            width_beta: ArrayFloat32 = self.var.river_width_beta
-            alpha: ArrayFloat32 = np.maximum(width_alpha, np.float32(1.0))
-            beta: ArrayFloat32 = np.maximum(width_beta, np.float32(0.1))
-            discharge_from_width_m3_s = (bankfull_top_width_m / alpha) ** (
-                np.float32(1.0) / beta
-            )
-
-        design_discharge_m3_s: ArrayFloat32
-        if use_simulated_bankfull_q:
-            # Unprotected cells carry their bankfull discharge, which sets the backwater
-            # boundary for protected reaches upstream
-            q2_mapped: ArrayFloat32 = (
-                self.var.rivers.loc[
-                    self.var.rivers["represented_in_grid"],
-                    "return_period_2_years_daily_m3_per_s",
-                ]
-                .reindex(self.var.river_ids)
-                .values.astype(np.float32)
-            )
-            design_discharge_m3_s = np.where(
-                is_river_cell, q2_mapped, discharge_from_width_m3_s
-            ).astype(np.float32)
-
-            # Protected cells use the simulated discharge of their protection return period
-            # (fitted in the spinup for every protection standard; a changed protection rule
-            # needs a new spinup).
-            for protection_standard in np.unique(
-                protection_standard_grid[is_protected]
-            ):
-                column: str = (
-                    f"return_period_{int(protection_standard)}_years_daily_m3_per_s"
-                )
-                cells: ArrayBool = protection_standard_grid == protection_standard
-                design_discharge_m3_s[cells] = (
-                    self.var.rivers[column]
-                    .reindex(self.var.river_ids[cells])
-                    .values.astype(np.float32)
-                )
-            if bool(np.any(np.isnan(design_discharge_m3_s[is_protected]))):
-                raise ValueError(
-                    "use_simulated_bankfull_q is True, but simulated design discharges for "
-                    "the flood protection return periods are missing for protected reaches."
-                )
-        else:
-            # Growth factor from T = 2 to T_prot under Gumbel/exponential tail
-            growth_factors: ArrayFloat32 = np.float32(1.0) + np.float32(0.25) * np.log(
-                protection_standard_grid / np.float32(2.0)
-            )
-            design_discharge_m3_s = discharge_from_width_m3_s * growth_factors
-        levee_discharge_m3_s: ArrayFloat32 = (
-            design_discharge_m3_s * discharge_multiplier
+            >= np.float32(MINIMUM_RESOLVED_CHANNEL_WIDTH_M)
         )
-
-        bed_elevation: ArrayFloat32 = self.bank_elevation_m
-
-        is_kinematic: ArrayBool = self.var.river_ids == -1
-        levee_depth_m: ArrayFloat32 = solve_steady_backwater_network(
-            compressed_seq=self._compressed_routing_seq,
-            compressed_ds=self._compressed_ds,
-            discharge=levee_discharge_m3_s,
-            width=bankfull_top_width_m,
-            bed_elevation=bed_elevation,
-            reach_length=self.grid.var.river_length,
-            manning_n=self.grid.var.river_mannings,
-            shape_exponent=shape_exponent_value,
-            min_depth_m=min_depth_m,
-            is_kinematic=is_kinematic,
-            min_kinematic_slope_m_per_m=MINIMUM_KINEMATIC_SLOPE_M_PER_M,
-        )
-
-        # Unprotected cells have no levees; levees never lie below the bankfull depth
-        levee_depth_m = np.where(
-            is_protected,
-            np.maximum(levee_depth_m, bankfull_depth_m),
-            bankfull_depth_m,
-        )
-
-        max_realistic_depth_m: np.float32 = np.float32(250.0)
-        if not bool(np.all(levee_depth_m <= max_realistic_depth_m)):
-            max_levee_depth_m: float = float(np.nanmax(levee_depth_m))
-            raise ValueError(
-                f"Calculated levee depth exceeds realistic bounds ({max_realistic_depth_m} m). "
-                f"Max depth found: {max_levee_depth_m:.2f} m."
+        return is_wide & np.isfinite(
+            get_bank_height_m(
+                profile_widths_m=profile_widths_m,
+                channel_width_m=placeholder_width_m,
+                is_channel=is_wide,
             )
-
-        return levee_depth_m
+        )
 
     def set_router(self) -> None:
         """Initialize the local inertial routing algorithm with derived river geometry.
 
-        Derives cross-sectional channel geometry (bankfull width, depth via hydraulic continuity
-        or geomorphic power law, shape exponent, and floodplain width) and instantiates the
-        LocalInertial solver with waterbody and retention basin boundary conditions. Then seeds
+        Derives cross-sectional channel geometry (bankfull width, bankfull depth as the
+        Manning normal depth of the design discharge, shape exponent, levees and
+        floodplain profile) and instantiates the LocalInertial solver with waterbody and retention basin boundary conditions. Then seeds
         or synchronizes the solver's internal stage and storage states.
 
         Notes:
@@ -2004,30 +1206,61 @@ class Routing(Module):
         self.use_kinematic = self.var.river_ids == -1
         use_kinematic: ArrayBool = self.use_kinematic
 
-        # Floodplain geometry beyond bankfull channel:
-        raw_profile_widths: TwoDArrayFloat32 = np.nan_to_num(
-            self.grid.load3d(
-                self.model.files["grid"]["routing/floodplain_profile_widths_m"],
-                compress=True,
-            ),
-            nan=0.0,
-        ).astype(np.float32)
-        self.floodplain_profile_widths_m = raw_profile_widths.T
-        self.floodplain_side_slope_m_per_m = np.nan_to_num(
-            self.grid.load2d(
-                self.model.files["grid"]["routing/floodplain_side_slope_m_per_m"]
-            ),
-            nan=2.0,
-        ).astype(np.float32)
+        # Floodplain profiles of the build, measured from the water surface of the
+        # elevation model
+        (
+            raw_profile_widths_m,
+            floodplain_storage_areas_m2_per_m,
+            self.floodplain_side_slope_m_per_m,
+        ) = self._load_floodplain_profiles()
 
-        # Bankfull channel width and depth (m):
-        # Use simulated 2-year return period discharge if it has already been estimated;
-        # otherwise, fall back to empirical downstream hydraulic geometry width inversion:
-        use_simulated_bankfull_q: bool = self.has_simulated_bankfull_q
-        bankfull_top_width_m: ArrayFloat32 = self.calculate_bankfull_width(
+        # Bankfull channel width (m): from the simulated bankfull discharge once it has
+        # been estimated; in the first spinup year from the placeholders of
+        # calculate_bankfull_width
+        use_simulated_bankfull_q: bool = self.channels.has_simulated_bankfull_q
+        bankfull_top_width_m: ArrayFloat32 = self.channels.calculate_bankfull_width(
             use_simulated_bankfull_q=use_simulated_bankfull_q
         )
         self.var.river_width = bankfull_top_width_m
+
+        # The channel, its bank top and its slope all use the smoothed river surface
+        # (the stream level of the whole model), so the channel and the routing stay
+        # consistent.
+        is_river_cell: ArrayBool = (self.var.river_ids != -1) & (
+            self.grid.var.waterbody_ids == -1
+        )
+        self.grid.var.river_slope_m_per_m = np.where(
+            is_river_cell,
+            get_river_surface_slope_m_per_m(
+                river_surface_m=self.river_surface_m,
+                downstream_index=self._compressed_ds,
+                river_length_m=self.grid.var.river_length,
+                is_river_cell=is_river_cell,
+            ),
+            self.grid.var.river_slope_m_per_m,
+        ).astype(np.float32)
+
+        # Rivers resolved by the elevation model get their channel below the bank top
+        # of the profile, the other channels below the river surface. Below the river
+        # surface, a resolved channel carries the median flow and another channel the
+        # bankfull discharge (calculate_bankfull_depth).
+        (
+            self._is_resolved_channel,
+            self._bank_height_m,
+            self.floodplain_profile_widths_m,
+            self.floodplain_dead_storage_areas_m2,
+        ) = place_channels_below_bank_top(
+            profile_widths_m=raw_profile_widths_m,
+            storage_areas_m2_per_m=floodplain_storage_areas_m2_per_m,
+            side_slope_m_per_m=self.floodplain_side_slope_m_per_m,
+            channel_width_m=bankfull_top_width_m,
+            is_resolved_channel=self._get_resolved_channels(
+                profile_widths_m=raw_profile_widths_m, is_river_cell=is_river_cell
+            ),
+            river_surface_above_dem_m=np.where(
+                is_river_cell, self.river_surface_m - self.raw_dem_water_surface_m, 0.0
+            ).astype(np.float32),
+        )
 
         # Continuous power-law channel shape exponent r (dimensionless):
         # Local inertial routing assumes a parabolic cross-section (r = 0.5), where
@@ -2041,12 +1274,12 @@ class Routing(Module):
         )
         shape_exponent: ArrayFloat32 = self.shape_exponent
 
-        bankfull_depth_m: ArrayFloat32 = self.calculate_bankfull_depth(
+        bankfull_depth_m: ArrayFloat32 = self.channels.calculate_bankfull_depth(
             bankfull_top_width_m=bankfull_top_width_m,
             use_simulated_bankfull_q=use_simulated_bankfull_q,
         )
         self._assign_flood_protection_standards(self.var.rivers)
-        levee_depth_m: ArrayFloat32 = self.calculate_levee_depth(
+        levee_depth_m: ArrayFloat32 = self.channels.calculate_levee_depth(
             bankfull_top_width_m=bankfull_top_width_m,
             bankfull_depth_m=bankfull_depth_m,
             use_simulated_bankfull_q=use_simulated_bankfull_q,
@@ -2055,13 +1288,13 @@ class Routing(Module):
 
         # Small streams (the cells that are not routed rivers) get the width and the
         # roughness of their own channel for the kinematic wave routing
-        self.set_small_stream_geometry(
+        self.channels.set_small_stream_geometry(
             bankfull_top_width_m=bankfull_top_width_m,
             use_simulated_bankfull_q=use_simulated_bankfull_q,
         )
 
         # Update derived bankfull width, depth, and floodplain geometry to self.var.rivers
-        self._update_rivers_geometry(
+        self.channels._update_rivers_geometry(
             width_grid=bankfull_top_width_m,
             depth_grid=bankfull_depth_m,
             manning_grid=self.grid.var.river_mannings,
@@ -2071,9 +1304,7 @@ class Routing(Module):
             shape_exponent_grid=self.shape_exponent,
         )
 
-        bankfull_river_elev: ArrayFloat32 = self.grid.load2d(
-            self.model.files["grid"]["routing/bankfull_river_elevation_m"]
-        )
+        bankfull_river_elev: ArrayFloat32 = self.river_surface_m + self._bank_height_m
         if self.hydrology.waterbodies.n > 0:
             self._wb_cell_mask: ArrayBool = self.grid.var.waterbody_ids != -1
             self._wb_cell_indices: ArrayInt32 = np.where(self._wb_cell_mask)[0].astype(
@@ -2192,7 +1423,21 @@ class Routing(Module):
             stream_floodplain_conveyance=self._stream_floodplain_conveyance,
             in_spinup=self.model.in_spinup,
             floodplain_profile_widths_m=self.floodplain_profile_widths_m,
+            floodplain_dead_storage_areas_m2=self.floodplain_dead_storage_areas_m2,
             max_threads=self.config["max_threads"],
+        )
+
+        # Highest water depth above the bank top (bed plus bankfull depth, not the
+        # levee crest) of each river channel during the current day (m; negative while
+        # the water stays in the channel, NaN outside the river channels). Only for
+        # reporting, as hydrology.routing variable daily_max_depth_above_bank_m: reset
+        # at the start of every day and updated every routing hour, so the simulation
+        # does not use it and it is not saved with the model state.
+        self._is_inertial_river_channel: ArrayBool = (
+            ~self.use_kinematic & ~self._wb_cell_mask
+        )
+        self.daily_max_depth_above_bank_m = np.full(
+            self.var.river_ids.shape, np.nan, dtype=np.float32
         )
 
         if self.model.in_spinup:
@@ -2258,21 +1503,17 @@ class Routing(Module):
         """Initialize routing variables during model spinup.
 
         Steps:
-        1. Load upstream area, Manning's n, river length, and river width from grid files.
-        2. Set number of routing substeps per day and kinematic wave parameter.
-        3. Calculate routing step length in seconds.
-        4. Compute river alpha parameter for kinematic wave routing.
-        5. Initialize discharge variables and counters.
-
+        1. Load the rivers, upstream area, river length and observed river width.
+        2. Compute the river slope from the drop of the river surface and a first
+           estimate of Manning's n (before the channels are sized).
+        3. Compute the kinematic wave storage parameters.
+        4. Initialize the discharge, flood-slope and retention basin variables.
         """
         (
             self.var.rivers,
             self.var.river_ids,
             self.var.river_ids_no_waterbodies_removed,
-        ) = self.load_rivers(
-            grid_linear_mapping=self.grid.linear_mapping,
-        )
-        self.var.rivers["return_period_2_years_daily_m3_per_s"] = np.nan
+        ) = self.load_rivers()
         self.var.active_rivers = self.get_active_rivers()
         self._river_cell_indices = np.flatnonzero(self.var.river_ids != -1).astype(
             np.int32
@@ -2283,6 +1524,10 @@ class Routing(Module):
         )
         self.grid.var.upstream_area_n_cells = self.grid.load2d(
             self.model.files["grid"]["routing/upstream_area_n_cells"]
+        )
+        self.var.rivers["bankfull_daily_m3_per_s"] = np.nan
+        self.var.rivers["bankfull_return_period_years"] = (
+            self.channels.get_bankfull_return_period_per_river()
         )
 
         # Channel length [meters]
@@ -2306,10 +1551,8 @@ class Routing(Module):
             self.default_missing_channel_width,  # Default value for missing values
         )
 
-        # Channel gradient (fraction, dy/dx) derived dynamically from DEM bed elevation drop
-        bankfull_river_elev: ArrayFloat32 = self.grid.load2d(
-            self.model.files["grid"]["routing/bankfull_river_elevation_m"]
-        )
+        # Channel gradient (fraction, dy/dx) from the drop of the river surface
+        bankfull_river_elev: ArrayFloat32 = self.river_surface_m
 
         mapper: ArrayInt32 = np.full(self.river_network.size + 1, -1, dtype=np.int32)
         indices_init: ArrayInt64 = np.arange(self.river_network.size, dtype=np.int32)[
@@ -2341,11 +1584,13 @@ class Routing(Module):
             "All river slopes must be strictly positive."
         )
 
-        # First estimate, before the channels are sized: a hydraulic radius of 0.5 m.
-        # River cells get the radius of their own channel in calculate_bankfull_depth.
+        # First estimate, before the channels are sized: a mean depth of 0.5 m and the
+        # observed (or default) width. River cells get the depth and width of their own
+        # channel in calculate_bankfull_depth.
         raw_mannings: ArrayFloat32 = channel_mannings_n(
             slope_m_per_m=self.grid.var.river_slope_m_per_m,
-            hydraulic_radius_m=np.float32(0.5),
+            mean_depth_m=np.float32(0.5),
+            width_m=river_wetted_perimeter.astype(np.float32),
         )
         self.grid.var.river_mannings = (
             raw_mannings
@@ -2377,10 +1622,21 @@ class Routing(Module):
         self.var.sum_of_all_discharge_steps = self.grid.full_compressed(
             0, dtype=np.float64
         )
+        # Water-surface slope at the annual floods, for sizing the channels (see
+        # track_flood_slope and bankfull_water_surface_slope_m_per_m)
+        self.var.annual_peak_discharge_m3_s = self.grid.full_compressed(
+            0, dtype=np.float32
+        )
+        self.var.water_surface_slope_at_annual_peak_m_per_m = self.grid.full_compressed(
+            np.nan, dtype=np.float32
+        )
+        self.var.sum_of_log_flood_slope = self.grid.full_compressed(0, dtype=np.float64)
+        self.var.flood_slope_years = self.grid.full_compressed(0, dtype=np.int32)
+        self.var.closed_flood_slope_years = 0
         (
             self.var.river_width_alpha,
             self.var.river_width_beta,
-        ) = self.get_river_width_alpha_and_beta(
+        ) = self.channels.get_river_width_alpha_and_beta(
             default_alpha=self.config["river_width"]["default_alpha"],
             beta=self.config["river_width"]["beta"],
         )
@@ -2417,83 +1673,6 @@ class Routing(Module):
         self.var.river_transmission_loss_m3 = self.grid.full_compressed(
             0, dtype=np.float32
         )
-
-        riverbed_conductivity_multiplier: np.float32 = np.float32(
-            self.config["riverbed_hydraulic_conductivity_multiplier"]
-        )
-        groundwater_conductivity_m_per_s: np.ndarray = (
-            self.hydrology.groundwater.hydraulic_conductivity_m_per_day[0]
-            / np.float32(86400.0)
-        )
-        self._riverbed_hydraulic_conductivity_m_per_s[:] = (
-            groundwater_conductivity_m_per_s * riverbed_conductivity_multiplier
-        ).astype(np.float32)
-
-    def get_river_width_alpha_and_beta(
-        self,
-        beta: float,
-        default_alpha: float,
-    ) -> tuple[ArrayFloat32, ArrayFloat32]:
-        """Calculate the river alpha parameter for the kinematic wave routing.
-
-        For river widths where we have an observed average river width, we use the default
-        values for the first year of simulation, and then calculate the river width
-        based on the average river width and the discharge using the a power law
-
-            river_width = alpha * discharge^beta
-
-        Re-arranging for alpha gives:
-
-            alpha = river_width / discharge^beta
-
-        for rivers where we don't have an observed average river width, we use the default
-        for alpha throughout the simulation.
-
-        Args:
-            beta: The beta parameter for the kinematic wave routing.
-            default_alpha: The default alpha value to use for rivers without an observed average river width.
-
-        Returns:
-            A tuple containing:
-            - alpha: The alpha parameter for the kinematic wave routing, which is a 1D array with the same shape as the grid.
-            - beta_array: The beta parameter for the kinematic wave routing, which is a 1D array with the same shape as the grid.
-        """
-        # for all rivers we use the default beta value.
-        beta_array: ArrayFloat32 = np.full_like(
-            self.var.observed_average_river_width, beta, dtype=np.float32
-        )
-
-        # for the first year of simulation, we use the default alpha value for all rivers
-        if self.var.discharge_step_count < 365 * 24:
-            alpha: ArrayFloat32 = np.full_like(
-                self.var.observed_average_river_width,
-                default_alpha,
-                dtype=np.float32,
-            )
-        # after the first year, we calculate the alpha value based on the observed average river width and the discharge
-        else:
-            average_discharge: ArrayFloat64 = (
-                self.var.sum_of_all_discharge_steps / (self.var.discharge_step_count)
-            ).astype(np.float64)
-            # re-arranged formula for alpha, where we use the observed average river width and the average discharge to calculate alpha
-            alpha: ArrayFloat32 = np.full_like(
-                self.var.observed_average_river_width,
-                default_alpha,
-                dtype=np.float32,
-            )  # default alpha everywhere
-            calculate_alpha = (
-                (~np.isnan(self.var.observed_average_river_width))
-                & (self.grid.var.waterbody_ids == -1)
-                & (average_discharge > 0)
-            )  # decide where alpha should be calculated
-            alpha[calculate_alpha] = self.var.observed_average_river_width[
-                calculate_alpha
-            ] / (
-                np.maximum(average_discharge[calculate_alpha], np.float32(1e-6))
-                ** beta_array[calculate_alpha]
-            )  # calculate alpha
-
-        return alpha, beta_array
 
     def step(
         self,
@@ -2611,42 +1790,19 @@ class Routing(Module):
             groundwater.modflow.available_groundwater_m3
         )
 
-        # update alpha and beta once per day during spinup or if river geometry is not fixed
+        # Update alpha and beta of the wetted-width relation (wetted channel area of the
+        # kinematic reaches, geometry of rivers outside the grid) once per day during
+        # spinup or if river geometry is not fixed
         if self.model.in_spinup or not self.fix_river_geometry_after_spinup:
             (
                 self.var.river_width_alpha,
                 self.var.river_width_beta,
-            ) = self.get_river_width_alpha_and_beta(
+            ) = self.channels.get_river_width_alpha_and_beta(
                 default_alpha=self.config["river_width"]["default_alpha"],
                 beta=self.config["river_width"]["beta"],
             )
-            # The bankfull geometry depends on the fitted return periods (refitted every
-            # 1 January in update_return_periods) and, only when the bankfull discharge is
-            # estimated from alpha (use_observed_width_as_bankfull false), on the daily alpha.
-            if (
-                self.has_simulated_bankfull_q
-                and not self.config["river_depth"]["use_observed_width_as_bankfull"]
-            ):
-                dynamic_width: ArrayFloat32 = self.calculate_bankfull_width(
-                    use_simulated_bankfull_q=True
-                )
-                self.var.river_width = dynamic_width
-                dynamic_depth_m: ArrayFloat32 = self.calculate_bankfull_depth(
-                    bankfull_top_width_m=dynamic_width,
-                    use_simulated_bankfull_q=True,
-                )
-                dynamic_levee_depth_m: ArrayFloat32 = self.calculate_levee_depth(
-                    bankfull_top_width_m=dynamic_width,
-                    bankfull_depth_m=dynamic_depth_m,
-                    use_simulated_bankfull_q=True,
-                )
-                self.var.levee_depth_m = dynamic_levee_depth_m
-                self.router.update_channel_geometry(
-                    river_width=dynamic_width,
-                    bankfull_depth_m=dynamic_depth_m,
-                    levee_depth_m=dynamic_levee_depth_m,
-                    manning_n=self.grid.var.river_mannings,
-                )
+            # The channel geometry itself changes only when the return periods are
+            # refitted (update_return_periods, every 1 January).
 
         timer.finish_split("Setup & geometry")
 
@@ -2655,6 +1811,8 @@ class Routing(Module):
         t_channel_losses: float = 0.0
         t_hydraulic_solver: float = 0.0
         t_waterbodies_mapping: float = 0.0
+
+        self.daily_max_depth_above_bank_m[self._is_inertial_river_channel] = -np.inf
 
         for hour in range(24):
             lateral_retention_start_s: float = time() if record_timing else 0.0
@@ -2827,6 +1985,13 @@ class Routing(Module):
             self.var.water_stage_m = self.router.get_water_stage(
                 out=self.var.water_stage_m
             )
+            update_max_depth_above_bank(
+                water_stage_m=self.var.water_stage_m,
+                bed_elevation_m=self.router.bed_elevation,
+                bankfull_depth_m=self.router.bankfull_depth,
+                is_river_channel=self._is_inertial_river_channel,
+                max_depth_above_bank_m=self.daily_max_depth_above_bank_m,
+            )
 
             self.var.river_transmission_loss_m3 += actual_transmission_loss_m3_per_hour
             # riverbed seepage raises the water table for the next hour
@@ -2907,6 +2072,7 @@ class Routing(Module):
             if self.model.in_spinup:
                 self.var.sum_of_all_discharge_steps += discharge_row
                 self.var.discharge_step_count += 1
+                self.channels.track_flood_slope(discharge_m3_s=discharge_row)
 
             if __debug__:
                 assert (self.var.river_storage_m3 >= 0.0).all()
@@ -3137,11 +2303,16 @@ class Routing(Module):
     def get_floodplain_manning_n(self) -> ArrayFloat32:
         """Manning roughness coefficient of the floodplain of each grid cell.
 
-        From the land use of the cell, with the roughness per land cover that the flood
-        model uses as well (geb.workflows.roughness), plus the roughness of obstructions
-        that a one-dimensional model does not resolve. Strips of different cover carry
-        flow side by side, so their conveyances add up: the cell value is the
-        area-weighted mean of 1 / n.
+        The composite roughness of Arcement and Schneider (1989) per land use
+        (geb.workflows.roughness.get_floodplain_mannings_n): the roughness of the land
+        cover that the flood model uses as well, plus the surface irregularity and the
+        obstructions that a one-dimensional model does not resolve. The cell value is
+        the area-weighted arithmetic mean of n, a compromise between the two limits of
+        patches of cover in a valley: strips side by side carry flow in parallel
+        (their conveyances add up: the harmonic mean, the mean of 1 / n, dominated by
+        the smoothest cover), and patches one after the other along the flow act in
+        series (their friction losses add up: the square root of the mean of n^2,
+        weighted towards the roughest cover). The arithmetic mean lies between the two.
 
         Returns:
             Manning roughness coefficient of the floodplain per grid cell (s/m^(1/3)).
@@ -3150,20 +2321,21 @@ class Routing(Module):
             land_use_type=self.HRU.var.land_use_type,
             is_cultivated=self.HRU.var.land_owners != -1,
         )
-        mean_inverse: ArrayFloat32 = self.hydrology.to_grid(
-            HRU_data=(np.float32(1.0) / manning_n).astype(np.float32)
-        )
-        return (np.float32(1.0) / mean_inverse).astype(np.float32)
+        return self.hydrology.to_grid(HRU_data=manning_n).astype(np.float32)
 
     def update_return_periods(self) -> None:
         """Update flood return periods and hydraulic geometry for the routing module.
 
-        Estimates the 2-year flood return period discharge (and retention basin
-        activation threshold discharge) for each active river segment using extreme
+        Estimates the bankfull discharge (at the bankfull return period of each river),
+        the median and mean daily discharge, the design discharges of the levees (at
+        the protection standards of the protected rivers) and the retention basin
+        activation threshold discharge for each active river segment using extreme
         value analysis on daily simulated river outflow. If the model is in spinup or
         if fix_river_geometry_after_spinup is False, dynamically updates bankfull
         channel width, bankfull depth, and the local inertial router geometry.
         """
+        if self.model.in_spinup:
+            self.channels.close_flood_slope_year()
         activation_threshold_return_period_years: float = self.config[
             "retention_basins"
         ]["activation_threshold_return_period_years"]
@@ -3230,22 +2402,18 @@ class Routing(Module):
         discharge_by_river_daily.index.freq = pd.infer_freq(
             discharge_by_river_daily.index
         )
-        return_periods_to_fit: list[int | float] = list(
-            set(
-                [2, activation_threshold_return_period_years]
-                if (self.model.in_spinup or not self.fix_river_geometry_after_spinup)
-                else [activation_threshold_return_period_years]
-            )
-        )
+        return_periods_to_fit: list[int | float] = [
+            activation_threshold_return_period_years
+        ]
         if self.model.in_spinup or not self.fix_river_geometry_after_spinup:
             # Design discharges for levees at the (whole-year) protection standards
-            for protection_standard in (
-                self.var.rivers["flood_protection_standard"].dropna().unique()
-            ):
-                if protection_standard > 2.0:
-                    return_period: int = int(protection_standard)
-                    if return_period not in return_periods_to_fit:
-                        return_periods_to_fit.append(return_period)
+            # of the protected rivers (get_protected_rivers)
+            for protection_standard in self.var.rivers.loc[
+                self.channels.get_protected_rivers(), "flood_protection_standard"
+            ].unique():
+                return_period: int = int(protection_standard)
+                if return_period not in return_periods_to_fit:
+                    return_periods_to_fit.append(return_period)
         for idx in tqdm(
             active_rivers.index,
             total=len(active_rivers),
@@ -3254,7 +2422,7 @@ class Routing(Module):
             # Ideally we want to do "full estimation" of the extreme value distribution,
             # which includes selection of the ideal threshold. However, this requires
             # computationally expensive bootstrapping. For the bankful discharge, however,
-            # this is not needed as the RP (currently 2 years) is low, and a good estimate
+            # this is not needed as its return period (1-3.2 years) is low, and a good estimate
             # can be obtained by fixing the quantile and the shape.
             # For 95th quantile, see for example: https://doi.org/10.1002/wrcr.20381
             # For mathematical stability, only 1 exceedance is required because the shape
@@ -3269,6 +2437,31 @@ class Routing(Module):
                 fixed_scale=None,
             )
 
+            # bankfull discharge: the flow at the return period of bankfull flow in the
+            # climate of the river (get_bankfull_return_period_per_river). It sizes
+            # the channels, so it is fitted only while they may
+            # change. A river without exceedances (e.g. always dry) has no flood: zero,
+            # as the other return levels of the fit.
+            if self.model.in_spinup or not self.fix_river_geometry_after_spinup:
+                self.var.rivers.loc[idx, "bankfull_daily_m3_per_s"] = max(
+                    self.channels.get_bankfull_discharge_m3_s(
+                        model=model,
+                        return_period_years=float(
+                            self.var.rivers.loc[idx, "bankfull_return_period_years"]
+                        ),
+                    ),
+                    self.default_minimum_discharge_m3_per_s,
+                )
+            # median daily discharge: the flow at the median water level of the river
+            self.var.rivers.loc[idx, "median_daily_m3_per_s"] = max(
+                float(discharge_by_river_daily[idx].median()),
+                self.default_minimum_discharge_m3_per_s,
+            )
+            # mean daily discharge: the flow at which the observed widths were measured
+            self.var.rivers.loc[idx, "mean_daily_m3_per_s"] = max(
+                float(discharge_by_river_daily[idx].mean()),
+                self.default_minimum_discharge_m3_per_s,
+            )
             for return_period, return_water_level in model.rl_table.set_index(
                 "T_years"
             )["GPD_POT_RL"].items():
@@ -3281,19 +2474,21 @@ class Routing(Module):
 
         # Update river geometry only during spinup or if fix_river_geometry_after_spinup is False
         if self.model.in_spinup or not self.fix_river_geometry_after_spinup:
-            # For channels without observed width, estimate bankfull width from the newly fitted 2-year return period discharge
-            # using downstream hydraulic geometry W = alpha * Q2^beta:
-            self.var.river_width = self.calculate_bankfull_width(
+            # For channels without observed width, estimate bankfull width from the newly
+            # fitted bankfull discharge using downstream hydraulic geometry W = alpha * Q_bf^beta:
+            self.var.river_width = self.channels.calculate_bankfull_width(
                 use_simulated_bankfull_q=True
             )
 
             # Dynamically update the local inertial router's bankfull depth in place
-            # using the newly fitted 2-year flood return periods:
-            updated_bankfull_depth: ArrayFloat32 = self.calculate_bankfull_depth(
-                bankfull_top_width_m=self.var.river_width,
-                use_simulated_bankfull_q=True,
+            # using the newly fitted bankfull discharges:
+            updated_bankfull_depth: ArrayFloat32 = (
+                self.channels.calculate_bankfull_depth(
+                    bankfull_top_width_m=self.var.river_width,
+                    use_simulated_bankfull_q=True,
+                )
             )
-            updated_levee_depth: ArrayFloat32 = self.calculate_levee_depth(
+            updated_levee_depth: ArrayFloat32 = self.channels.calculate_levee_depth(
                 bankfull_top_width_m=self.var.river_width,
                 bankfull_depth_m=updated_bankfull_depth,
                 use_simulated_bankfull_q=True,
@@ -3305,7 +2500,7 @@ class Routing(Module):
                 levee_depth_m=updated_levee_depth,
                 manning_n=self.grid.var.river_mannings,
             )
-            self._update_rivers_geometry(
+            self.channels._update_rivers_geometry(
                 width_grid=self.var.river_width,
                 depth_grid=updated_bankfull_depth,
                 manning_grid=self.grid.var.river_mannings,

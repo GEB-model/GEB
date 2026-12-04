@@ -6,6 +6,7 @@ import pytest
 from geb.workflows.flood_protection import (
     NATURAL_PROTECTION_STANDARD_YEARS,
     classify_flood_protection_standards,
+    get_protected_reaches,
 )
 
 
@@ -51,3 +52,25 @@ def test_classify_flood_protection_standards_rejects_missing_flopros() -> None:
             building_density_threshold_per_km2=500.0,
             continuous_protection_upstream_area_km2=None,
         )
+
+
+def test_protected_reach_with_natural_standard_stays_protected() -> None:
+    """A built-up reach with a FLOPROS standard of 2 years is flagged as protected."""
+    reaches = pd.Index([1, 2], name="COMID")
+    flags = get_protected_reaches(
+        building_density_per_km2=pd.Series([800.0, 10.0], index=reaches),
+        upstream_area_km2=pd.Series([1000.0, 1000.0], index=reaches),
+        minimum_protected_upstream_area_km2=250.0,
+        building_density_threshold_per_km2=500.0,
+        continuous_protection_upstream_area_km2=None,
+    )
+    assert flags.tolist() == [True, False]
+    standards = classify_flood_protection_standards(
+        flopros_standard_years=pd.Series([2.0, 2.0], index=reaches),
+        building_density_per_km2=pd.Series([800.0, 10.0], index=reaches),
+        upstream_area_km2=pd.Series([1000.0, 1000.0], index=reaches),
+        minimum_protected_upstream_area_km2=250.0,
+        building_density_threshold_per_km2=500.0,
+        continuous_protection_upstream_area_km2=None,
+    )
+    assert standards.tolist() == [2.0, NATURAL_PROTECTION_STANDARD_YEARS]

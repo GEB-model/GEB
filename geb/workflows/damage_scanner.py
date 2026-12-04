@@ -15,8 +15,10 @@ from damagescanner.vector import (
 )
 from numba import njit, prange
 
+from geb.numba_config import NUMBA_CACHE
 
-@njit(parallel=True, fastmath=True)
+
+@njit(parallel=True, cache=NUMBA_CACHE)
 def compute_all_numba(
     values: np.ndarray,
     coverage: np.ndarray,

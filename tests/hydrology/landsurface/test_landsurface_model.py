@@ -29,7 +29,7 @@ from geb.hydrology.landsurface.potential_evapotranspiration import (
 from geb.hydrology.landsurface.water import (
     get_coarse_fragment_factors,
     get_regolith_layer_thickness_m,
-    get_regolith_vertical_conductivity_factor,
+    get_regolith_vertical_conductivity,
     get_slope_soil_depth_factor,
 )
 from geb.workflows import balance_check
@@ -103,15 +103,10 @@ def test_land_surface_model_error_cases(error_case_path: Path, asfloat64: bool) 
         inputs["max_capillary_rise_m"] = np.full(
             inputs["root_depth_m"].shape, np.inf, dtype=np.float32
         )
-    if "groundwater_toplayer_conductivity_m_per_s" not in inputs:
-        if "groundwater_toplayer_conductivity_m_per_day" in inputs:
-            inputs["groundwater_toplayer_conductivity_m_per_s"] = (
-                inputs.pop("groundwater_toplayer_conductivity_m_per_day") / 86400.0
-            ).astype(np.float32)
-        else:
-            inputs["groundwater_toplayer_conductivity_m_per_s"] = np.zeros(
-                inputs["root_depth_m"].shape, dtype=np.float32
-            )
+    if "rock_intake_conductivity_m_per_s" not in inputs:
+        inputs["rock_intake_conductivity_m_per_s"] = np.zeros(
+            inputs["root_depth_m"].shape, dtype=np.float32
+        )
     inputs.pop("capillar_rise_m", None)
     if "snow_albedo" not in inputs:
         inputs["snow_albedo"] = np.full(
@@ -324,6 +319,7 @@ def _create_mock_land_surface(
     mock_hru_var: MagicMock = MagicMock()
     mock_hru_var.land_use_type = np.array([1, 2], dtype=np.int32)
     mock_hru_var.topwater_m = np.zeros(num_cells, dtype=np.float32)
+    mock_hru_var.macropore_storage_m = np.zeros(num_cells, dtype=np.float32)
     mock_hru_var.water_content_m = np.full(
         (num_cells, N_SOIL_LAYERS), 0.1, dtype=np.float32
     )
@@ -378,6 +374,8 @@ def test_check_land_surface_water_valid(tmp_path: Path) -> None:
         land_surface_inputs=mock_inputs,
         water_content_m_prev=np.full((num_cells, N_SOIL_LAYERS), 0.1, dtype=np.float32),
         topwater_m_prev=np.zeros(num_cells, dtype=np.float32),
+        macropore_storage_prev=np.zeros(num_cells, dtype=np.float32),
+        macropore_contact_time_prev=np.zeros(num_cells, dtype=np.float32),
         snow_water_equivalent_prev=np.zeros((num_cells, 2), dtype=np.float64),
         liquid_water_in_snow_prev=np.zeros((num_cells, 2), dtype=np.float64),
         snow_enthalpy_J_per_m2_prev=np.zeros((num_cells, 2), dtype=np.float32),
@@ -423,6 +421,8 @@ def test_check_land_surface_water_negative_topwater(tmp_path: Path) -> None:
                     (num_cells, N_SOIL_LAYERS), 0.1, dtype=np.float32
                 ),
                 topwater_m_prev=np.zeros(num_cells, dtype=np.float32),
+                macropore_storage_prev=np.zeros(num_cells, dtype=np.float32),
+                macropore_contact_time_prev=np.zeros(num_cells, dtype=np.float32),
                 snow_water_equivalent_prev=np.zeros((num_cells, 2), dtype=np.float64),
                 liquid_water_in_snow_prev=np.zeros((num_cells, 2), dtype=np.float64),
                 snow_enthalpy_J_per_m2_prev=np.zeros((num_cells, 2), dtype=np.float32),
@@ -475,6 +475,8 @@ def test_check_land_surface_water_negative_runoff(tmp_path: Path) -> None:
                     (num_cells, N_SOIL_LAYERS), 0.1, dtype=np.float32
                 ),
                 topwater_m_prev=np.zeros(num_cells, dtype=np.float32),
+                macropore_storage_prev=np.zeros(num_cells, dtype=np.float32),
+                macropore_contact_time_prev=np.zeros(num_cells, dtype=np.float32),
                 snow_water_equivalent_prev=np.zeros((num_cells, 2), dtype=np.float64),
                 liquid_water_in_snow_prev=np.zeros((num_cells, 2), dtype=np.float64),
                 snow_enthalpy_J_per_m2_prev=np.zeros((num_cells, 2), dtype=np.float32),
@@ -526,6 +528,8 @@ def test_check_land_surface_water_imbalance(tmp_path: Path) -> None:
                     (num_cells, N_SOIL_LAYERS), 0.1, dtype=np.float32
                 ),
                 topwater_m_prev=np.zeros(num_cells, dtype=np.float32),
+                macropore_storage_prev=np.zeros(num_cells, dtype=np.float32),
+                macropore_contact_time_prev=np.zeros(num_cells, dtype=np.float32),
                 snow_water_equivalent_prev=np.zeros((num_cells, 2), dtype=np.float64),
                 liquid_water_in_snow_prev=np.zeros((num_cells, 2), dtype=np.float64),
                 snow_enthalpy_J_per_m2_prev=np.zeros((num_cells, 2), dtype=np.float32),
@@ -595,22 +599,21 @@ def test_get_regolith_layer_thickness_m() -> None:
     np.testing.assert_allclose(thickness, [0.05, 0.5, 1.0, 2.0], rtol=1e-6)
 
 
-def test_get_regolith_vertical_conductivity_factor() -> None:
-    """Area-weighted mean of slow weathered rock and fast epikarst."""
-    karst_fraction = np.array([0.0, 0.5, 1.0], dtype=np.float32)
-    factor = get_regolith_vertical_conductivity_factor(10.0, 1.0, karst_fraction)
-    assert factor.dtype == np.float32
-    np.testing.assert_allclose(factor, [0.1, 0.55, 1.0], rtol=1e-6)
-    np.testing.assert_allclose(
-        get_regolith_vertical_conductivity_factor(10.0, 10.0, karst_fraction),
-        [0.1, 5.05, 10.0],
-        rtol=1e-6,
-    )
-    np.testing.assert_allclose(
-        get_regolith_vertical_conductivity_factor(1.0, 1.0, karst_fraction), 1.0
-    )
-    with pytest.raises(AssertionError):
-        get_regolith_vertical_conductivity_factor(0.5, 1.0, karst_fraction)
+def test_get_regolith_vertical_conductivity() -> None:
+    """Weathered rock conducts as its fine earth, but not more than its rock; epikarst as the karst rock."""
+    fine_earth = np.array([1e-5, 1e-5, 1e-5, 1e-5], dtype=np.float32)
+    rock = np.array([1e-7, 1e-4, 1e-7, 1e-7], dtype=np.float32)
+    karst = np.array([0.0, 0.0, 1.0, 0.5], dtype=np.float32)
+    karst_rock = np.full(4, 1e-4, dtype=np.float32)
+    k = get_regolith_vertical_conductivity(fine_earth, rock, karst_rock, karst)
+    # tight rock limits the weathered rock
+    assert np.isclose(k[0], 1e-7)
+    # permeable rock: the fine earth limits
+    assert np.isclose(k[1], 1e-5)
+    # karst drains through fissures
+    assert np.isclose(k[2], 1e-4)
+    # half karst: area-weighted mean
+    assert np.isclose(k[3], 0.5 * 1e-4 + 0.5 * 1e-7)
 
 
 def test_get_forest_leaf_area_index_with_evergreen() -> None:
@@ -699,7 +702,10 @@ def test_surface_crust_develops_with_rain_on_exposed_soil() -> None:
 
 
 def test_limit_evaporation_under_snow() -> None:
-    """Snow stops soil evaporation everywhere; only forest crowns keep transpiring."""
+    """Soil evaporation and low-vegetation transpiration only on the snow-free part.
+
+    The snow-covered share is SWE / (SWE + 10 mm); forest crowns keep transpiring.
+    """
     from geb.hydrology.landcovers import FOREST, GRASSLAND_LIKE, NON_PADDY_IRRIGATED
 
     evaporation, transpiration = np.float32(0.2), np.float32(0.3)
@@ -707,15 +713,17 @@ def test_limit_evaporation_under_snow() -> None:
     assert limit_evaporation_under_snow(
         np.int32(GRASSLAND_LIKE), np.float32(0.0), evaporation, transpiration
     ) == (evaporation, transpiration)
-    # snow on grass and crops: nothing
+    # 10 mm of snow covers half the ground
     for land_use in (GRASSLAND_LIKE, NON_PADDY_IRRIGATED):
-        assert limit_evaporation_under_snow(
-            np.int32(land_use), np.float32(0.05), evaporation, transpiration
-        ) == (0.0, 0.0)
-    # snow in forest: no soil evaporation, transpiration continues
-    assert limit_evaporation_under_snow(
-        np.int32(FOREST), np.float32(0.05), evaporation, transpiration
-    ) == (0.0, transpiration)
+        e, t = limit_evaporation_under_snow(
+            np.int32(land_use), np.float32(0.01), evaporation, transpiration
+        )
+        assert e == pytest.approx(0.1, rel=1e-5) and t == pytest.approx(0.15, rel=1e-5)
+    # deep snow: almost nothing; forest keeps transpiring
+    e, t = limit_evaporation_under_snow(
+        np.int32(FOREST), np.float32(1.0), evaporation, transpiration
+    )
+    assert e < 0.01 and t == transpiration
 
 
 def test_accumulate_crop_evapotranspiration_skips_unknown_stage() -> None:
@@ -816,3 +824,279 @@ def test_get_soil_heat_flux_net_of_evaporation() -> None:
     assert flux == pytest.approx(50.0)
     flux = get_soil_heat_flux_net_of_evaporation(np.float32(50.0), np.float32(1e-4))
     assert flux == pytest.approx(50.0 - 69.5, abs=0.5)
+
+
+def test_get_run_on_m_conserves_runoff_and_skips_missing_zones() -> None:
+    """Runoff of the upper zone runs on to the next lower zone present, by area; volume conserved."""
+    from geb.hydrology.landsurface.run_on import get_run_on_m
+
+    # cell 0: zone 2 (100 m2) over zone 0 (two land units, 300 and 100 m2), no zone 1;
+    # cell 1: only zone 2 (no lower zone, keeps its runoff)
+    zone = np.array([2, 0, 0, 2], dtype=np.int32)
+    HRU_to_grid = np.array([0, 0, 0, 1], dtype=np.int32)
+    area_m2 = np.array([100.0, 300.0, 100.0, 50.0], dtype=np.float32)
+    runoff_m = np.zeros((4, 24), dtype=np.float32)
+    runoff_m[0, 5] = 0.02
+    runoff_m[3, 5] = 0.01
+    source_HRU = zone == 2
+    lower_zone_of_cell = np.array([0, -1], dtype=np.int32)
+    to_soil, passing_through, to_lower_zone = get_run_on_m(
+        runoff_m,
+        source_HRU,
+        zone,
+        lower_zone_of_cell,
+        HRU_to_grid,
+        area_m2,
+        hillslope_length_m=np.array([10.0, 10.0]),
+        infiltration_capacity_m_per_hour=np.full(4, 0.01, dtype=np.float32),
+    )
+    # 0.02 m on 100 m2 = 2 m3, spread as a depth over 400 m2 of zone 0: part soaks in
+    # (the wetted flow paths), the rest flows through
+    np.testing.assert_allclose(
+        to_soil[1:3, 5] + passing_through[1:3, 5], [0.005, 0.005]
+    )
+    assert 0.0 < to_soil[1, 5] < 0.005
+    np.testing.assert_allclose(
+        ((to_soil[:, 5] + passing_through[:, 5]) * area_m2).sum(),
+        (to_lower_zone[:, 5] * area_m2).sum(),
+    )
+    np.testing.assert_allclose(to_lower_zone[0, 5], 0.02)
+    # cell 1 has no lower zone: nothing goes down
+    assert to_lower_zone[3].sum() == 0.0 and to_soil[3].sum() == 0.0
+
+
+def test_run_on_wetted_fraction_grows_with_discharge() -> None:
+    """Flow paths widen with discharge, but more slowly: the wetted share stays below 1."""
+    from geb.hydrology.landsurface.run_on import get_run_on_wetted_fraction
+
+    # 1 km2 cell, 300 m hillslopes: 1, 10 and 50 mm of run-on in an hour
+    volume_m3 = np.array([1e3, 1e4, 5e4])
+    wetted = get_run_on_wetted_fraction(volume_m3, np.float64(1e6), np.float64(300.0))
+    assert (np.diff(wetted) > 0).all()
+    assert (wetted < 1.0).all() and wetted[0] > 0.0
+    # w = 1.13 Q^0.303 with Q = V / 3600 / (A / L) x 1 m
+    q = 1e4 / 3600.0 / (1e6 / 300.0)
+    np.testing.assert_allclose(wetted[1], 1.13 * q**0.303, rtol=1e-6)
+    assert get_run_on_wetted_fraction(np.array([0.0]), 1e6, 300.0)[0] == 0.0
+
+
+def test_land_surface_outputs_match_the_returned_names() -> None:
+    """LandSurfaceOutputs names the outputs of land_surface_model in the same order."""
+    import ast
+    import inspect
+    import textwrap
+
+    from geb.hydrology.landsurface.landsurface_model import LandSurfaceOutputs
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(land_surface_model.py_func)))
+    returns = [node for node in ast.walk(tree) if isinstance(node, ast.Return)]
+    names = [element.id for element in returns[-1].value.elts]
+    assert list(LandSurfaceOutputs._fields) == names
+
+
+def test_run_land_surface_with_run_on_passes_runoff_down_the_zones() -> None:
+    """Runoff runs on from zone to zone down the hillslope; only the stream zone's leaves.
+
+    Cell 0 has zones 2, 1 and 0; cell 1 has zones 2 and 0 (no zone 1). In the stand-in
+    for the land surface every land unit makes 0.01 m of runoff in hour 0 and lets all
+    run-on run off again.
+    """
+    from geb.hydrology.landsurface.landsurface_model import LandSurfaceOutputs
+
+    land_surface: LandSurface = object.__new__(LandSurface)
+    land_surface.HRU = MagicMock()
+    land_surface.HRU.var.elevation_zone = np.array([2, 1, 0, 2, 0], dtype=np.int32)
+    land_surface.HRU.var.HRU_to_grid = np.array([0, 0, 0, 1, 1], dtype=np.int32)
+    land_surface.HRU.var.cell_area = np.array(
+        [100.0, 100.0, 200.0, 50.0, 50.0], dtype=np.float32
+    )
+    land_surface.HRU.var.hillslope_length_m = np.full(5, 10.0, dtype=np.float32)
+    land_surface.HRU.var.vertical_saturated_hydraulic_conductivity_m_per_s = np.full(
+        (5, 6), 1e-6, dtype=np.float32
+    )
+    n_outputs = len(LandSurfaceOutputs._fields)
+    runoff_index = LandSurfaceOutputs._fields.index("runoff_m")
+
+    def fake_land_surface_model(**kwargs: np.ndarray) -> tuple[np.ndarray, ...]:
+        run_on_m = kwargs["run_on_m"]
+        active = kwargs["active_hru"]
+        outputs = [
+            np.zeros((run_on_m.shape[0], 24), dtype=np.float32)
+            for _ in range(n_outputs)
+        ]
+        outputs[runoff_index][active, 0] = 0.01 + run_on_m[active, 0]
+        return tuple(outputs)
+
+    inputs = LandSurfaceInputs(
+        **{field: None for field in LandSurfaceInputs._fields}
+    )._replace(macropore_infiltration_capacity_m_per_s=np.zeros(5, dtype=np.float32))
+    with patch(
+        "geb.hydrology.landsurface.landsurface_model.land_surface_model",
+        side_effect=fake_land_surface_model,
+    ):
+        outputs = land_surface.run_land_surface_with_run_on(inputs)
+
+    runoff_m = outputs.runoff_m[:, 0]
+    # cell 0: 0.01 m on 100 m2 runs on to zone 1 (100 m2), which passes 0.02 m on to
+    # zone 0 (200 m2): 0.01 m there. Cell 1: zone 2 runs on to zone 0 directly.
+    np.testing.assert_allclose(runoff_m, [0.01, 0.02, 0.02, 0.01, 0.02], rtol=1e-6)
+    np.testing.assert_allclose(
+        land_surface.run_on_total_m[:, 0], [0.0, 0.01, 0.01, 0.0, 0.01], rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        land_surface.runoff_to_lower_zone_m[:, 0],
+        [0.01, 0.02, 0.0, 0.01, 0.0],
+        rtol=1e-6,
+    )
+    # volume sent to the lower zone equals the run-on volume
+    area_m2 = land_surface.HRU.var.cell_area
+    np.testing.assert_allclose(
+        (land_surface.run_on_total_m[:, 0] * area_m2).sum(),
+        (land_surface.runoff_to_lower_zone_m[:, 0] * area_m2).sum(),
+        rtol=1e-6,
+    )
+
+
+def _land_surface_with_mock_hydrology(n_HRU: int) -> LandSurface:
+    """A LandSurface without input files: grids map one to one onto the HRUs.
+
+    Args:
+        n_HRU: Number of HRUs.
+
+    Returns:
+        LandSurface instance with mocked model, HRUs and hydrology.
+    """
+    land_surface: LandSurface = object.__new__(LandSurface)
+    land_surface.model = MagicMock()
+    land_surface.model.files = {
+        "grid": {
+            "groundwater/unconsolidated_sediment_fraction": "sediment",
+        },
+        "subgrid": {"soil/depth_to_bedrock_m": "depth_to_bedrock"},
+    }
+    land_surface.HRU = MagicMock()
+    land_surface.HRU.var.land_use_type = np.zeros(n_HRU, dtype=np.int32)
+    land_surface.hydrology = MagicMock()
+    land_surface.hydrology.to_HRU = lambda data: data
+    return land_surface
+
+
+def test_regolith_sediment_fraction_from_the_cell() -> None:
+    """The sediment share of each HRU is that of its cell, any value in 0-1."""
+    land_surface = _land_surface_with_mock_hydrology(4)
+    land_surface.hydrology.grid.load2d = lambda path: np.array(
+        [0.0, 0.25, 0.5, 1.0], dtype=np.float32
+    )
+    fraction = land_surface.regolith_sediment_fraction
+    np.testing.assert_array_equal(fraction, [0.0, 0.25, 0.5, 1.0])
+    assert fraction.dtype == np.float32
+
+
+def test_regolith_sediment_fraction_unknown_raises() -> None:
+    """A cell without GLHYMPS data (NaN share) is an error, not taken as rock or sediment."""
+    land_surface = _land_surface_with_mock_hydrology(3)
+    land_surface.hydrology.grid.load2d = lambda path: np.array(
+        [0.0, np.nan, 1.0], dtype=np.float32
+    )
+    with pytest.raises(ValueError, match="no share of unconsolidated sediment"):
+        land_surface.regolith_sediment_fraction
+
+
+def test_structure_reaches_regolith_by_dominant_substrate() -> None:
+    """The structure continues into the layer below the soil where the cell is mostly sediment."""
+    land_surface = _land_surface_with_mock_hydrology(4)
+    land_surface.hydrology.grid.load2d = lambda path: np.array(
+        [0.0, 0.25, 0.5, 1.0], dtype=np.float32
+    )
+    np.testing.assert_array_equal(
+        land_surface.structure_reaches_regolith, [False, False, True, True]
+    )
+
+
+def test_karst_bypass_fraction() -> None:
+    """Bypass share: karst fraction times the share with bedrock within the soil column.
+
+    Rows of the subgrid depth to bedrock are the subgrid cells of each HRU. Sealed
+    land and open water have no bypass.
+    """
+    from geb.hydrology.landcovers import FOREST, OPEN_WATER, SEALED
+
+    land_surface = _land_surface_with_mock_hydrology(5)
+    land_surface.HRU.var.land_use_type = np.array(
+        [FOREST, FOREST, SEALED, OPEN_WATER, FOREST], dtype=np.int32
+    )
+    land_surface.HRU.convert_subgrid_to_HRU = lambda data, method: data.mean(axis=1)
+    land_surface.hydrology.karst.karst_fraction = np.array(
+        [1.0, 1.0, 1.0, 1.0, 0.3], dtype=np.float32
+    )
+    # bedrock at 1 m lies within the soil column (at most 4 m); at 10 m it does not
+    depth_to_bedrock_m = np.array(
+        [[1.0, 1.0], [1.0, 10.0], [1.0, 1.0], [1.0, 1.0], [1.0, 1.0]],
+        dtype=np.float32,
+    )
+    with patch(
+        "geb.hydrology.landsurface.subsurface.read_grid",
+        return_value=depth_to_bedrock_m,
+    ):
+        bypass = land_surface.karst_bypass_fraction
+    np.testing.assert_allclose(bypass, [1.0, 0.5, 0.0, 0.0, 0.3], rtol=1e-6)
+    assert bypass.dtype == np.float32
+
+
+def test_get_macropore_capacity_m() -> None:
+    """Macropore volume: macroporosity integrated over the structure depth in the column.
+
+    MACROPOROSITY d (1 - exp(-D / d)) for a column of depth D and structure depth d;
+    none where there are no macropores.
+    """
+    from geb.hydrology.landsurface.constants import MACROPOROSITY
+
+    land_surface = _land_surface_with_mock_hydrology(3)
+    structural_depth_m = 0.5
+    land_surface.model.config = {
+        "hydrology": {
+            "landsurface": {"interflow_structural_depth_m": structural_depth_m}
+        }
+    }
+    land_surface.HRU.var.soil_layer_height_m = np.array(
+        [[0.1] * N_SOIL_LAYERS, [1.0] * N_SOIL_LAYERS, [1.0] * N_SOIL_LAYERS],
+        dtype=np.float32,
+    )
+    capacity_m = land_surface.get_macropore_capacity_m(
+        np.array([1e-5, 1e-5, 0.0], dtype=np.float32)
+    )
+    column_depth_m = np.array([0.1, 1.0, 1.0]) * N_SOIL_LAYERS
+    expected_m = (
+        float(MACROPOROSITY)
+        * structural_depth_m
+        * (1.0 - np.exp(-column_depth_m / structural_depth_m))
+    )
+    expected_m[2] = 0.0
+    np.testing.assert_allclose(capacity_m, expected_m, rtol=1e-5)
+    # a deep column holds at most MACROPOROSITY times the structure depth
+    assert capacity_m[1] <= MACROPOROSITY * structural_depth_m
+
+
+def test_share_of_run_on_soaking_in_falls_with_the_run_on() -> None:
+    """The wetted flow paths take up a smaller part of a larger run-on volume."""
+    from geb.hydrology.landsurface.run_on import get_run_on_m
+
+    zone = np.array([1, 0], dtype=np.int32)
+    HRU_to_grid = np.array([0, 0], dtype=np.int32)
+    area_m2 = np.array([5e5, 5e5], dtype=np.float32)
+    shares = []
+    for runoff_depth_m in (0.002, 0.02):
+        runoff_m = np.zeros((2, 24), dtype=np.float32)
+        runoff_m[0, 0] = runoff_depth_m
+        to_soil, passing_through, _ = get_run_on_m(
+            runoff_m,
+            zone == 1,
+            zone,
+            np.array([0], dtype=np.int32),
+            HRU_to_grid,
+            area_m2,
+            hillslope_length_m=np.array([300.0]),
+            infiltration_capacity_m_per_hour=np.full(2, 0.02, dtype=np.float32),
+        )
+        shares.append(to_soil[1, 0] / (to_soil[1, 0] + passing_through[1, 0]))
+    assert shares[1] < shares[0]

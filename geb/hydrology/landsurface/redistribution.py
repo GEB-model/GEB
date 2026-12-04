@@ -8,8 +8,10 @@ from geb.numba_config import NUMBA_CACHE
 from geb.workflows.numba_stack_array import stack_empty
 
 from .constants import (
+    FREE_WATER_DRAINAGE_EXPONENT,
     LATENT_HEAT_FUSION_J_PER_KG,
     N_SOIL_LAYERS,
+    REGOLITH_LAYER_INDEX,
     RHO_WATER_KG_PER_M3,
     SPECIFIC_HEAT_CAPACITY_ICE_J_PER_KG_K,
     SPECIFIC_HEAT_CAPACITY_WATER_J_PER_KG_K,
@@ -19,7 +21,7 @@ from .water import set_hillslope_store
 _N_SOIL_LAYERS_PLUS_ONE: int = N_SOIL_LAYERS + 1
 
 
-@njit(cache=NUMBA_CACHE, fastmath=True, inline="always")
+@njit(cache=NUMBA_CACHE, inline="always")
 def calculate_saturated_matric_flux_potential(
     saturated_hydraulic_conductivity_m_per_s: np.float32,
     bubbling_pressure_m_positive: np.float32,
@@ -34,7 +36,7 @@ def calculate_saturated_matric_flux_potential(
     Args:
         saturated_hydraulic_conductivity_m_per_s: Saturated hydraulic conductivity (m/s).
         bubbling_pressure_m_positive: Air-entry bubbling pressure head (m, positive).
-        lambda_: van Genuchten / Brooks-Corey parameter (-).
+        lambda_: Brooks-Corey pore size distribution index (-).
         pore_size_index: Campbell pore size index (3 + 2/lambda) (-).
 
     Returns:
@@ -45,7 +47,7 @@ def calculate_saturated_matric_flux_potential(
     ) / (np.float32(1.0) - lambda_ * pore_size_index)
 
 
-@njit(cache=NUMBA_CACHE, fastmath=True, inline="always")
+@njit(cache=NUMBA_CACHE, inline="always")
 def calculate_capillary_rise_and_percolation_parameters(
     groundwater_depth_m: np.float32,
     total_soil_depth_m: np.float32,
@@ -74,7 +76,7 @@ def calculate_capillary_rise_and_percolation_parameters(
         total_soil_depth_m: Total thickness of the soil profile (meters).
         bottom_layer_thickness_m: Thickness of the lowest soil layer (meters).
         bubbling_pressure_m_positive: Air-entry bubbling pressure head (meters, positive).
-        lambda_: van Genuchten / Brooks-Corey pore size distribution index (-).
+        lambda_: Brooks-Corey pore size distribution index (-).
         pore_size_index: Campbell pore size index (3 + 2/lambda) (-).
         saturated_hydraulic_conductivity_m_per_s: Saturated hydraulic conductivity of bottom soil (m/s).
         matric_flux_potential_bottom: Matric flux potential in bottom soil layer (m2/s).
@@ -82,7 +84,7 @@ def calculate_capillary_rise_and_percolation_parameters(
         dmatric_flux_potential_dS_bottom: Derivative of matric flux potential with respect to saturation (m2/s).
         dconductivity_dS_bottom: Derivative of conductivity with respect to saturation (m/s).
         liquid_fraction: Unfrozen liquid water fraction of bottom soil layer (0 to 1).
-        gw_ksat_m_per_s: Saturated hydraulic conductivity of groundwater toplayer (m/s).
+        gw_ksat_m_per_s: Saturated conductivity of the substrate below the soil (m/s).
         max_capillary_flux_m_per_s: Maximum allowable upward capillary flux based on available groundwater supply (m/s).
         cos_slope: Cosine of hillslope slope angle projecting normal gravity drainage (-).
 
@@ -180,7 +182,7 @@ def calculate_capillary_rise_and_percolation_parameters(
     return groundwater_flux_potential_m_per_s, dgroundwater_flux_potential_dS
 
 
-@njit(cache=NUMBA_CACHE, fastmath=True, inline="always")
+@njit(cache=NUMBA_CACHE, inline="always")
 def fill_soil_below_water_table(
     water_content_m: np.ndarray,
     water_content_saturated_m: np.ndarray,
@@ -236,7 +238,7 @@ def fill_soil_below_water_table(
     return filled_m
 
 
-@njit(cache=NUMBA_CACHE, fastmath=True, inline="always")
+@njit(cache=NUMBA_CACHE, inline="always")
 def set_hillslope_interflow(
     water_content_m: ArrayFloat32,
     water_content_specific_retention_m: ArrayFloat32,
@@ -252,6 +254,7 @@ def set_hillslope_interflow(
     liquid_fractions: ArrayFloat32,
     q_interflow: ArrayFloat32,
     dq_interflow_dS: ArrayFloat32,
+    base_perched_fraction: np.float32,
 ) -> None:
     """Lateral outflow of the soil at the foot of the hillslope (kinematic storage model).
 
@@ -307,6 +310,8 @@ def set_hillslope_interflow(
         q_interflow: Output: lateral outflow per layer (m/s).
         dq_interflow_dS: Output: its derivative to the effective saturation of the
             layer (m/s), for the implicit solver.
+        base_perched_fraction: Share of the free water of the lowest layer that
+            perches on the substrate (-, 0 to 1).
     """
     perched_m = stack_empty(N_SOIL_LAYERS, np.float32)
     free_m = stack_empty(N_SOIL_LAYERS, np.float32)
@@ -322,6 +327,7 @@ def set_hillslope_interflow(
         perched_m,
         free_m,
         capacity_m,
+        base_perched_fraction,
     )
     layer_top_depth_m: np.float32 = np.float32(0.0)
     for i in range(N_SOIL_LAYERS):
@@ -391,7 +397,33 @@ def set_hillslope_interflow(
         )
 
 
-@njit(cache=NUMBA_CACHE, fastmath=True, inline="always")
+@njit(cache=NUMBA_CACHE, inline="always")
+def get_retention_saturation(
+    water_content_specific_retention_m: np.float32,
+    water_content_residual_m: np.float32,
+    water_content_saturated_m: np.float32,
+) -> np.float32:
+    """Effective saturation of a layer at its specific retention (field capacity).
+
+    Args:
+        water_content_specific_retention_m: Specific retention of the layer (m).
+        water_content_residual_m: Residual water content of the layer (m).
+        water_content_saturated_m: Saturated water content of the layer (m).
+
+    Returns:
+        Effective saturation at the specific retention, between 0 and 0.99.
+    """
+    capacity: np.float32 = water_content_saturated_m - water_content_residual_m
+    return min(
+        max(
+            (water_content_specific_retention_m - water_content_residual_m) / capacity,
+            np.float32(0.0),
+        ),
+        np.float32(0.99),
+    )
+
+
+@njit(cache=NUMBA_CACHE, inline="always")
 def distribute_soil_water_ross(
     timestep_length_s: np.float32,
     water_content_m: np.ndarray,
@@ -414,6 +446,9 @@ def distribute_soil_water_ross(
     groundwater_depth_m: np.float32,
     deep_soil_temperature_C: np.float32,
     interflow_structural_depth_m: np.float32,
+    structural_vertical_conductivity_m_per_s: np.float32,
+    structure_reaches_regolith: bool,
+    base_perched_fraction: np.float32,
     max_capillary_rise_m: np.float32 = np.float32(np.inf),
 ) -> tuple[
     np.float32,
@@ -439,18 +474,24 @@ def distribute_soil_water_ross(
         horizontal_saturated_hydraulic_conductivity_m_per_s: Saturated hydraulic conductivity for horizontal interflow (m/s).
         soil_layer_height: Height of each soil layer (m).
         bubbling_pressure_m_positive: Bubbling pressure in each layer (m). Must be positive.
-        lambda_: van Genuchten n parameter minus one (lambda) (-).
+        lambda_: Brooks-Corey pore size distribution index (lambda) (-).
         slope_m_per_m: Hillslope slope (m/m).
         hillslope_length_m: Hillslope length (m).
         interflow_structural_conductivity_m_per_s: Lateral conductivity of the soil
             structure at the surface (m/s), added to the matrix conductivity.
-        interflow_structural_depth_m: e-folding depth (m) of the structural lateral
-            conductivity.
         green_ampt_active_layer_idx: Index of wetting front layer.
         topwater_m: Topwater storage (m).
-        gw_ksat_m_per_s: Saturated hydraulic conductivity of the groundwater toplayer (m/s).
+        gw_ksat_m_per_s: Saturated conductivity of the substrate below the soil
+            (m/s); zero when recharge through a saturated column replaces drainage.
         groundwater_depth_m: Depth of groundwater table below surface (m).
         deep_soil_temperature_C: Sub-surface temperature for advective heat of capillary rise (C).
+        interflow_structural_depth_m: e-folding depth of the soil structure (m).
+        structural_vertical_conductivity_m_per_s: Vertical conductivity of the soil
+            structure at the surface (m/s).
+        structure_reaches_regolith: True where the structure continues into the layer
+            below the soil (unconsolidated sediment), False over weathered rock.
+        base_perched_fraction: Share of the free water of the lowest layer that
+            perches on the substrate (-, 0 to 1).
         max_capillary_rise_m: Maximum available groundwater storage that can be drawn as capillary rise (meters).
 
     Returns:
@@ -580,6 +621,7 @@ def distribute_soil_water_ross(
         liquid_fractions,
         q_interflow,
         dq_interflow_dS,
+        base_perched_fraction,
     )
 
     # q holds vertical fluxes at layer interfaces:
@@ -591,6 +633,16 @@ def distribute_soil_water_ross(
         0.0
     )  # No infiltration flux at the top boundary in this scheme. Surface fluxes are handled separately in the land surface model.
 
+    # saturation at specific retention, for the structural drainage below
+    retention_saturation = stack_empty(N_SOIL_LAYERS, np.float32)
+    for i in range(N_SOIL_LAYERS):
+        retention_saturation[i] = get_retention_saturation(
+            water_content_specific_retention_m[i],
+            water_content_residual_m[i],
+            water_content_saturated_m[i],
+        )
+
+    interface_depth_m: np.float32 = np.float32(0.0)
     for i in range(N_SOIL_LAYERS - 1):
         # Interface properties scaled by liquid fractions of BOTH adjacent layers.
         # This ensures that if layer i is frozen, it cannot pass water to i+1,
@@ -695,6 +747,51 @@ def distribute_soil_water_ross(
             * (np.float32(1.0) - conductivity_blend_weight)
             * dconductivity_dS_layer_iplus1
         )
+
+        # Free water (above specific retention) drains through the soil structure
+        # (kinematic macropore flow, as in MACRO): q = K_ma(z) F_i^n G_below, with F_i
+        # the filled share of the free-water space of layer i, G_below the empty share
+        # below, and K_ma decaying exponentially on the structural depth. The
+        # structure does not continue into weathered rock.
+        interface_depth_m += soil_layer_height[i]
+        if (
+            structural_vertical_conductivity_m_per_s > np.float32(0.0)
+            and (i + 1 < REGOLITH_LAYER_INDEX or structure_reaches_regolith)
+            and liquid_fraction_of_interface > np.float32(0.0)
+        ):
+            free_share_i: np.float32 = (
+                effective_saturation[i] - retention_saturation[i]
+            ) / (np.float32(1.0) - retention_saturation[i])
+            # empty share of the free-water space below; a layer below drier than
+            # its specific retention does not limit the flow (cap at 1)
+            free_space_below: np.float32 = (
+                np.float32(1.0) - effective_saturation[i + 1]
+            ) / (np.float32(1.0) - retention_saturation[i + 1])
+            space_below: np.float32 = min(
+                max(free_space_below, np.float32(0.0)), np.float32(1.0)
+            )
+            if free_share_i > np.float32(0.0) and space_below > np.float32(0.0):
+                structure_conductivity: np.float32 = (
+                    structural_vertical_conductivity_m_per_s
+                    * np.exp(-interface_depth_m / interflow_structural_depth_m)
+                    * cos_slope
+                    * liquid_fraction_of_interface
+                )
+                free_power: np.float32 = free_share_i**FREE_WATER_DRAINAGE_EXPONENT
+                q[i + 1] += structure_conductivity * free_power * space_below
+                dq_dS_i[i + 1] += (
+                    structure_conductivity
+                    * FREE_WATER_DRAINAGE_EXPONENT
+                    * free_share_i ** (FREE_WATER_DRAINAGE_EXPONENT - np.float32(1.0))
+                    / (np.float32(1.0) - retention_saturation[i])
+                    * space_below
+                )
+                if free_space_below < np.float32(1.0):
+                    dq_dS_iplus1[i + 1] -= (
+                        structure_conductivity
+                        * free_power
+                        / (np.float32(1.0) - retention_saturation[i + 1])
+                    )
 
     # Bottom boundary condition: Coupled groundwater interaction (percolation or capillary rise).
     total_soil_depth_m: np.float32 = np.float32(0.0)

@@ -54,6 +54,8 @@ from rasterio.features import geometry_mask
 from rasterio.windows import Window
 from scipy.interpolate import griddata
 
+from geb.numba_config import NUMBA_CACHE
+
 if TYPE_CHECKING:
     from hydromt_sfincs import SfincsModel
 
@@ -61,7 +63,7 @@ if TYPE_CHECKING:
 HUTHRESH: float = 0.01
 
 
-@njit(nogil=True, cache=True)
+@njit(cache=NUMBA_CACHE)
 def _conveyance_table(
     elevation: np.ndarray, manning: np.ndarray, nr_levels: int, huthresh: float
 ) -> tuple[float, float, np.ndarray, np.ndarray, np.ndarray, float, float]:
@@ -189,7 +191,7 @@ def _conveyance_table(
     return zmin, zmax, havg, nrep, pwet, ffit, navg
 
 
-@njit(nogil=True, cache=True)
+@njit(cache=NUMBA_CACHE)
 def _process_block_tables(
     mask: np.ndarray,
     elevation: np.ndarray,
@@ -451,7 +453,7 @@ _PROJECTION_LATTICE_PIXELS: int = 32
 _SEGMENT_INDEX_CELL_SIZE: float = 200.0
 
 
-@njit(nogil=True, cache=True)
+@njit(cache=NUMBA_CACHE)
 def _build_segment_index(
     x0: np.ndarray,
     y0: np.ndarray,
@@ -505,7 +507,7 @@ def _build_segment_index(
     return starts, segments
 
 
-@njit(nogil=True, cache=True)
+@njit(cache=NUMBA_CACHE)
 def _locate_on_nearest_segment(
     px: np.ndarray,
     py: np.ndarray,

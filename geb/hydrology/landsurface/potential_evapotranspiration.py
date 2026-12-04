@@ -19,6 +19,13 @@ from ..landcovers import (
     SEALED,
     SEALED_PAVED_FRACTION,
 )
+from .vegetation import (
+    CROP_HEIGHT_M,
+    DISPLACEMENT_HEIGHT_PER_VEGETATION_HEIGHT,
+    FOREST_CANOPY_HEIGHT_M,
+    GRASS_HEIGHT_M,
+    ROUGHNESS_LENGTH_PER_VEGETATION_HEIGHT,
+)
 
 # Physical constants (FAO-56, Annex 3).
 STEFAN_BOLTZMANN_W_PER_M2_K4: np.float32 = np.float32(5.670374e-8)
@@ -31,9 +38,9 @@ VON_KARMAN_CONSTANT: np.float32 = np.float32(0.41)
 # temperature and dew point at 2 m.
 WIND_MEASUREMENT_HEIGHT_M: np.float32 = np.float32(10.0)
 AIR_MEASUREMENT_HEIGHT_M: np.float32 = np.float32(2.0)
-# Grass reference surface of FAO-56: a closed, well-watered grass of 0.12 m with a
-# surface resistance of 70 s/m and an albedo of 0.23.
-GRASS_HEIGHT_M: np.float32 = np.float32(0.12)
+# Grass reference surface of FAO-56: a closed, well-watered grass of 0.12 m
+# (GRASS_HEIGHT_M, see vegetation.py) with a surface resistance of 70 s/m and an
+# albedo of 0.23.
 # Lowest wind speed used for the aerodynamic resistance. In calm air buoyancy (free
 # convection) still carries heat and vapour away from the surface, which the
 # logarithmic wind profile does not describe. FAO-56 (ch. 3) limits the 2 m wind over
@@ -44,11 +51,15 @@ GRASS_HEIGHT_M: np.float32 = np.float32(0.12)
 # eq. 47, see adjust_wind_speed_log_profile).
 WIND_2M_PER_WIND_10M_OVER_GRASS: np.float32 = np.float32(
     math.log(
-        (2.0 - 2.0 / 3.0 * float(GRASS_HEIGHT_M)) / (0.123 * float(GRASS_HEIGHT_M))
+        (2.0 - float(DISPLACEMENT_HEIGHT_PER_VEGETATION_HEIGHT * GRASS_HEIGHT_M))
+        / float(ROUGHNESS_LENGTH_PER_VEGETATION_HEIGHT * GRASS_HEIGHT_M)
     )
     / math.log(
-        (float(WIND_MEASUREMENT_HEIGHT_M) - 2.0 / 3.0 * float(GRASS_HEIGHT_M))
-        / (0.123 * float(GRASS_HEIGHT_M))
+        (
+            float(WIND_MEASUREMENT_HEIGHT_M)
+            - float(DISPLACEMENT_HEIGHT_PER_VEGETATION_HEIGHT * GRASS_HEIGHT_M)
+        )
+        / float(ROUGHNESS_LENGTH_PER_VEGETATION_HEIGHT * GRASS_HEIGHT_M)
     )
 )
 MINIMUM_WIND_SPEED_2M_M_PER_S: float = 0.5
@@ -65,17 +76,9 @@ WATER_EMISSIVITY: np.float32 = np.float32(0.97)
 # and vapour.
 WATER_ALBEDO: np.float32 = np.float32(0.05)
 WATER_ROUGHNESS_LENGTH_M: np.float32 = np.float32(0.001)
-# Height and shortwave albedo of a closed temperate forest canopy.
-FOREST_CANOPY_HEIGHT_M: np.float32 = np.float32(20.0)
+# Shortwave albedo of a closed temperate forest canopy (height FOREST_CANOPY_HEIGHT_M,
+# see vegetation.py).
 FOREST_ALBEDO: np.float32 = np.float32(0.12)
-# Height of field crops at full development, used in the climate adjustment of the
-# crop coefficients (get_crop_coefficient_climate_adjustment).
-# NOTE: a generic height for all crops, because the crop data have no height per crop.
-# FAO-56 Table 12 gives about 1 m for cereals, 2 m for maize and 0.5-0.6 m for potato
-# and sugar beet. The adjustment depends weakly on height ((h/3)^0.3: 0.76 for 0.5 m,
-# 1.10 for 2 m), so the error is at most a few hundredths in Kcb and Kc_max. Replace
-# with a height per crop (FAO-56 Table 12) when the crop data get one.
-CROP_HEIGHT_M: np.float32 = np.float32(1.0)
 
 
 # A scalar or an array of temperatures; the result has the same type.
@@ -163,15 +166,9 @@ def adjust_wind_speed_log_profile(
     target_height_m: np.float32,
     canopy_height_m: np.float32,
 ) -> np.float32:
-    """
-    Translates wind speed from a measurement height to a target height.
+    """Translate wind speed between heights with a logarithmic profile (FAO-56).
 
-    Uses a logarithmic wind profile.
-
-    See: https://www.fao.org/4/x0490e/x0490e06.htm
-
-    displacement height (d) is set to 2/3 of canopy height
-    roughness length is set to 0.123 of canopy height based on FAO guidelines for short grass.
+    Displacement height 2/3 and roughness length 0.123 of the canopy height.
 
     Args:
         wind_measurement_height_m_per_s: Wind speed at the measurement height (m/s).
@@ -185,11 +182,11 @@ def adjust_wind_speed_log_profile(
     # d: Zero-plane displacement height
     # The height above the ground where the wind speed is effectively zero
     # due to the density of the canopy.
-    displacement_height_m = np.float32(2 / 3) * canopy_height_m
+    displacement_height_m = DISPLACEMENT_HEIGHT_PER_VEGETATION_HEIGHT * canopy_height_m
 
     # z0: Aerodynamic roughness length
     # A parameter representing the roughness/drag of the surface.
-    roughness_length_m = np.float32(0.123) * canopy_height_m
+    roughness_length_m = ROUGHNESS_LENGTH_PER_VEGETATION_HEIGHT * canopy_height_m
 
     log_target: np.float32 = np.log(
         (target_height_m - displacement_height_m) / roughness_length_m
@@ -248,7 +245,9 @@ def get_canopy_aerodynamic_resistance_times_wind(
     Returns:
         Aerodynamic resistance times wind speed (m).
     """
-    roughness_length_momentum_m = 0.123 * canopy_height_m
+    roughness_length_momentum_m = (
+        float(ROUGHNESS_LENGTH_PER_VEGETATION_HEIGHT) * canopy_height_m
+    )
     return get_aerodynamic_resistance_times_wind(
         wind_height_above_displacement_m,
         air_height_above_displacement_m,
@@ -264,8 +263,10 @@ def get_canopy_aerodynamic_resistance_times_wind(
 GRASS_AERODYNAMIC_RESISTANCE_TIMES_WIND_M: np.float32 = (
     get_canopy_aerodynamic_resistance_times_wind(
         float(GRASS_HEIGHT_M),
-        float(WIND_MEASUREMENT_HEIGHT_M) - 2.0 / 3.0 * float(GRASS_HEIGHT_M),
-        float(AIR_MEASUREMENT_HEIGHT_M) - 2.0 / 3.0 * float(GRASS_HEIGHT_M),
+        float(WIND_MEASUREMENT_HEIGHT_M)
+        - float(DISPLACEMENT_HEIGHT_PER_VEGETATION_HEIGHT * GRASS_HEIGHT_M),
+        float(AIR_MEASUREMENT_HEIGHT_M)
+        - float(DISPLACEMENT_HEIGHT_PER_VEGETATION_HEIGHT * GRASS_HEIGHT_M),
     )
 )
 # Open water: wind 10 m and air 2 m above a smooth water surface.
@@ -299,11 +300,8 @@ def get_aerodynamic_resistance(
 ) -> np.float32:
     """Aerodynamic resistance for heat and water vapour (FAO-56 eq. 4).
 
-    r_a = ln((zm - d) / z0m) ln((zh - d) / z0h) / (k^2 u_zm), for neutral stability,
-    with zm the height of the wind measurement and zh the height of the air
-    temperature and humidity measurement. For surfaces whose geometry changes in time
-    (e.g. growing crops); fixed surfaces use a constant divided by the wind speed
-    (GRASS_AERODYNAMIC_RESISTANCE_TIMES_WIND_M etc.).
+    r_a = ln((zm - d) / z0m) ln((zh - d) / z0h) / (k^2 u_zm), neutral stability.
+    Used for surfaces that change in time (growing crops).
 
     Args:
         wind_m_per_s: Wind speed at height zm (m/s), at least
@@ -442,13 +440,10 @@ def get_isothermal_net_radiation(
     albedo: np.float32,
     emissivity: np.float32,
 ) -> np.float32:
-    """Net radiation of a surface at air temperature ("isothermal" net radiation).
+    """Net radiation of a surface at air temperature.
 
-    Rn_iso = (1 - albedo) Rs + emissivity (Rl_down - sigma Ta^4). The surface
-    absorbs the fraction `emissivity` of the downward longwave radiation and emits
-    emissivity sigma T^4. Its real temperature differs from the air temperature; in
-    Penman-Monteith that difference is handled by the radiative resistance (see
-    penman_monteith), so the surface temperature does not need to be known.
+    Rn_iso = (1 - albedo) Rs + emissivity (Rl_down - sigma Ta^4). The difference
+    with the real surface temperature is handled by the radiative resistance.
 
     Args:
         weather: Weather of the hour, see get_hourly_weather.
@@ -467,13 +462,10 @@ def get_isothermal_net_radiation(
 def get_radiative_resistance(
     weather: HourlyWeather, emissivity: np.float32
 ) -> np.float32:
-    """Resistance to the exchange of heat by longwave radiation (s/m).
+    """Resistance to heat loss by longwave radiation (s/m).
 
-    A surface warmer than the air emits more longwave radiation than at air
-    temperature: d(emissivity sigma T^4)/dT = 4 emissivity sigma T^3 (W/m2/K). Written
-    as a resistance with the same units as the aerodynamic resistance, so that it can
-    be put in parallel with it, r_R = rho c_p / (4 emissivity sigma Ta^3) (Monteith &
-    Unsworth, 2013, ch. 13). About 200 s/m at 20 °C.
+    r_R = rho c_p / (4 emissivity sigma Ta^3), about 200 s/m at 20 °C (Monteith &
+    Unsworth, 2013, ch. 13).
 
     Args:
         weather: Weather of the hour, see get_hourly_weather.
@@ -500,33 +492,13 @@ def penman_monteith(
 ) -> np.float32:
     """Evaporation from the Penman-Monteith equation (m/hour, negative for dew).
 
-    The surface loses heat to the air through two paths in parallel: turbulent
-    transfer of sensible heat (aerodynamic resistance r_a) and longwave radiation
-    (radiative resistance r_R). Water vapour leaves through the stomata or the
-    water film (surface resistance r_s) and then the same turbulent path (r_a):
-
         lambda E = (Delta A + rho c_p D / r_HR) / (Delta + gamma (r_a + r_s) / r_HR)
 
-    with 1 / r_HR = 1 / r_a + 1 / r_R, A the isothermal available energy
-    (Rn_iso - G), D the vapour pressure deficit, Delta the slope of the saturation
-    vapour pressure curve and gamma the psychrometric constant (Monteith & Unsworth,
-    2013, ch. 13). Without the radiative path (r_R infinite) this is FAO-56 eq. 3.
-
-    The resistances (s/m) are the time the air needs to carry heat or vapour over a
-    unit of length; a larger value means a weaker exchange:
-    - r_a, aerodynamic resistance: turbulent mixing between the surface and the
-      measurement height. Small for tall, rough canopies and strong wind (forest,
-      about 10 s/m), large for smooth surfaces (grass about 90 s/m at 3 m/s wind,
-      water about 140 s/m).
-    - r_s, surface resistance: diffusion of vapour out of the stomata of a dry
-      canopy (70 s/m for the grass reference). Zero for a wet surface: water on
-      leaves, on pavement or open water evaporates directly.
-    - r_R, radiative resistance: a surface warmer than the air also loses heat by
-      longwave radiation (about 200 s/m). Using it, the net radiation can be
-      computed at air temperature, without knowing the surface temperature.
-
-    The weather terms come from get_hourly_weather; get_surface_evaporation
-    combines them with the properties of a surface.
+    with 1 / r_HR = 1 / r_a + 1 / r_R (Monteith & Unsworth, 2013, ch. 13). Without
+    the radiative path (r_R infinite) this is FAO-56 eq. 3. r_a: turbulent mixing
+    (forest ~10 s/m, grass ~90 s/m at 3 m/s); r_s: stomata (0 for wet surfaces);
+    r_R: longwave heat loss (~200 s/m), so net radiation can be taken at air
+    temperature.
 
     Args:
         available_energy_W_per_m2: Isothermal net radiation minus heat flux into
@@ -615,26 +587,11 @@ def get_reference_evapotranspiration(
 ) -> tuple[np.float32, np.float32, np.float32]:
     """Reference evapotranspiration and the evaporation of wet surfaces (m/hour).
 
-    All three rates use penman_monteith with the measured downward longwave radiation
-    and differ in their surface:
-
-    - Grass reference (FAO-56): grass of 0.12 m, r_s = 70 s/m, albedo 0.23,
-      r_a = 208 / u2. The crop coefficients are relative to this rate, so it uses the
-      FAO-56 Penman-Monteith equation (eq. 3, hourly eq. 53): the isothermal net
-      radiation without the radiative path (r_R infinite). Given the same net
-      radiation and soil heat flux it is within 0.5 % of FAO-56 eq. 53. Different
-      from FAO-56, the net longwave radiation uses the downward longwave radiation
-      of the forcing (FAO-56 estimates it, eq. 39) and the soil heat flux comes from
-      the soil temperature model (FAO-56: 0.1 Rn by day, 0.5 Rn at night). With the
-      radiative path the rate would be about 2-12 % lower in daytime hours than the
-      FAO-56 reference on which the crop coefficients were derived.
-    - Wet short vegetation: the same grass with water on its leaves, r_s = 0. The
-      evaporation of intercepted water from grass and crops, and dew. Not scaled
-      with crop coefficients, so it keeps the radiative resistance.
-    - Open water: a smooth water surface, r_s = 0, albedo 0.05, roughness length
-      1 mm. Water bodies store heat, but there is no water temperature model, so
-      the heat flux into the water is taken as zero: the hourly evaporation follows
-      the radiation more closely than in reality, the daily total is little affected.
+    All three use penman_monteith with the forcing's downward longwave radiation:
+    - Grass reference (FAO-56 eq. 53): r_s = 70 s/m, albedo 0.23, r_a = 208 / u2,
+      without the radiative path, as the crop coefficients assume.
+    - Wet short vegetation: the same grass with r_s = 0 (interception, dew).
+    - Open water: r_s = 0, albedo 0.05, roughness 1 mm, no heat storage.
 
     Args:
         weather: Weather of the hour, see get_hourly_weather.
@@ -688,14 +645,10 @@ def get_reference_evapotranspiration(
 
 @njit(cache=NUMBA_CACHE, inline="always")
 def get_wet_forest_canopy_evaporation(weather: HourlyWeather) -> np.float32:
-    """Evaporation rate of water intercepted on a wet forest canopy (m/hour).
+    """Evaporation of water intercepted on a wet forest canopy (m/hour).
 
-    Penman-Monteith for a wet surface (r_s = 0, Rutter/Gash) with the aerodynamic
-    resistance of a forest canopy (FOREST_AERODYNAMIC_RESISTANCE_TIMES_WIND_M, about
-    10 s/m at 3 m/s). A tall, rough canopy mixes air far more efficiently than short
-    grass, so a wet forest canopy evaporates much faster than the grass reference,
-    especially during and after rain when radiation is low and evaporation is driven
-    by the vapour pressure deficit.
+    Penman-Monteith with r_s = 0 and the forest aerodynamic resistance (~10 s/m at
+    3 m/s), much faster than grass in the humid conditions during and after rain.
 
     Args:
         weather: Weather of the hour, see get_hourly_weather.
@@ -756,33 +709,107 @@ def get_potential_evapotranspiration(
 
 
 @njit(cache=NUMBA_CACHE, inline="always")
-def get_interception_capacity(leaf_area_index: np.float32) -> np.float32:
-    """Water a canopy can hold on its leaves and stems (m).
+def get_potential_transpiration_and_soil_evaporation(
+    reference_evapotranspiration_grass_m: np.float32,
+    crop_factor: np.float32,
+    basal_crop_factor: np.float32,
+    maximum_crop_factor: np.float32,
+    CO2_induced_crop_factor_adustment: np.float32,
+) -> tuple[np.float32, np.float32, np.float32]:
+    """Split the grass reference evapotranspiration into transpiration and soil evaporation.
 
-    Von Hoyningen-Huene (1981), as in LISFLOOD (eq. 2-7):
-    S_max = 0.935 + 0.498 LAI - 0.00575 LAI^2 (mm). The regression was fitted on
-    closed crop canopies. Its constant term is water held independent of the leaf
-    area (stems, ears, the film over the wetted canopy), but only where there is a
-    canopy. LISFLOOD applies the constant from LAI > 0.1, so that the capacity jumps
-    from 0 to about 1 mm. Here, deviating from LISFLOOD, the constant is scaled with
-    the cover fraction of the canopy, 1 - exp(-0.7 LAI): the capacity grows
-    smoothly from zero without leaves to the LISFLOOD value for a closed canopy
-    (cover 0.94 at LAI = 4).
+    FAO-56 dual crop coefficient: transpiration Kcb ET0, wet-soil evaporation
+    (Kc - Kcb) ET0. CO2 reduces transpiration only (stomata; Vanuytrecht et al., 2014).
 
     Args:
-        leaf_area_index: Leaf area index (-).
+        reference_evapotranspiration_grass_m: Grass reference evapotranspiration of
+            the time step (m), not negative.
+        crop_factor: Crop factor of a wet soil surface Kc = Kcb + Ke_max (-).
+        basal_crop_factor: Basal crop factor Kcb (-).
+        maximum_crop_factor: Upper limit of the crop factor Kc_max (-).
+        CO2_induced_crop_factor_adustment: Reduction of transpiration by elevated
+            CO2 (-), 1 at the reference concentration.
 
     Returns:
-        Interception capacity (m).
+        Potential transpiration (m), potential evaporation of a wet soil surface (m)
+        and energy-limited soil evaporation (m) of the time step.
     """
-    cover_fraction: np.float32 = np.float32(1.0) - get_canopy_radiation_attenuation(
-        leaf_area_index
+    potential_transpiration_m: np.float32 = get_potential_evapotranspiration(
+        reference_evapotranspiration_grass_m=reference_evapotranspiration_grass_m,
+        crop_factor=basal_crop_factor,
+        CO2_induced_crop_factor_adustment=CO2_induced_crop_factor_adustment,
+    )
+    potential_soil_evaporation_m: np.float32 = get_potential_evapotranspiration(
+        reference_evapotranspiration_grass_m=reference_evapotranspiration_grass_m,
+        crop_factor=max(crop_factor - basal_crop_factor, np.float32(0.0)),
+        CO2_induced_crop_factor_adustment=np.float32(1.0),
+    )
+    energy_limited_soil_evaporation_m: np.float32 = get_potential_evapotranspiration(
+        reference_evapotranspiration_grass_m=reference_evapotranspiration_grass_m,
+        crop_factor=max(maximum_crop_factor - basal_crop_factor, np.float32(0.0)),
+        CO2_induced_crop_factor_adustment=np.float32(1.0),
     )
     return (
-        np.float32(0.935) * cover_fraction
-        + np.float32(0.498) * leaf_area_index
-        - np.float32(0.00575) * leaf_area_index**2
-    ) / np.float32(1000.0)
+        potential_transpiration_m,
+        potential_soil_evaporation_m,
+        energy_limited_soil_evaporation_m,
+    )
+
+
+# Lowest leaf area index in the interception measurements of von Hoyningen-Huene
+# (1983, Tafel 4: maize at 4 plants/m2). Below it the regression is extrapolated.
+LOWEST_MEASURED_LEAF_AREA_INDEX_INTERCEPTION: np.float32 = np.float32(1.2)
+
+
+@njit(cache=NUMBA_CACHE, inline="always")
+def get_interception_capacity(leaf_area_index: np.float32) -> np.float32:
+    """Water a crop or grass canopy can hold (m), per unit ground area.
+
+    Von Hoyningen-Huene (1983, eq. 6a): S_max = 0.935 + 0.498 LAI - 0.00575 LAI^2
+    (mm), fitted on crops with LAI 1.2-17. Below LAI 1.2 the constant term is ramped
+    to zero, avoiding the jump at LAI 0.1 in LISFLOOD. Forests use
+    get_forest_interception_capacity.
+
+    Args:
+        leaf_area_index: Leaf area index of the grid cell (m2 leaf per m2 ground).
+
+    Returns:
+        Interception capacity of the grid cell (m), 0 without leaves.
+    """
+    leaf_area_index_non_negative: np.float32 = max(leaf_area_index, np.float32(0.0))
+    constant_term_fraction: np.float32 = min(
+        np.float32(1.0),
+        leaf_area_index_non_negative / LOWEST_MEASURED_LEAF_AREA_INDEX_INTERCEPTION,
+    )
+    capacity_mm: np.float32 = (
+        np.float32(0.935) * constant_term_fraction
+        + np.float32(0.498) * leaf_area_index_non_negative
+        - np.float32(0.00575) * leaf_area_index_non_negative**2
+    )
+    return capacity_mm / np.float32(1000.0)
+
+
+# Water held by a tree canopy per unit leaf area (m): Aston (1979, Table I)
+# 0.03-0.18 mm; Les Landes pine 0.11 mm (Gash et al., 1995).
+FOREST_INTERCEPTION_CAPACITY_PER_LEAF_AREA_M: np.float32 = np.float32(0.1e-3)
+
+
+@njit(cache=NUMBA_CACHE, inline="always")
+def get_forest_interception_capacity(leaf_area_index: np.float32) -> np.float32:
+    """Water a tree canopy can hold on its leaves (m), 0.1 mm x LAI.
+
+    The crop regression (get_interception_capacity) gives 3.3 mm at LAI 5, several
+    times what tree canopies hold.
+
+    Args:
+        leaf_area_index: Leaf area index of the forest (m2 leaf per m2 ground).
+
+    Returns:
+        Interception capacity of the forest (m), 0 without leaves.
+    """
+    return FOREST_INTERCEPTION_CAPACITY_PER_LEAF_AREA_M * max(
+        leaf_area_index, np.float32(0.0)
+    )
 
 
 # FAO-56 dual crop coefficient (Allen et al., 1998, ch. 7; Allen & Pereira, 2009).
@@ -791,9 +818,9 @@ BASAL_CROP_COEFFICIENT_MINIMUM: np.float32 = np.float32(0.15)
 # Upper limit of evapotranspiration from a wet surface relative to ET0 in a
 # sub-humid climate (RHmin = 45 %, u2 = 2 m/s), FAO-56 eq. 72.
 CROP_COEFFICIENT_MAXIMUM_SUBHUMID: np.float32 = np.float32(1.2)
-# The end-of-season basal crop coefficient is adjusted to the climate only when it
-# is at least 0.45 (FAO-56 eq. 70): crops harvested dry transpire little at the end.
-MINIMUM_END_SEASON_BASAL_CROP_COEFFICIENT_FOR_ADJUSTMENT: np.float32 = np.float32(0.45)
+# The mid-season and end-of-season basal crop coefficients are adjusted to the
+# climate only when larger than 0.45 (FAO-56 ch. 7, eq. 70 and Table 18 footnote).
+MINIMUM_BASAL_CROP_COEFFICIENT_FOR_CLIMATE_ADJUSTMENT: np.float32 = np.float32(0.45)
 # Minimum soil evaporation coefficient after complete wetting of the soil surface,
 # also under full cover (FAO-56 eq. 72: Kc_max >= Kcb + 0.05).
 MINIMUM_WET_SOIL_EVAPORATION_COEFFICIENT: np.float32 = np.float32(0.05)
@@ -884,12 +911,8 @@ def update_canopy_temperature_acclimation(
 ) -> ArrayFloat32:
     """Seasonal activity of evergreen trees (0-1).
 
-    The 21-day moving average of the daily minimum-temperature index (Jolly et al.,
-    2005). In spring the activity recovers with rising temperature and in autumn it
-    declines; it scales the transpiration of the evergreen leaves
-    (get_active_leaf_fraction). The record holds the daily index of the last
-    GROWING_SEASON_AVERAGING_DAYS days (oldest first), NaN for days before the start
-    of the spinup, which are left out of the average. It is updated in place.
+    21-day mean of the daily minimum-temperature index (Jolly et al., 2005); days
+    before the spinup (NaN) are left out. The record is updated in place.
 
     Args:
         minimum_temperature_index_record: Daily minimum-temperature index of the
@@ -916,12 +939,9 @@ def get_active_leaf_fraction(
     evergreen_leaf_area_index: np.float32,
     evergreen_activity: np.float32,
 ) -> np.float32:
-    """Share of the leaf area of a forest that is active in the current season (0-1).
+    """Share of the forest leaf area that is active in the current season (0-1).
 
-    Evergreen leaves count with the seasonal activity of evergreen trees; the rest of
-    the leaf area is deciduous and seasonal already, so it counts in full:
-    (deciduous LAI + evergreen LAI * activity) / LAI. All leaves share the light in
-    the canopy, so the transpiration capacity of the canopy scales with this share.
+    (deciduous LAI + evergreen LAI * activity) / LAI.
 
     Args:
         leaf_area_index: Leaf area index of the forest (-), evergreen plus deciduous.
@@ -949,17 +969,8 @@ def get_crop_coefficient_climate_adjustment(
 ) -> np.float32:
     """Adjustment of the crop coefficients to the local climate (FAO-56 eq. 70, 72).
 
-    [0.04 (u2 - 2) - 0.004 (RHmin - 45)] (h / 3)^0.3. The tabulated crop
-    coefficients and the wet-surface limit 1.2 hold for a sub-humid climate with
-    moderate wind (RHmin = 45 %, u2 = 2 m/s). Compared with the grass reference, tall
-    vegetation is coupled more strongly to the air: in dry, windy air it evaporates
-    relatively more, in humid, calm air relatively less, and more so the taller it
-    is. FAO-56 applies it to the mid-season and end-of-season basal crop
-    coefficients (eq. 70), the basal crop coefficient of natural vegetation at full
-    cover (eq. 101) and the upper limit Kc_max (eq. 72). FAO-56 uses the mean wind
-    and humidity of a growth stage; here those of the day, so the crop coefficients
-    follow the weather. The inputs are limited to the range for which FAO-56 gives
-    the adjustment: 1-6 m/s, 20-80 % and 0.1-10 m.
+    [0.04 (u2 - 2) - 0.004 (RHmin - 45)] (h / 3)^0.3, with the daily wind and
+    humidity, inputs limited to 1-6 m/s, 20-80 % and 0.1-10 m.
 
     Args:
         wind_2m_m_per_s: Mean wind speed at 2 m over grass (m/s).
@@ -1023,15 +1034,10 @@ def get_wet_soil_evaporation_coefficient(
     cover_fraction: np.float32,
     maximum_crop_coefficient: np.float32,
 ) -> np.float32:
-    """Soil evaporation coefficient of a wet soil surface (FAO-56 eq. 71).
+    """Soil evaporation coefficient of a wet soil surface (FAO-56 eq. 71, 75).
 
-    Soil evaporation is Ke = min(Kr (Kc_max - Kcb), few Kc_max) (FAO-56 eq. 71), with
-    the exposed and wetted fraction few = min(1 - fc, fw) = 1 - fc (FAO-56 eq. 75;
-    rain wets the whole surface, fw = 1), where 1 - fc is the soil not covered or
-    shaded by vegetation. For a wet surface (Kr = 1)
-    Ke_max = min(Kc_max - Kcb, (1 - fc) Kc_max). The drying of the surface (Kr) is
-    applied hourly to the energy-limited term, with the soil moisture of that hour
-    (calculate_bare_soil_evaporation).
+    Ke_max = min(Kc_max - Kcb, (1 - fc) Kc_max). Surface drying (Kr) is applied
+    hourly in calculate_bare_soil_evaporation.
 
     Args:
         basal_crop_coefficient: Basal crop coefficient Kcb (-).
@@ -1081,17 +1087,8 @@ def get_dual_crop_coefficients(
 ) -> tuple[np.float32, np.float32, np.float32]:
     """Crop coefficients for natural vegetation with the FAO-56 dual approach.
 
-    The basal crop coefficient (transpiration) follows FAO-56 eq. 97,
-    Kcb = Kc_min + (Kcb_full - Kc_min)(1 - exp(-0.7 LAI)), times the active share of
-    the leaf area (1, except for evergreen trees in the cold season, see
-    get_active_leaf_fraction). Kcb_full is adjusted to
-    the climate (FAO-56 eq. 101). The cover fraction fc
-    is the fraction of radiation intercepted by the canopy, 1 - exp(-0.7 LAI)
-    (get_canopy_radiation_attenuation), the effective (shaded) cover fraction of
-    FAO-56 Box 18. Soil evaporation from a wet surface follows FAO-56 eq. 71-72
-    (get_wet_soil_evaporation_coefficient). The total is the crop coefficient for a
-    wet soil surface; the drying of the surface reduces soil evaporation later
-    (FAO-56 Kr).
+    Kcb = Kc_min + (Kcb_full - Kc_min) fc times the active leaf share (FAO-56 eq.
+    97), fc = 1 - exp(-0.7 LAI); soil evaporation from get_wet_soil_evaporation_coefficient.
 
     Args:
         leaf_area_index: Leaf area index (-).
@@ -1131,12 +1128,9 @@ def get_expected_heat_units(
     air_temperature_standard_deviation_C: np.float32,
     base_temperature_C: np.float32,
 ) -> np.float32:
-    """Expected daily heat units of a day with a normally distributed temperature.
+    """Expected daily heat units for a normally distributed daily temperature.
 
-    Heat units are the daily mean air temperature above the base temperature of a
-    crop (zero on colder days). For a climatological mean and day-to-day spread
-    the expectation of max(T - T_base, 0) is (mean - T_base) * Phi(z) + std * phi(z)
-    with z = (mean - T_base) / std, so that warm days in a cold period count.
+    E[max(T - T_base, 0)] = (mean - T_base) Phi(z) + std phi(z), z = (mean - T_base) / std.
 
     Args:
         mean_air_temperature_C: Climatological daily mean air temperature (C).
@@ -1176,17 +1170,9 @@ def update_crop_heat_units(
 ) -> npt.NDArray[np.float32]:
     """Accumulate crop heat units and return the development progress of each crop.
 
-    Crop development follows accumulated heat units (growing degree days): the daily
-    mean air temperature above the base temperature of the crop. The heat units a
-    crop needs until harvest are those expected from the temperature climatology
-    between its sowing and harvest date, so the cultivar fits the local climate and
-    calendar (as the potential heat units in SWAT and LPJmL). An autumn-sown crop
-    gains few heat units in winter and stays in its early stages until spring; a
-    warm season speeds the crop up, a cold one delays it.
-
-    Fields that were sown today, or that are met for the first time in the middle
-    of their season (start of a run), get their heat units until harvest and the
-    expected heat units since sowing. The state arrays are updated in place.
+    The heat units until harvest are those expected from the temperature
+    climatology between sowing and harvest (as in SWAT and LPJmL). Fields sown
+    today or first met mid-season get both initialised. State is updated in place.
 
     Args:
         crop_map: Crop per HRU (-1 without crop).
@@ -1287,16 +1273,9 @@ def get_crop_factors_and_root_depths_and_lai(
 ]:
     """Calculate crop factors, root depths, dynamic LAI, and interception capacity.
 
-    The crop factor is the FAO-56 crop coefficient for a wet soil surface; the basal
-    crop factor is its transpiration part. For crops in season the crop factor is
-    the basal crop coefficient derived from the tabulated single crop coefficient
-    (FAO-56 Table 18) for transpiration, plus evaporation of the exposed wet soil up
-    to the FAO-56 wet-surface maximum Kc_max, adjusted to the daily wind and
-    humidity (FAO-56 eq. 72). The crop stages follow the development progress from heat
-    units (update_crop_heat_units). Grassland and forest use the dual crop
-    coefficient from leaf area (get_dual_crop_coefficients). A farm field without a
-    crop (after harvest, before sowing) is bare soil or stubble: no leaf area, the
-    FAO-56 minimum basal crop coefficient and evaporation from the wet soil.
+    Crops: FAO-56 basal coefficient from Table 18 plus wet-soil evaporation up to
+    Kc_max, stages from heat units. Grass and forest: dual coefficients from LAI.
+    Farm fields without a crop: bare soil.
 
     Args:
         land_use_map: Map of land use types per HRU.
@@ -1367,20 +1346,20 @@ def get_crop_factors_and_root_depths_and_lai(
             # over 80 %) and at the end of the season (infrequently wetted), and
             # Kc_min = 0.15 at the start of an annual crop on (nearly) bare soil
             # (initial Kc below the mid-season Kc). Crops with the same Kc all season
-            # (perennials) keep Kc - 0.05 from the start. The mid-season value, and
-            # the end-of-season value if at least 0.45, are adjusted to the climate
-            # (FAO-56 eq. 70); the initial value is not.
+            # (perennials) keep Kc - 0.05 from the start. The mid-season and
+            # end-of-season values are adjusted to the climate when larger than 0.45
+            # (FAO-56 eq. 70); the initial value is not (FAO-56 Table 18).
             climate_adjustment: np.float32 = get_crop_coefficient_climate_adjustment(
                 wind_2m_m_per_s[i],
                 minimum_relative_humidity_percent[i],
                 CROP_HEIGHT_M,
             )
-            kcb2 = max(
-                kc2 - SINGLE_TO_BASAL_CROP_COEFFICIENT_DIFFERENCE + climate_adjustment,
-                BASAL_CROP_COEFFICIENT_MINIMUM,
-            )
-            kcb3 = kc3 - SINGLE_TO_BASAL_CROP_COEFFICIENT_DIFFERENCE
-            if kcb3 >= MINIMUM_END_SEASON_BASAL_CROP_COEFFICIENT_FOR_ADJUSTMENT:
+            kcb2: float = kc2 - SINGLE_TO_BASAL_CROP_COEFFICIENT_DIFFERENCE
+            if kcb2 > MINIMUM_BASAL_CROP_COEFFICIENT_FOR_CLIMATE_ADJUSTMENT:
+                kcb2 += climate_adjustment
+            kcb2 = max(kcb2, BASAL_CROP_COEFFICIENT_MINIMUM)
+            kcb3: float = kc3 - SINGLE_TO_BASAL_CROP_COEFFICIENT_DIFFERENCE
+            if kcb3 > MINIMUM_BASAL_CROP_COEFFICIENT_FOR_CLIMATE_ADJUSTMENT:
                 kcb3 += climate_adjustment
             kcb3 = max(kcb3, BASAL_CROP_COEFFICIENT_MINIMUM)
             if kc1 < kc2:
@@ -1513,6 +1492,9 @@ def get_crop_factors_and_root_depths_and_lai(
                     FOREST_CANOPY_HEIGHT_M,
                 ),
             )
+            curr_interception_capacity_m = get_forest_interception_capacity(
+                np.float32(curr_lai)
+            )
 
         elif land_use == OPEN_WATER:
             curr_root_depth = 0.0
@@ -1554,7 +1536,7 @@ def get_crop_factors_and_root_depths_and_lai(
         else:
             raise ValueError("Unhandled land use type")
 
-        if land_use not in (OPEN_WATER, SEALED):
+        if land_use not in (OPEN_WATER, SEALED, FOREST):
             curr_interception_capacity_m = get_interception_capacity(
                 np.float32(curr_lai)
             )
@@ -1628,15 +1610,10 @@ def get_forest_leaf_area_index_with_evergreen(
     leaf_area_index_forest: TwoDArrayFloat32,
     evergreen_fraction: ArrayFloat32,
 ) -> TwoDArrayFloat32:
-    """Forest leaf area index with evergreen canopies approximated at their annual maximum.
+    """Forest LAI with the evergreen part held at the annual maximum.
 
-    Satellite-derived LAI drops strongly in winter for all forest, also for
-    evergreen canopies, because of snow, low sun angles and understory die-back.
-    The true seasonal change of evergreen canopies is small (~10-30 %, needle
-    shedding and spring flush), so the evergreen part of the forest is
-    approximated as constant at the annual maximum LAI of the cell; the deciduous
-    part follows the seasonal LAI. In mixed cells the annual maximum includes
-    deciduous foliage and understory, so this slightly overestimates winter LAI.
+    Satellite LAI of evergreen canopies drops in winter (snow, low sun, understory);
+    the real change is small, so the evergreen share is kept at the annual maximum.
 
     Args:
         leaf_area_index_forest: Forest LAI per time step and grid cell (time, cells).

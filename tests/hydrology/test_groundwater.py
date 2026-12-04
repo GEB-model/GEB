@@ -572,11 +572,18 @@ def test_distribute_well_abstraction_m3_per_layer() -> None:
         dtype=np.float64,
     )
     area = np.array([100, 100, 100, 100, 100, 100, 100], dtype=np.float64)
+    # no elastic storage here (see the confined test below)
+    specific_storage = np.zeros_like(specific_yield)
 
     well_rate = np.array([-10, -10, -10, -10, -0, -3000, -0], dtype=np.float64)
 
     well_rate_per_layer = distribute_well_abstraction_m3_per_layer(
-        well_rate, layer_boundary_elevation, heads, specific_yield, area
+        well_rate,
+        layer_boundary_elevation,
+        heads,
+        specific_yield,
+        specific_storage,
+        area,
     )
 
     np.testing.assert_allclose(
@@ -595,6 +602,7 @@ def test_distribute_well_abstraction_m3_per_layer() -> None:
         layer_boundary_elevation,
         heads,
         specific_yield,
+        specific_storage,
         area,
         min_remaining_layer_storage_m=1,
     )
@@ -609,6 +617,37 @@ def test_distribute_well_abstraction_m3_per_layer() -> None:
             dtype=np.float64,
         ),
     )
+
+
+def test_well_distribution_uses_the_storage_that_limits_abstraction() -> None:
+    """Wells can take what get_groundwater_storage_m makes available, elastic storage included.
+
+    In a confined layer (head above its top) the available storage includes the elastic
+    storage; with a small specific yield (accelerated spinup) it is most of it.
+    """
+    from geb.hydrology.groundwater.model import get_groundwater_storage_m
+
+    layer_boundary_elevation = np.array([[100.0], [0.0], [-500.0]])
+    heads = np.array([[150.0], [150.0]])  # both layers confined, 50 m above the top
+    specific_yield = np.array([[0.06 / 50], [0.06 / 50]])
+    specific_storage = np.array([[1e-5], [1e-5]])
+    area = np.array([1e6])
+    available_m3 = (
+        get_groundwater_storage_m(
+            layer_boundary_elevation, heads, specific_yield, specific_storage
+        )
+        * area
+    )
+    well_rate = -available_m3
+    well_rate_per_layer = distribute_well_abstraction_m3_per_layer(
+        well_rate,
+        layer_boundary_elevation,
+        heads,
+        specific_yield,
+        specific_storage,
+        area,
+    )
+    np.testing.assert_allclose(well_rate_per_layer.sum(axis=0), well_rate)
 
 
 def test_modflow_simulation_with_groundwater_level_boundary() -> None:
@@ -1090,35 +1129,6 @@ def test_drain_groundwater_to_rivers_exact_exponential() -> None:
     np.testing.assert_allclose(remaining[2], 1e9 - 5.0 * 1000.0, rtol=1e-9)
 
 
-def test_response_time_conductance_drains_in_the_response_time() -> None:
-    """With the response-time conductance the head above the drain falls to 1/e in that time."""
-    from geb.hydrology.groundwater import (
-        drain_groundwater_to_rivers,
-        get_response_time_conductance,
-    )
-
-    specific_yield = np.array([0.03, 0.075, 0.28], dtype=np.float32)
-    cell_area_m2 = np.array([2.0e5, 3.0e5, 4.0e5], dtype=np.float32)
-    response_time_days = 10.0
-    conductance_m2_per_day = get_response_time_conductance(
-        specific_yield, cell_area_m2, response_time_days
-    )
-    assert conductance_m2_per_day.dtype == np.float32
-    head = np.array([12.0, 11.0, 14.0], dtype=np.float64)
-    drain = np.full(3, 10.0, dtype=np.float64)
-    excess_start = head - drain
-    storage = (specific_yield * cell_area_m2).astype(np.float64)
-    drainage = np.zeros(3, dtype=np.float64)
-    remaining = np.full(3, 1e12, dtype=np.float64)
-    conductance_m2_per_hour = conductance_m2_per_day.astype(np.float64) / 24.0
-    for _ in range(int(response_time_days * 24)):
-        drain_groundwater_to_rivers(
-            head, drain, conductance_m2_per_hour, storage, drainage, remaining
-        )
-    # the same share is left in every cell, whatever its specific yield and area
-    np.testing.assert_allclose((head - drain) / excess_start, np.exp(-1.0), rtol=1e-5)
-
-
 def test_aquifer_drain_conductance_drains_in_the_aquifer_drainage_time() -> None:
     """The aquifer drain empties a cell in 4 Sy L^2 / (pi^2 T) (Kraijenhoff van de Leur)."""
     from geb.hydrology.groundwater import (
@@ -1161,17 +1171,31 @@ def test_aquifer_drain_conductance_drains_in_the_aquifer_drainage_time() -> None
     np.testing.assert_allclose((head[0] - drain[0]) / 2.0, np.exp(-1.0), rtol=0.01)
 
 
-def test_karst_drain_conductance_follows_the_karst_fraction() -> None:
-    """The karst part of a cell drains with the karst conductance, the rest with the matrix."""
-    from geb.hydrology.groundwater import get_karst_drain_conductance
+def test_karst_conduit_drain_does_not_grow_with_aquifer_depth() -> None:
+    """The karst conduits drain the matrix as streams at half the conduit spacing.
 
-    conductance = get_karst_drain_conductance(
-        matrix_conductance_m2_per_day=np.full(4, 10.0, dtype=np.float32),
-        karst_conductance_m2_per_day=np.full(4, 100.0, dtype=np.float32),
-        karst_fraction=np.array([0.0, 0.5, 1.0, 1.2], dtype=np.float32),
+    The conduits form near the water table, so water from deep in the aquifer converges
+    towards them (radial resistance): a much deeper aquifer drains barely faster, and the
+    drain time stays near Sy (c_horizontal + c_radial) of the matrix blocks.
+    """
+    from geb.hydrology.groundwater import get_aquifer_drain_conductance
+
+    conductivity = np.full(2, 1.34, dtype=np.float32)
+    half_spacing = np.full(2, 250.0, dtype=np.float32)
+    area = np.full(2, 1e6, dtype=np.float32)
+    conductance = get_aquifer_drain_conductance(
+        hydraulic_conductivity_m_per_day=conductivity,
+        thickness_below_stream_m=np.array([100.0, 600.0], dtype=np.float32),
+        height_above_stream_m=np.zeros(2, dtype=np.float32),
+        hillslope_length_m=half_spacing,
+        cell_area_m2=area,
     )
-    np.testing.assert_allclose(conductance, [10.0, 55.0, 100.0, 100.0], rtol=1e-6)
-    assert conductance.dtype == np.float32
+    # six times the thickness, but the drain time falls by less than a third
+    drain_time_days = 0.06 * area / conductance
+    assert drain_time_days[1] > 0.66 * drain_time_days[0]
+    # a deep aquifer drains in about Sy * radial resistance: ~36 days here
+    radial_days = 2 * 250.0 / (np.pi * 1.34) * np.log(500.0 / 3.0)
+    np.testing.assert_allclose(drain_time_days[1], 0.06 * radial_days, rtol=0.15)
 
 
 def test_drain_groundwater_to_rivers_limited_by_storage() -> None:
@@ -1308,14 +1332,22 @@ def test_drainage_conductance_includes_flow_above_stream_level() -> None:
     )
     gw.model = SimpleNamespace(
         config={
-            "hydrology": {"groundwater": {"hydraulic_conductivity_multiplier": 1.0}}
+            "hydrology": {
+                "groundwater": {"hydraulic_conductivity_multiplier": 1.0},
+                "karst": {"conduit_spacing_m": 500.0},
+            }
         }
     )
     # cell 0: stream at the layer base (D ~ 0); cell 1: 30 m of aquifer below the stream
     gw._drain_stream_level_m = np.array([0.1, 30.0], dtype=np.float32)
     gw._drain_hillslope_length_m = np.full(2, 300.0, dtype=np.float32)
     gw._drain_thickness_below_stream_m = np.array([0.1, 30.0], dtype=np.float32)
-    gw._drain_karst_conductance_m2_per_day = np.zeros(2, dtype=np.float32)
+    # the land lies 20-50 m above the stream: the water table stays below it, so the
+    # full hillslope length drains (no active drainage network beyond the stream)
+    gw._stream_elevation_m = gw._drain_stream_level_m.copy()
+    gw._land_height_percentiles_m = np.repeat(
+        np.linspace(20.0, 50.0, 11, dtype=np.float32)[:, np.newaxis], 2, axis=1
+    )
 
     head = np.array([10.1, 40.0])  # 10 m above the stream in both cells
     conductance = gw.get_drainage_conductance(head)
@@ -1331,26 +1363,250 @@ def test_drainage_conductance_includes_flow_above_stream_level() -> None:
     low = gw.get_drainage_conductance(np.array([0.0, 20.0]))
     assert low[0] < conductance[0] / 10 and low[1] < conductance[1]
 
+    # karst: the matrix also drains to the conduits (half the conduit spacing as flow
+    # length), in parallel with the streams
+    gw.hydrology.karst.karst_fraction = np.array([0.0, 0.5], dtype=np.float32)
+    with_karst = gw.get_drainage_conductance(head)
+    np.testing.assert_allclose(with_karst[0], conductance[0], rtol=1e-6)
+    conduit = get_aquifer_drain_conductance(
+        hydraulic_conductivity_m_per_day=np.ones(1, dtype=np.float32),
+        thickness_below_stream_m=np.array([30.0], dtype=np.float32),
+        height_above_stream_m=np.array([10.0], dtype=np.float32),
+        hillslope_length_m=np.array([250.0], dtype=np.float32),
+        cell_area_m2=np.array([1e6], dtype=np.float32),
+    )
+    np.testing.assert_allclose(
+        with_karst[1], conductance[1] + 0.5 * conduit[0], rtol=1e-5
+    )
 
-def test_aquifer_drain_conductance_rejects_invalid_input() -> None:
-    """Non-positive conductivity, thickness or hillslope length, or negative height, raise."""
-    from geb.hydrology.groundwater import get_aquifer_drain_conductance
 
-    valid = {
-        "hydraulic_conductivity_m_per_day": np.ones(1, dtype=np.float32),
-        "thickness_below_stream_m": np.ones(1, dtype=np.float32),
-        "height_above_stream_m": np.zeros(1, dtype=np.float32),
-        "hillslope_length_m": np.ones(1, dtype=np.float32),
-        "cell_area_m2": np.ones(1, dtype=np.float32),
-    }
-    get_aquifer_drain_conductance(**valid)
-    for name, value in [
-        ("hydraulic_conductivity_m_per_day", 0.0),
-        ("thickness_below_stream_m", 0.0),
-        ("height_above_stream_m", -1.0),
-        ("hillslope_length_m", np.nan),
-    ]:
-        with pytest.raises(ValueError):
-            get_aquifer_drain_conductance(
-                **{**valid, name: np.array([value], dtype=np.float32)}
-            )
+def test_zone_height_above_cell_stream_uses_the_cell_stream_level() -> None:
+    """Zone heights are measured from the stream level of the cell, not the nearest stream."""
+    from geb.hydrology.groundwater import get_zone_height_above_cell_stream_m
+
+    # one grid cell of 2 x 2 subgrid pixels: zone 0 at 30 and 32 m, zone 1 at 60 and 62 m
+    elevation = np.array([[30.0, 32.0], [60.0, 62.0]])
+    zones = np.array([[0, 0], [1, 1]], dtype=np.int16)
+    stream = np.array([[10.0]])
+    height = get_zone_height_above_cell_stream_m(elevation, zones, stream, 3)
+    assert np.isclose(height[0, 0, 0], 21.0)
+    assert np.isclose(height[1, 0, 0], 51.0)
+    assert np.isnan(height[2, 0, 0])
+
+
+def test_zone_below_the_cell_stream_level_has_its_water_table_at_the_surface() -> None:
+    """Only the height above the cell's stream counts, also where it is negative.
+
+    A zone whose land lies below the stream level of the cell (a floodplain below the
+    river surface) is not lifted to its height above the nearest stream: its water
+    table lies at the surface.
+    """
+    from geb.hydrology.groundwater import (
+        get_water_table_depth_per_zone,
+        get_zone_height_above_cell_stream_m,
+    )
+
+    # stream level 10 m; zone 0 land at 8 and 9 m (1-2 m below it), zone 1 at 30 and 32 m
+    elevation = np.array([[8.0, 9.0], [30.0, 32.0]])
+    zones = np.array([[0, 0], [1, 1]], dtype=np.int16)
+    height = get_zone_height_above_cell_stream_m(
+        elevation, zones, np.array([[10.0]]), 2
+    )
+    assert np.isclose(height[0, 0, 0], -1.5)
+    depth = get_water_table_depth_per_zone(
+        head_above_stream_m=np.zeros(2, dtype=np.float32),
+        zone_height_above_stream_m=height[:, 0, 0].astype(np.float32),
+        zone_position=np.array([0.25, 0.75], dtype=np.float32),
+    )
+    np.testing.assert_allclose(depth, [0.0, 21.0])
+
+
+def test_aquifer_bottom_at_least_50_m_below_the_stream() -> None:
+    """Outside hard rock the aquifer reaches at least 50 m below the stream level."""
+    from geb.hydrology.groundwater import (
+        MINIMUM_AQUIFER_DEPTH_BELOW_STREAM_M,
+        get_aquifer_bottom_elevation,
+    )
+
+    # cell 0: GLOBGM bottom 30 m below the stream, lowered; cell 1: 200 m below, kept
+    layer_boundary_elevation_m = np.array(
+        [[100.0, 100.0], [60.0, -110.0]], dtype=np.float32
+    )
+    stream_level_m = np.array([90.0, 90.0], dtype=np.float32)
+    bottom_m = get_aquifer_bottom_elevation(
+        layer_boundary_elevation_m,
+        stream_level_m,
+        np.full(2, np.nan, dtype=np.float32),
+    )
+    np.testing.assert_allclose(
+        bottom_m, [90.0 - MINIMUM_AQUIFER_DEPTH_BELOW_STREAM_M, -110.0]
+    )
+    assert bottom_m.dtype == np.float32
+
+
+def test_aquifer_bottom_at_the_weathering_front_in_hard_rock() -> None:
+    """In hard rock the aquifer ends at the weathering front, at least 1 m below its top."""
+    from geb.hydrology.groundwater import (
+        MINIMUM_HARD_ROCK_AQUIFER_THICKNESS_M,
+        get_aquifer_bottom_elevation,
+    )
+
+    # cell 0: front 5 m below the stream (shallower than the 50 m floor);
+    # cell 1: stream above the aquifer top, the front would lie above the top;
+    # cell 2: not hard rock
+    layer_boundary_elevation_m = np.array(
+        [[100.0, 100.0, 100.0], [50.0, 50.0, 50.0]], dtype=np.float32
+    )
+    stream_level_m = np.array([90.0, 103.0, 90.0], dtype=np.float32)
+    weathering_depth_m = np.array([5.0, 2.0, np.nan], dtype=np.float32)
+    bottom_m = get_aquifer_bottom_elevation(
+        layer_boundary_elevation_m, stream_level_m, weathering_depth_m
+    )
+    np.testing.assert_allclose(
+        bottom_m, [85.0, 100.0 - MINIMUM_HARD_ROCK_AQUIFER_THICKNESS_M, 40.0]
+    )
+
+
+def test_zone_position_along_hillslope() -> None:
+    """Each zone lies at the middle of its share of the land, from the stream upwards."""
+    from geb.hydrology.groundwater import get_zone_position_along_hillslope
+
+    zone_fraction = np.array([[0.5, 1.0], [0.25, 0.0], [0.25, 0.0]], dtype=np.float32)
+    position = get_zone_position_along_hillslope(zone_fraction)
+    np.testing.assert_allclose(position[:, 0], [0.25, 0.625, 0.875])
+    np.testing.assert_allclose(position[0, 1], 0.5)
+
+
+def test_zone_position_rejects_missing_zone_fractions() -> None:
+    """Missing zone fractions are an input error, not land without zones."""
+    from geb.hydrology.groundwater import get_zone_position_along_hillslope
+
+    with pytest.raises(AssertionError):
+        get_zone_position_along_hillslope(
+            np.array([[0.5, np.nan], [0.5, np.nan]], dtype=np.float32)
+        )
+
+
+def test_water_table_depth_follows_the_dupuit_ellipse() -> None:
+    """The water table rises from the stream to the divide; its mean is the cell head."""
+    from geb.hydrology.groundwater import get_water_table_depth_per_zone
+
+    head_above_stream_m = np.float32(10.0)
+    zone_height_m = np.float32(100.0)
+    # at the stream the water table is at the stream level, at the divide it is 4/pi
+    # times the head above the stream
+    depth_m = get_water_table_depth_per_zone(
+        head_above_stream_m=np.full(3, head_above_stream_m, dtype=np.float32),
+        zone_height_above_stream_m=np.full(3, zone_height_m, dtype=np.float32),
+        zone_position=np.array([0.0, 0.5, 1.0], dtype=np.float32),
+    )
+    np.testing.assert_allclose(
+        depth_m,
+        [
+            100.0,
+            100.0 - 10.0 * 4.0 / np.pi * np.sqrt(0.75),
+            100.0 - 10.0 * 4.0 / np.pi,
+        ],
+        rtol=1e-6,
+    )
+    # the mean of the ellipse over the hillslope is the cell head
+    x = (np.arange(100000, dtype=np.float64) + 0.5) / 100000
+    mean_water_table_m = (
+        100.0
+        - get_water_table_depth_per_zone(
+            head_above_stream_m=np.full(x.size, 10.0, dtype=np.float32),
+            zone_height_above_stream_m=np.full(x.size, 100.0, dtype=np.float32),
+            zone_position=x.astype(np.float32),
+        )
+    ).mean()
+    np.testing.assert_allclose(mean_water_table_m, 10.0, rtol=1e-4)
+
+
+def test_water_table_depth_head_below_stream_and_land_below_water_table() -> None:
+    """A head below the stream gives the zone height; the depth is never negative."""
+    from geb.hydrology.groundwater import get_water_table_depth_per_zone
+
+    depth_m = get_water_table_depth_per_zone(
+        head_above_stream_m=np.array([-5.0, 20.0], dtype=np.float32),
+        zone_height_above_stream_m=np.array([3.0, 1.0], dtype=np.float32),
+        zone_position=np.array([1.0, 1.0], dtype=np.float32),
+    )
+    np.testing.assert_allclose(depth_m, [3.0, 0.0])
+
+
+def test_saturated_fraction_follows_the_head() -> None:
+    """Land below the head is saturated; none below the lowest land, all above the top."""
+    from geb.hydrology.groundwater import get_saturated_fraction
+
+    # land evenly from 0 to 10 m above the stream; a flat cell at 1 m
+    heights = np.stack([np.linspace(0.0, 10.0, 11), np.full(11, 1.0)], axis=1).astype(
+        np.float32
+    )
+    for head, expected in (
+        (-1.0, (0.0, 0.0)),
+        (0.0, (0.0, 0.0)),
+        (2.5, (0.25, 1.0)),
+        (10.0, (1.0, 1.0)),
+    ):
+        fraction = get_saturated_fraction(
+            np.array([head, head], dtype=np.float32), heights
+        )
+        np.testing.assert_allclose(fraction, expected, atol=1e-6)
+
+
+def test_active_drainage_length_shrinks_with_the_saturated_fraction() -> None:
+    """The flow length is the unsaturated part of the hillslope, at least 30 m."""
+    from geb.hydrology.groundwater import (
+        MIN_ACTIVE_DRAINAGE_LENGTH_M,
+        get_active_drainage_length_m,
+    )
+
+    length = get_active_drainage_length_m(
+        np.array([400.0, 400.0, 400.0], dtype=np.float32),
+        np.array([0.0, 0.5, 1.0], dtype=np.float32),
+    )
+    np.testing.assert_allclose(length, [400.0, 200.0, MIN_ACTIVE_DRAINAGE_LENGTH_M])
+
+
+def test_drainage_conductance_grows_as_the_valley_bottom_saturates() -> None:
+    """A head that reaches the land shortens the flow length and raises the conductance."""
+    from types import SimpleNamespace
+
+    from geb.hydrology.groundwater import GroundWater
+
+    gw = GroundWater.__new__(GroundWater)
+    gw.grid = SimpleNamespace(
+        var=SimpleNamespace(
+            cell_area=np.full(1, 1e6, dtype=np.float32),
+            layer_boundary_elevation=np.array(
+                [[50.0], [0.0], [-50.0]], dtype=np.float32
+            ),
+            groundwater_hydraulic_conductivity_m_per_day=np.full(
+                (2, 1), 1.0, dtype=np.float32
+            ),
+        )
+    )
+    gw.hydrology = SimpleNamespace(
+        karst=SimpleNamespace(karst_fraction=np.zeros(1, dtype=np.float32))
+    )
+    gw.model = SimpleNamespace(
+        config={
+            "hydrology": {
+                "groundwater": {"hydraulic_conductivity_multiplier": 1.0},
+                "karst": {"conduit_spacing_m": 500.0},
+            }
+        }
+    )
+    gw._drain_stream_level_m = np.array([20.0], dtype=np.float32)
+    gw._stream_elevation_m = gw._drain_stream_level_m.copy()
+    gw._drain_hillslope_length_m = np.array([300.0], dtype=np.float32)
+    gw._drain_thickness_below_stream_m = np.array([20.0], dtype=np.float32)
+    # land evenly 0-10 m above the stream
+    gw._land_height_percentiles_m = np.linspace(0.0, 10.0, 11, dtype=np.float32)[
+        :, np.newaxis
+    ]
+    conductances = [
+        float(gw.get_drainage_conductance(np.array([20.0 + h]))[0])
+        for h in (0.0, 2.5, 5.0)
+    ]
+    assert conductances[0] < conductances[1] < conductances[2]

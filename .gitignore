@@ -23,6 +23,7 @@ ssh_script
 .gemini/
 /model/
 ._.DS_Store
+.claude
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

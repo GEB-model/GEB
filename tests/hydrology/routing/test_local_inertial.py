@@ -171,6 +171,7 @@ def _make_local_inertial(
         levee_depth_m=bankfull_depth_m,
         floodplain_side_slope_m_per_m=floodplain_side_slope_m_per_m,
         floodplain_profile_widths_m=floodplain_profile_widths_m,
+        floodplain_dead_storage_areas_m2=np.zeros_like(floodplain_profile_widths_m),
         waterbody_lake_area=waterbody_lake_area,
         waterbody_lake_factor=waterbody_lake_factor,
         waterbody_outflow_height=waterbody_outflow_height,
@@ -2895,6 +2896,7 @@ def test_local_inertial_waterbody_parameters_required(
             levee_depth_m=bk_depth,
             floodplain_side_slope_m_per_m=np.full(n_cells, 2.0, dtype=np.float32),
             floodplain_profile_widths_m=np.zeros((n_cells, 10), dtype=np.float32),
+            floodplain_dead_storage_areas_m2=np.zeros((n_cells, 10), dtype=np.float32),
             waterbody_lake_area=np.ones(2, dtype=np.float32),  # n_wb is 0
             waterbody_lake_factor=np.zeros(0, dtype=np.float32),
             waterbody_outflow_height=np.zeros(0, dtype=np.float32),
@@ -5481,6 +5483,26 @@ def test_channel_bed_elevation_below_bank() -> None:
     is_channel = np.array([True, True, True, False])
     downstream = np.array([1, 2, 3, -1], dtype=np.int32)
     order = np.array([0, 1, 2, 3], dtype=np.int32)
-    bed = get_channel_bed_elevation(bank, depth, is_channel, downstream, order)
+    is_waterbody = np.array([False, False, False, True])
+    bed = get_channel_bed_elevation(
+        bank, depth, is_channel, is_waterbody, downstream, order
+    )
     # 18 - 2 = 18, 18 - 3 = 15, 17.5 - 1 = 16.5 > 15 -> lowered to 15, waterbody keeps its bank
     np.testing.assert_allclose(bed, [18.0, 15.0, 15.0, 17.0])
+
+
+def test_channel_bed_not_lowered_by_stream_without_channel() -> None:
+    """A kinematic stream entering below the river bed does not lower the river."""
+    from geb.hydrology.routing.local_inertial import get_channel_bed_elevation
+
+    # 0 (kinematic, low) -> 1 (channel) -> 2 (channel, pit)
+    bank = np.array([5.0, 12.0, 11.0], dtype=np.float32)
+    depth = np.array([0.0, 2.0, 2.0], dtype=np.float32)
+    is_channel = np.array([False, True, True])
+    is_waterbody = np.zeros(3, dtype=np.bool_)
+    downstream = np.array([1, 2, -1], dtype=np.int32)
+    order = np.array([0, 1, 2], dtype=np.int32)
+    bed = get_channel_bed_elevation(
+        bank, depth, is_channel, is_waterbody, downstream, order
+    )
+    np.testing.assert_allclose(bed, [5.0, 10.0, 9.0])

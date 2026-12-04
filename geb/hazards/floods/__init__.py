@@ -503,7 +503,7 @@ class Floods(Module):
                 # find all basins where the discharge exceeds bankfull discharge during the event
                 subbasins_where_bankful_is_exceeded = (
                     max_discharge_per_river_during_event.loc[active_rivers.index]
-                    > active_rivers["return_period_2_years_daily_m3_per_s"]
+                    > active_rivers["bankfull_daily_m3_per_s"]
                 )
 
                 # select those basins and their downstream basins for simulation

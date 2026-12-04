@@ -1414,7 +1414,7 @@ http = [
 
 [[package]]
 name = "geb"
-version = "1.0.0b39"
+version = "1.0.0rc1"
 source = { editable = "." }
 dependencies = [
     { name = "affine" },

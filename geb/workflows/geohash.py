@@ -308,7 +308,7 @@ def window(
     return window_width, window_height
 
 
-@njit
+@njit(cache=NUMBA_CACHE)
 def get_shifts(
     x: float,
     y: float,

@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from llvmlite import binding
 from numba import config, njit, prange, threading_layer
 
+from geb.numba_config import NUMBA_CACHE
 from geb.workflows.io import fetch_and_save
 
 # set environment variable for GEB package directory
@@ -165,7 +166,7 @@ def load_numba_threading_layer() -> None:
 
     _check_tbb_version_compatible()
 
-    @njit(parallel=True)
+    @njit(parallel=True, cache=NUMBA_CACHE)
     def test_threading_layer() -> npt.NDArray[np.int32]:
         array = np.zeros(10, dtype=np.int32)
         """Test function to check if TBB is loaded correctly."""

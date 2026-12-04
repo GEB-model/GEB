@@ -147,6 +147,7 @@ def run_channel_routing_simulation(
         pit_slope=pit_slope,
         floodplain_side_slope_m_per_m=fp_slopes,
         floodplain_profile_widths=fp_profiles,
+        floodplain_dead_storage_areas=np.zeros_like(fp_profiles),
     )
 
     # Initialize reach storage volumes from initial depths
@@ -240,7 +241,7 @@ def run_channel_routing_simulation(
                 curr_discharge=curr_discharge_m3_s[k],
                 min_wet_depth_m=min_wet_depth_m,
                 geom_inbank=geom.geom_inbank,
-                geom_floodplain_areas=geom.geom_floodplain_areas,
+                geom_floodplain_areas=geom.geom_floodplain_flow_areas,
                 geom_floodplain_widths=geom.geom_floodplain_widths,
                 g_dt_substep=g_dt_substep,
                 sqrt_gravity=sqrt_gravity,

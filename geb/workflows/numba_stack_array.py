@@ -13,6 +13,8 @@ from numba import carray, farray, njit, typeof, types
 from numba.core import cgutils, errors, typing as numba_typing
 from numba.extending import intrinsic
 
+from geb.numba_config import NUMBA_CACHE
+
 
 @intrinsic
 def _stack_empty_alloc(
@@ -58,7 +60,7 @@ def _stack_empty_alloc(
     return sig, impl
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def stack_empty(
     shape: int | tuple[int, ...], dtype: npt.DTypeLike, order: Literal["C", "F"] = "C"
 ) -> np.ndarray:
