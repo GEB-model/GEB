@@ -1354,11 +1354,11 @@ def get_crop_factors_and_root_depths_and_lai(
                 minimum_relative_humidity_percent[i],
                 CROP_HEIGHT_M,
             )
-            kcb2: float = kc2 - SINGLE_TO_BASAL_CROP_COEFFICIENT_DIFFERENCE
+            kcb2: float | np.float32 = kc2 - SINGLE_TO_BASAL_CROP_COEFFICIENT_DIFFERENCE
             if kcb2 > MINIMUM_BASAL_CROP_COEFFICIENT_FOR_CLIMATE_ADJUSTMENT:
                 kcb2 += climate_adjustment
             kcb2 = max(kcb2, BASAL_CROP_COEFFICIENT_MINIMUM)
-            kcb3: float = kc3 - SINGLE_TO_BASAL_CROP_COEFFICIENT_DIFFERENCE
+            kcb3: float | np.float32 = kc3 - SINGLE_TO_BASAL_CROP_COEFFICIENT_DIFFERENCE
             if kcb3 > MINIMUM_BASAL_CROP_COEFFICIENT_FOR_CLIMATE_ADJUSTMENT:
                 kcb3 += climate_adjustment
             kcb3 = max(kcb3, BASAL_CROP_COEFFICIENT_MINIMUM)

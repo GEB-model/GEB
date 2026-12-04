@@ -3852,7 +3852,7 @@ def test_get_observed_bankfull_width_m() -> None:
     var.observed_average_river_width = np.array(
         [40.0, np.nan, 30.0, 500.0], dtype=np.float32
     )
-    var.rivers = pd.DataFrame(
+    var.rivers = gpd.GeoDataFrame(
         {"mean_daily_m3_per_s": [10.0, 5.0, 50.0]}, index=[1, 2, 3]
     )
     routing.var = var
@@ -3880,12 +3880,12 @@ def test_get_bankfull_return_period_per_river() -> None:
         [3.2, 2.5, 1.0, 1.9, np.nan], dtype=np.float32
     )
     routing.model = DummyModel()  # ty:ignore[invalid-assignment]
-    routing.model.files = {"grid": {"routing/bankfull_return_period_years": None}}  # ty:ignore[invalid-assignment]
+    routing.model.files = {"grid": {"routing/bankfull_return_period_years": None}}
     var: RoutingVariables = RoutingVariables()
     # river 1: cells 0 and 1 (outlet: cell 1); river 2: cells 2 and 3 (outlet: cell 3);
     # river 3 has no cells and receives rivers 1 and 2
     var.river_ids = np.array([1, 1, 2, 2, -1], dtype=np.int32)
-    var.rivers = pd.DataFrame(
+    var.rivers = gpd.GeoDataFrame(
         {"downstream_ID": [3, 3, -1], "uparea_m2": [20.0, 40.0, 70.0]},
         index=[1, 2, 3],
     )

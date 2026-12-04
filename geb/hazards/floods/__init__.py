@@ -387,7 +387,7 @@ class Floods(Module):
         forcing_grid: xr.DataArray = forcing_grid.rio.write_crs(self.model.crs)
 
         if self.config["forcing_method"] == "headwater_points":
-            simulation.set_headwater_forcing_from_grid(  # ty:ignore[unresolved-attribute]
+            simulation.set_headwater_forcing_from_grid(  # ty:ignore[missing-attribute]
                 discharge_grid=forcing_grid,
             )
 
@@ -981,7 +981,7 @@ class Floods(Module):
                     zoomlevel=12,
                     figsize=(11, 7),  # ty: ignore[invalid-argument-type]
                 )
-                flood_depth_return_period.plot(  # ty: ignore[missing-argument]
+                flood_depth_return_period.plot(
                     x="x",
                     y="y",
                     ax=ax,

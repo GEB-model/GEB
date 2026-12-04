@@ -262,7 +262,7 @@ def _downstream_of(
     Returns:
         True on the flow paths downstream of the start pixels (inclusive).
     """
-    return flow_raster_high_res.accuflux(is_start, nodata=np.float32(0.0)) > 0
+    return flow_raster_high_res.accuflux(is_start, nodata=0.0) > 0
 
 
 def _flooded_area_per_outflow(
@@ -305,7 +305,7 @@ def _flooded_area_per_outflow(
     ).ravel()
 
     n_outflows: int = outflows_hd.size
-    subbasins_hd = flow_raster_high_res.basins(
+    subbasins_hd: npt.NDArray[np.uint32] = flow_raster_high_res.basins(
         idxs=outflows_hd, ids=np.arange(1, n_outflows + 1, dtype=np.uint32)
     )
     subbasins_1sec = np.repeat(np.repeat(subbasins_hd, 3, axis=0), 3, axis=1).ravel()
@@ -449,7 +449,7 @@ def _flooded_subpixels(
         dead_depth_m += max(depth_m - max(own, np.float32(0.0)), np.float32(0.0)) - max(
             depth_m - flow_height, np.float32(0.0)
         )
-    return n_flooded, dead_depth_m
+    return n_flooded, float(dead_depth_m)
 
 
 @njit(cache=NUMBA_CACHE)
@@ -1334,7 +1334,9 @@ def match_sword_reaches(
     # matched length (m) per model river (COMID) and SWORD reach
     matched_length_m: dict[int, dict[int, float]] = {}
     unmatched_length_m = 0.0
-    for reach_id, reach_line in sword_lines.items():
+    for reach_id, reach_line in zip(
+        sword_lines.index.to_numpy(dtype=np.int64), sword_lines, strict=True
+    ):
         n_points = max(3, int(reach_line.length // SWORD_MATCH_POINT_SPACING_M))
         points = shapely.line_interpolate_point(
             reach_line, np.linspace(0.0, reach_line.length, n_points)
@@ -1770,7 +1772,7 @@ class Hydrography(BuildModelBase):
         return FlwdirRaster(
             flow_raster_idxs_ds.values.ravel(),
             shape=flow_raster_idxs_ds.shape,
-            transform=np.array(flow_raster_idxs_ds.rio.transform(recalc=True)),
+            transform=flow_raster_idxs_ds.rio.transform(recalc=True),
             ftype="d8",
             latlon=True,
         )
@@ -1816,7 +1818,7 @@ class Hydrography(BuildModelBase):
             elevation_values,
             nodata=float(elevation_nodata),
             latlon=True,
-            transform=np.array(subgrid_elevation.rio.transform(recalc=True)),
+            transform=subgrid_elevation.rio.transform(recalc=True),
         )
         del elevation_values
 
@@ -2059,7 +2061,7 @@ class Hydrography(BuildModelBase):
         flow_raster_original = pyflwdir.from_array(
             original_d8_ldd_data,
             ftype="d8",
-            transform=np.array(original_d8_ldd.rio.transform(recalc=True)),
+            transform=original_d8_ldd.rio.transform(recalc=True),
             latlon=True,  # hydrography is specified in latlon
             mask=original_d8_ldd_data
             != original_d8_ldd.attrs[
@@ -2107,7 +2109,7 @@ class Hydrography(BuildModelBase):
             elevation.values,
             nodata=np.nan,
             latlon=True,
-            transform=np.array(elevation.rio.transform(recalc=True)),
+            transform=elevation.rio.transform(recalc=True),
         )
         # set slope to zero on the mask boundary
         slope_data[np.isnan(slope_data) & (~self.grid["mask"].data)] = 0
@@ -2330,7 +2332,7 @@ class Hydrography(BuildModelBase):
             elevation_min, fill_value=np.nan, nodata=np.nan, dtype=np.float32
         )
         height_above_nearest_drainage_m.values = flow_raster.hand(
-            COMID_IDs_raster != -1, elevation_min
+            (COMID_IDs_raster != -1).values, elevation_min.values
         ).astype(np.float32)
         height_above_nearest_drainage_m.values[
             height_above_nearest_drainage_m.values == -9999.0
@@ -2649,10 +2651,10 @@ class Hydrography(BuildModelBase):
         weight: npt.NDArray[np.float32] = np.where(has_class, cell_area_m2, 0.0)
         weighted_sum: npt.NDArray[np.float32] = flow_raster.accuflux(
             (np.nan_to_num(return_period_cell) * weight).reshape(template.shape),
-            nodata=np.float32(0.0),
+            nodata=0.0,
         ).ravel()
         weight_sum: npt.NDArray[np.float32] = flow_raster.accuflux(
-            weight.reshape(template.shape), nodata=np.float32(0.0)
+            weight.reshape(template.shape), nodata=0.0
         ).ravel()
         with np.errstate(invalid="ignore", divide="ignore"):
             return_period: npt.NDArray[np.float32] = np.where(
@@ -2715,7 +2717,7 @@ class Hydrography(BuildModelBase):
         flow_raster_original = pyflwdir.from_array(
             original_d8_ldd_data,
             ftype="d8",
-            transform=np.array(flow_raster_original_ldd.rio.transform(recalc=True)),
+            transform=flow_raster_original_ldd.rio.transform(recalc=True),
             latlon=True,
             mask=original_d8_ldd_data != flow_raster_original_ldd.attrs["_FillValue"],
         )
@@ -3644,7 +3646,7 @@ class Hydrography(BuildModelBase):
             flow_direction_raster = pyflwdir.from_array(
                 ldd.values,
                 ftype="ldd",
-                transform=np.array(ldd.rio.transform(recalc=True)),
+                transform=ldd.rio.transform(recalc=True),
                 latlon=True,
             )
             downstream_indices = flow_direction_raster.idxs_ds.reshape(ldd.shape)

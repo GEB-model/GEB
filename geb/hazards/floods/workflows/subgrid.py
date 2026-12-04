@@ -401,7 +401,7 @@ def sfincs_uv_indices(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndar
     return index_nm, index_mu1, index_nu1
 
 
-def _column_major_to_grid(values: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+def _column_major_to_grid(values: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
     """Reshapes a column-major flattened array back to a (rows, cols) grid.
 
     Args:
@@ -523,7 +523,7 @@ def _locate_on_nearest_segment(
     cell_size: float,
     n_cells_x: int,
     n_cells_y: int,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Nearest segment of each point and the position of the point projected on it.
 
     Exact nearest-segment search: the index cells are searched in rings of growing
@@ -895,10 +895,8 @@ def bank_referenced_river_bed_points(
         (position // segment_length[river]).astype(np.int64), n_segments[river] - 1
     )
     segment_id: np.ndarray = (np.cumsum(n_segments) - n_segments)[river] + segment
-    samples = pd.DataFrame(
-        {"segment": np.tile(segment_id, 2), "elevation": bank_elevation}
-    ).dropna()
-    median_bank: pd.Series = samples.groupby("segment")["elevation"].median()
+    samples = pd.Series(bank_elevation, index=np.tile(segment_id, 2)).dropna()
+    median_bank: pd.Series = samples.groupby(level=0).median()
 
     segment_river: np.ndarray = np.repeat(np.arange(len(lines)), n_segments)
     segment_number: np.ndarray = np.arange(segment_river.size) - np.repeat(
@@ -1917,11 +1915,17 @@ def build_subgrid(
                     dep_tif.write(
                         result.elevation,
                         1,
-                        window=Window(
-                            result.block.col_start * refi,
-                            result.block.row_start * refi,
-                            result.elevation.shape[1],
-                            result.elevation.shape[0],
+                        window=Window.from_slices(
+                            (
+                                result.block.row_start * refi,
+                                result.block.row_start * refi
+                                + result.elevation.shape[0],
+                            ),
+                            (
+                                result.block.col_start * refi,
+                                result.block.col_start * refi
+                                + result.elevation.shape[1],
+                            ),
                         ),
                     )
                     main_seconds["writing GeoTIFF"] += time.perf_counter() - main_start

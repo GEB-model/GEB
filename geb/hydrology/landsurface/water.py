@@ -453,7 +453,7 @@ def calculate_green_ampt_infiltration_increment(
     if suction_potential <= 0.0:
         return np.float32(conductivity_times_duration)
 
-    cumulative: np.float64 = max(np.float64(cumulative_infiltration_m), 0.0)
+    cumulative: np.float64 = max(np.float64(cumulative_infiltration_m), np.float64(0.0))
     cumulative_plus_suction: np.float64 = cumulative + suction_potential
 
     increment: np.float64 = conductivity_times_duration + np.sqrt(
@@ -982,6 +982,7 @@ def infiltration(
     np.float32,
     int | np.integer,
     np.float32,
+    np.float32,
 ]:
     """Simulates vertical transport of water in the soil for a single cell.
 
@@ -1478,7 +1479,7 @@ def infiltration(
         # rock (Williams, 2008), the rest is stored while there is room. Stored water
         # soaks through the macropore walls into the layers above the frost table and
         # drains down the channels into the layers where they end.
-        has_macropores: bool = (
+        has_macropores: bool = bool(
             macropore_infiltration_capacity_m_per_s > np.float32(0.0)
             and land_use_type != SEALED
             and land_use_type != PADDY_IRRIGATED
@@ -2014,22 +2015,25 @@ def get_bubbling_pressure_m_positive(
     # Clip clay and sand to the range of the regression (Table 1), as for the pore-size
     # index and the saturated conductivity of the same soil
     clay, sand = clip_brakensiek(clay, sand)
-    bubbling_pressure_cm: np.ndarray[Shape, np.dtype[np.float32]] = np.exp(
-        5.3396738
-        + 0.1845038 * clay
-        - 2.48394546 * thetas
-        - 0.00213853 * clay**2
-        - 0.04356349 * sand * thetas
-        - 0.61745089 * clay * thetas
-        - 0.00001282 * sand**2 * clay
-        + 0.00895359 * clay**2 * thetas
-        - 0.00072472 * sand**2 * thetas
-        + 0.0000054 * clay**2 * sand
-        + 0.00143598 * sand**2 * thetas**2
-        - 0.00855375 * clay**2 * thetas**2
-        + 0.50028060 * thetas**2 * clay
+    bubbling_pressure_m: np.ndarray[Shape, np.dtype[np.float32]] = (
+        np.exp(
+            5.3396738
+            + 0.1845038 * clay
+            - 2.48394546 * thetas
+            - 0.00213853 * clay**2
+            - 0.04356349 * sand * thetas
+            - 0.61745089 * clay * thetas
+            - 0.00001282 * sand**2 * clay
+            + 0.00895359 * clay**2 * thetas
+            - 0.00072472 * sand**2 * thetas
+            + 0.0000054 * clay**2 * sand
+            + 0.00143598 * sand**2 * thetas**2
+            - 0.00855375 * clay**2 * thetas**2
+            + 0.50028060 * thetas**2 * clay
+        )
+        / np.float32(100.0)  # convert from cm to m
     ).astype(np.float32)
-    return bubbling_pressure_cm / np.float32(100.0)  # convert from cm to m
+    return bubbling_pressure_m
 
 
 def get_pore_size_index_brakensiek(

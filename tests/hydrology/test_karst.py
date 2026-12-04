@@ -1,6 +1,7 @@
 """Unit tests for karst conduit capture, release and storage conservation."""
 
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -336,10 +337,11 @@ def test_epikarst_capacity_scales_with_the_karst_fraction(karst: Karst) -> None:
     karst.hydrology.HRU.var.water_content_saturated_m = 0.4 * layer_height_m
     karst.hydrology.HRU.var.water_content_field_capacity_m = 0.3 * layer_height_m
     # depth to bedrock 4.5 m: 2 m of weathered material below the soil column
-    karst.hydrology.landsurface.depth_to_bedrock_m = np.full(
+    hydrology_mock: MagicMock = cast(MagicMock, karst.hydrology)
+    hydrology_mock.landsurface.depth_to_bedrock_m = np.full(
         n_hru, 4.5, dtype=np.float32
     )
-    karst.hydrology.groundwater.hydraulic_conductivity_m_per_day = np.full(
+    hydrology_mock.groundwater.hydraulic_conductivity_m_per_day = np.full(
         (1, 2), 0.045, dtype=np.float32
     )
     per_karst_area_m: float = 0.1 * 2.0 + 0.05 * 5.0
@@ -374,7 +376,9 @@ def test_karst_rejects_fraction_outside_unit_interval(karst: Karst) -> None:
     Args:
         karst: Isolated karst module.
     """
-    karst.hydrology.grid.load2d.return_value = np.array([0.5, 1.2], dtype=np.float32)
+    cast(MagicMock, karst.hydrology).grid.load2d.return_value = np.array(
+        [0.5, 1.2], dtype=np.float32
+    )
     with pytest.raises(AssertionError):
         Karst(karst.model, karst.hydrology)
 

@@ -934,7 +934,7 @@ def calculate_performance_metrics(
             ctx.add_basemap(
                 ax,
                 crs=target_crs,
-                source=ctx.providers.OpenStreetMap.Mapnik,  # ty:ignore[unresolved-attribute]
+                source=ctx.providers.OpenStreetMap.Mapnik,  # ty:ignore[missing-attribute]
                 headers=TILE_REQUEST_HEADERS,
                 zoom=12,
                 zorder=0,
@@ -1456,9 +1456,9 @@ def create_flood_animation(
         transformer = Transformer.from_crs(crs, "EPSG:3857", always_xy=True)
         x_2d, y_2d = transformer.transform(x_2d, y_2d)
         tile_source = (
-            ctx.providers.Esri.WorldImagery  # ty:ignore[unresolved-attribute]
+            ctx.providers.Esri.WorldImagery  # ty:ignore[missing-attribute]
             if background == "sat"
-            else ctx.providers.OpenStreetMap.Mapnik  # ty:ignore[unresolved-attribute]
+            else ctx.providers.OpenStreetMap.Mapnik  # ty:ignore[missing-attribute]
         )
         tiles, tiles_extent = ctx.bounds2img(
             x_2d.min(),

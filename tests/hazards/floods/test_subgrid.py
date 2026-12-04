@@ -251,7 +251,7 @@ def compare_with_hydromt(
             nr_levels=10,
             nrmax=hydromt_block_cells,
         )
-    hydromt_model.subgrid.write_netcdf(tmp_path / "hydromt" / "sfincs_subgrid.nc")
+    hydromt_model.subgrid.write_netcdf(str(tmp_path / "hydromt" / "sfincs_subgrid.nc"))
 
     geb_model: SfincsModel = create_model(tmp_path / "geb", n_rows, n_cols)
     result = build_subgrid(
@@ -329,8 +329,8 @@ def test_river_burner_does_not_depend_on_blocks() -> None:
     burner = RiverBurner(
         river,
         points,
-        grid_crs=CRS,
-        utm_crs=CRS,
+        grid_crs=pyproj.CRS(CRS),
+        utm_crs=pyproj.CRS(CRS),
         min_width_m=5.0,
     )
     transform: Affine = elevation.rio.transform()
@@ -367,8 +367,8 @@ def test_river_burner_outside_rivers() -> None:
     burner = RiverBurner(
         river,
         points,
-        grid_crs=CRS,
-        utm_crs=CRS,
+        grid_crs=pyproj.CRS(CRS),
+        utm_crs=pyproj.CRS(CRS),
         min_width_m=5.0,
     )
     block: np.ndarray = elevation.values[:20, :20].copy()
@@ -391,8 +391,8 @@ def test_build_subgrid_river_initial_water_level(tmp_path: Path) -> None:
     burner = RiverBurner(
         river,
         points,
-        grid_crs=CRS,
-        utm_crs=CRS,
+        grid_crs=pyproj.CRS(CRS),
+        utm_crs=pyproj.CRS(CRS),
         min_width_m=5.0,
     )
     result = build_subgrid(
@@ -532,8 +532,8 @@ def test_river_burner_cross_section(
     burner = RiverBurner(
         river,
         points,
-        grid_crs=CRS,
-        utm_crs=CRS,
+        grid_crs=pyproj.CRS(CRS),
+        utm_crs=pyproj.CRS(CRS),
         min_width_m=1.0,
     )
     # 0.5 m pixels, north-up, covering 200 m across the river
@@ -598,7 +598,11 @@ def test_merge_rasters_matches_hydromt(merge_method: str) -> None:
     transform = Affine(2.0, 0, 500300.0, 0, 2.0, 5000600.0)
     shape = (300, 400)
     like = full_from_transform(
-        transform, shape, nodata=np.nan, dtype=np.float32, crs=32631
+        transform,
+        shape,  # ty: ignore[invalid-argument-type]  # hydromt annotates shape as tuple[int]
+        nodata=np.nan,
+        dtype=np.float32,
+        crs=32631,
     )
     expected = merge_multi_dataarrays(da_list=datasets, da_like=like).values
     merged = _merge_rasters(

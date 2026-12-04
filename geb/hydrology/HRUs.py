@@ -329,6 +329,7 @@ class GridVariables(Bucket):
     heads: TwoDArrayFloat64
     capillar: ArrayFloat32
     karst_storage_m: ArrayFloat64
+    epikarst_storage_m: ArrayFloat64
     minimum_temperature_index_record: TwoDArrayFloat32
     pending_river_transmission_loss_m3: ArrayFloat64
     pending_groundwater_drainage_m3: ArrayFloat64

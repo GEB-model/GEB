@@ -58,7 +58,7 @@ dependencies = [
     "tqdm>=4.66.1",
     "xarray>=2026.2.0",
     "xarray-regrid[accel]>=0.4.1",
-    "xclim>=0.56.0",
+    "xclim>=1.0.1",
     "xmipy>=1.5.0",
     "zarr[cast-value-rs]>=3.2.1",
     "ty>=1.1.0",
@@ -233,7 +233,7 @@ testpaths = ["tests"]
 addopts = "--ignore=.venv"
 
 [tool.ty.rules]
-unresolved-attribute = "warn"
+missing-attribute = "warn"
 
 [tool.ty.src]
 exclude = ["geb/build/custom_models/**"]

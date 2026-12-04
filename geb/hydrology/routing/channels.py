@@ -935,15 +935,15 @@ class Channels:
         floodplain_width_m: ArrayFloat32 = np.where(
             is_river, np.float32(0.0), np.maximum(valley_width_m - stream_width_m, 0.0)
         ).astype(np.float32)
-        self.routing._stream_width_m: ArrayFloat32 = channel_width_m.astype(np.float32)
-        self.routing._stream_floodplain_width_m: ArrayFloat32 = floodplain_width_m
-        self.routing._stream_floodplain_conveyance: ArrayFloat32 = (
+        self.routing._stream_width_m = channel_width_m.astype(np.float32)
+        self.routing._stream_floodplain_width_m = floodplain_width_m
+        self.routing._stream_floodplain_conveyance = (
             np.sqrt(self.routing.grid.var.river_slope_m_per_m)
             * floodplain_width_m
             / self.routing.get_floodplain_manning_n()
         ).astype(np.float32)
         # bankfull depth of the wide channel that carries the bankfull discharge
-        self.routing._stream_bankfull_depth_m: ArrayFloat32 = np.where(
+        self.routing._stream_bankfull_depth_m = np.where(
             floodplain_width_m > 0,
             self.routing.var.river_storage_alpha
             * discharge_m3_s**self.routing.var.river_storage_beta

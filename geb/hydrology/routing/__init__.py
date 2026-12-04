@@ -492,7 +492,7 @@ def create_river_network(
         ftype="ldd",
         latlon=True,
         mask=mask,
-        transform=np.array(transform),
+        transform=transform,
     )
 
 
@@ -709,6 +709,11 @@ class Routing(Module):
     floodplain_profile_widths_m: TwoDArrayFloat32
     floodplain_dead_storage_areas_m2: TwoDArrayFloat32
     floodplain_side_slope_m_per_m: ArrayFloat32
+    # per-river-cell stream geometry, set in channels.py
+    _stream_width_m: ArrayFloat32
+    _stream_bankfull_depth_m: ArrayFloat32
+    _stream_floodplain_width_m: ArrayFloat32
+    _stream_floodplain_conveyance: ArrayFloat32
     use_kinematic: ArrayBool
     shape_exponent: ArrayFloat32
     daily_max_depth_above_bank_m: ArrayFloat32

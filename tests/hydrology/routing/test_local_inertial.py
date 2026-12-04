@@ -2820,7 +2820,7 @@ def test_local_inertial_waterbody_parameters_required(
         mask: Fixture providing river mask raster.
     """
     flw: pyflwdir.FlwdirRaster = pyflwdir.from_array(
-        ldd, ftype="ldd", mask=mask, transform=(0, 1, 0, 0, 0, -1), latlon=False
+        ldd, ftype="ldd", mask=mask, transform=Affine(0, 1, 0, 0, 0, -1), latlon=False
     )
     n_cells: int = int(mask.sum())
     river_len: np.ndarray = np.full(n_cells, 1000.0, dtype=np.float32)

@@ -2736,7 +2736,9 @@ def test_macropore_wall_area_from_pore_geometry() -> None:
     tops = np.concatenate([[0.0], np.cumsum(heights)[:-1]]).astype(np.float32)
     areas = np.array(
         [
-            get_macropore_wall_area_per_ground_area(top, height, d)
+            get_macropore_wall_area_per_ground_area(
+                np.float32(top), np.float32(height), d
+            )
             for top, height in zip(tops, heights)
         ]
     )
@@ -2965,11 +2967,15 @@ def test_surface_crust_factor_develops_with_rain_on_exposed_soil() -> None:
     crust_factor = np.float32(0.2)
     formation_rain_m = np.float32(0.05)
     loose = get_surface_crust_factor(
-        GRASSLAND_LIKE, np.float32(0.0), np.float32(0.0), crust_factor, formation_rain_m
+        np.int32(GRASSLAND_LIKE),
+        np.float32(0.0),
+        np.float32(0.0),
+        crust_factor,
+        formation_rain_m,
     )
     assert math.isclose(loose, 1.0, rel_tol=1e-6)
     after_formation_rain = get_surface_crust_factor(
-        GRASSLAND_LIKE,
+        np.int32(GRASSLAND_LIKE),
         np.float32(0.0),
         formation_rain_m,
         crust_factor,
@@ -2977,7 +2983,7 @@ def test_surface_crust_factor_develops_with_rain_on_exposed_soil() -> None:
     )
     assert math.isclose(after_formation_rain, 0.2 + 0.8 * math.exp(-1.0), rel_tol=1e-5)
     fully_crusted = get_surface_crust_factor(
-        GRASSLAND_LIKE,
+        np.int32(GRASSLAND_LIKE),
         np.float32(0.0),
         np.float32(10.0),
         crust_factor,
@@ -2994,7 +3000,7 @@ def test_surface_crust_factor_weights_cover_once() -> None:
     cover = 1.0 - math.exp(-0.7 * 1.0)
     # Fully crusted exposed soil: the cell factor is the area-weighted mean
     weighted = get_surface_crust_factor(
-        GRASSLAND_LIKE,
+        np.int32(GRASSLAND_LIKE),
         leaf_area_index,
         np.float32(10.0),
         crust_factor,
@@ -3002,6 +3008,10 @@ def test_surface_crust_factor_weights_cover_once() -> None:
     )
     assert math.isclose(weighted, 0.2 * (1.0 - cover) + 1.0 * cover, rel_tol=1e-4)
     forest = get_surface_crust_factor(
-        FOREST, np.float32(0.0), np.float32(10.0), crust_factor, formation_rain_m
+        np.int32(FOREST),
+        np.float32(0.0),
+        np.float32(10.0),
+        crust_factor,
+        formation_rain_m,
     )
     assert forest == 1.0

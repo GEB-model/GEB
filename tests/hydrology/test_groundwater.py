@@ -8,7 +8,7 @@ import logging
 import math
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable, Literal, TypedDict
+from typing import Any, Callable, Literal, TypedDict, cast
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -1315,28 +1315,37 @@ def test_drainage_conductance_includes_flow_above_stream_level() -> None:
     from geb.hydrology.groundwater import GroundWater, get_aquifer_drain_conductance
 
     gw = GroundWater.__new__(GroundWater)
-    gw.grid = SimpleNamespace(
-        var=SimpleNamespace(
-            cell_area=np.full(2, 1e6, dtype=np.float32),
-            # top layer from 0 to 50 m in both cells
-            layer_boundary_elevation=np.array(
-                [[50.0, 50.0], [0.0, 0.0], [-50.0, -50.0]], dtype=np.float32
-            ),
-            groundwater_hydraulic_conductivity_m_per_day=np.full(
-                (2, 2), 1.0, dtype=np.float32
-            ),
-        )
+    gw.grid = cast(
+        Any,
+        SimpleNamespace(
+            var=SimpleNamespace(
+                cell_area=np.full(2, 1e6, dtype=np.float32),
+                # top layer from 0 to 50 m in both cells
+                layer_boundary_elevation=np.array(
+                    [[50.0, 50.0], [0.0, 0.0], [-50.0, -50.0]], dtype=np.float32
+                ),
+                groundwater_hydraulic_conductivity_m_per_day=np.full(
+                    (2, 2), 1.0, dtype=np.float32
+                ),
+            )
+        ),
     )
-    gw.hydrology = SimpleNamespace(
-        karst=SimpleNamespace(karst_fraction=np.zeros(2, dtype=np.float32))
+    gw.hydrology = cast(
+        Any,
+        SimpleNamespace(
+            karst=SimpleNamespace(karst_fraction=np.zeros(2, dtype=np.float32))
+        ),
     )
-    gw.model = SimpleNamespace(
-        config={
-            "hydrology": {
-                "groundwater": {"hydraulic_conductivity_multiplier": 1.0},
-                "karst": {"conduit_spacing_m": 500.0},
+    gw.model = cast(
+        Any,
+        SimpleNamespace(
+            config={
+                "hydrology": {
+                    "groundwater": {"hydraulic_conductivity_multiplier": 1.0},
+                    "karst": {"conduit_spacing_m": 500.0},
+                }
             }
-        }
+        ),
     )
     # cell 0: stream at the layer base (D ~ 0); cell 1: 30 m of aquifer below the stream
     gw._drain_stream_level_m = np.array([0.1, 30.0], dtype=np.float32)
@@ -1575,27 +1584,36 @@ def test_drainage_conductance_grows_as_the_valley_bottom_saturates() -> None:
     from geb.hydrology.groundwater import GroundWater
 
     gw = GroundWater.__new__(GroundWater)
-    gw.grid = SimpleNamespace(
-        var=SimpleNamespace(
-            cell_area=np.full(1, 1e6, dtype=np.float32),
-            layer_boundary_elevation=np.array(
-                [[50.0], [0.0], [-50.0]], dtype=np.float32
-            ),
-            groundwater_hydraulic_conductivity_m_per_day=np.full(
-                (2, 1), 1.0, dtype=np.float32
-            ),
-        )
+    gw.grid = cast(
+        Any,
+        SimpleNamespace(
+            var=SimpleNamespace(
+                cell_area=np.full(1, 1e6, dtype=np.float32),
+                layer_boundary_elevation=np.array(
+                    [[50.0], [0.0], [-50.0]], dtype=np.float32
+                ),
+                groundwater_hydraulic_conductivity_m_per_day=np.full(
+                    (2, 1), 1.0, dtype=np.float32
+                ),
+            )
+        ),
     )
-    gw.hydrology = SimpleNamespace(
-        karst=SimpleNamespace(karst_fraction=np.zeros(1, dtype=np.float32))
+    gw.hydrology = cast(
+        Any,
+        SimpleNamespace(
+            karst=SimpleNamespace(karst_fraction=np.zeros(1, dtype=np.float32))
+        ),
     )
-    gw.model = SimpleNamespace(
-        config={
-            "hydrology": {
-                "groundwater": {"hydraulic_conductivity_multiplier": 1.0},
-                "karst": {"conduit_spacing_m": 500.0},
+    gw.model = cast(
+        Any,
+        SimpleNamespace(
+            config={
+                "hydrology": {
+                    "groundwater": {"hydraulic_conductivity_multiplier": 1.0},
+                    "karst": {"conduit_spacing_m": 500.0},
+                }
             }
-        }
+        ),
     )
     gw._drain_stream_level_m = np.array([20.0], dtype=np.float32)
     gw._stream_elevation_m = gw._drain_stream_level_m.copy()

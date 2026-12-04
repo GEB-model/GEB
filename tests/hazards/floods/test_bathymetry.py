@@ -276,19 +276,19 @@ def plot_result(
         filename: Filename to save the plot.
     """
     fig, axes = plt.subplots(2, 2, figsize=(12, 12))
-    da_elv.plot(ax=axes[0][0], cmap="terrain")  # ty:ignore[missing-argument]
+    da_elv.plot(ax=axes[0][0], cmap="terrain")
     axes[0][0].set_title("Original Elevation")
     gdf_riv.plot(ax=axes[0][0], color="blue", linewidth=1, alpha=0.5)
 
-    da_elv_out.plot(ax=axes[1][0], cmap="terrain")  # ty:ignore[missing-argument]
+    da_elv_out.plot(ax=axes[1][0], cmap="terrain")
     axes[1][0].set_title("Burned Elevation")
     gdf_riv.plot(ax=axes[1][0], color="blue", linewidth=1, alpha=0.5)
 
-    da_man.plot(ax=axes[0][1], cmap="viridis")  # ty:ignore[missing-argument]
+    da_man.plot(ax=axes[0][1], cmap="viridis")
     axes[0][1].set_title("Original Manning")
     gdf_riv.plot(ax=axes[0][1], color="red", linewidth=1, alpha=0.5)
 
-    da_man_out.plot(ax=axes[1][1], cmap="viridis")  # ty:ignore[missing-argument]
+    da_man_out.plot(ax=axes[1][1], cmap="viridis")
     axes[1][1].set_title("Burned Manning")
     gdf_riv.plot(ax=axes[1][1], color="red", linewidth=1, alpha=0.5)
 

@@ -227,13 +227,14 @@ class GroundWater(BuildModelBase):
 
         # share of each cell on unconsolidated sediment (on the subgrid, where each
         # pixel still has the value of its class)
-        is_sediment_subgrid: xr.DataArray = (
-            sum(
+        is_sediment_class: xr.DataArray = xr.zeros_like(log10_k_subgrid, dtype=bool)
+        for class_log10_k in GLHYMPS_UNCONSOLIDATED_LOG10_PERMEABILITY_M2:
+            is_sediment_class = is_sediment_class | (
                 np.abs(log10_k_subgrid - np.float32(class_log10_k)) < 0.01
-                for class_log10_k in GLHYMPS_UNCONSOLIDATED_LOG10_PERMEABILITY_M2
             )
-            > 0
-        ).where(log10_k_subgrid.notnull())
+        is_sediment_subgrid: xr.DataArray = is_sediment_class.where(
+            log10_k_subgrid.notnull()
+        )
         sediment_fraction: xr.DataArray = (
             is_sediment_subgrid.where(~subgrid_mask)
             .coarsen(x=factor, y=factor, boundary="exact")

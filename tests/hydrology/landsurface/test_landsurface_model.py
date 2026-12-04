@@ -1,6 +1,7 @@
 """Tests for the land surface model in GEB."""
 
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -871,13 +872,18 @@ def test_run_on_wetted_fraction_grows_with_discharge() -> None:
 
     # 1 km2 cell, 300 m hillslopes: 1, 10 and 50 mm of run-on in an hour
     volume_m3 = np.array([1e3, 1e4, 5e4])
-    wetted = get_run_on_wetted_fraction(volume_m3, np.float64(1e6), np.float64(300.0))
+    wetted = get_run_on_wetted_fraction(volume_m3, np.array([1e6]), np.array([300.0]))
     assert (np.diff(wetted) > 0).all()
     assert (wetted < 1.0).all() and wetted[0] > 0.0
     # w = 1.13 Q^0.303 with Q = V / 3600 / (A / L) x 1 m
     q = 1e4 / 3600.0 / (1e6 / 300.0)
     np.testing.assert_allclose(wetted[1], 1.13 * q**0.303, rtol=1e-6)
-    assert get_run_on_wetted_fraction(np.array([0.0]), 1e6, 300.0)[0] == 0.0
+    assert (
+        get_run_on_wetted_fraction(np.array([0.0]), np.array([1e6]), np.array([300.0]))[
+            0
+        ]
+        == 0.0
+    )
 
 
 def test_land_surface_outputs_match_the_returned_names() -> None:
@@ -888,9 +894,13 @@ def test_land_surface_outputs_match_the_returned_names() -> None:
 
     from geb.hydrology.landsurface.landsurface_model import LandSurfaceOutputs
 
-    tree = ast.parse(textwrap.dedent(inspect.getsource(land_surface_model.py_func)))
+    tree = ast.parse(
+        textwrap.dedent(inspect.getsource(cast(Any, land_surface_model).py_func))
+    )
     returns = [node for node in ast.walk(tree) if isinstance(node, ast.Return)]
-    names = [element.id for element in returns[-1].value.elts]
+    returned = returns[-1].value
+    assert isinstance(returned, ast.Tuple)
+    names = [cast(ast.Name, element).id for element in returned.elts]
     assert list(LandSurfaceOutputs._fields) == names
 
 
@@ -928,7 +938,7 @@ def test_run_land_surface_with_run_on_passes_runoff_down_the_zones() -> None:
         return tuple(outputs)
 
     inputs = LandSurfaceInputs(
-        **{field: None for field in LandSurfaceInputs._fields}
+        **{field: cast(Any, None) for field in LandSurfaceInputs._fields}
     )._replace(macropore_infiltration_capacity_m_per_s=np.zeros(5, dtype=np.float32))
     with patch(
         "geb.hydrology.landsurface.landsurface_model.land_surface_model",
@@ -984,7 +994,7 @@ def _land_surface_with_mock_hydrology(n_HRU: int) -> LandSurface:
 def test_regolith_sediment_fraction_from_the_cell() -> None:
     """The sediment share of each HRU is that of its cell, any value in 0-1."""
     land_surface = _land_surface_with_mock_hydrology(4)
-    land_surface.hydrology.grid.load2d = lambda path: np.array(
+    cast(MagicMock, land_surface.hydrology).grid.load2d = lambda path: np.array(
         [0.0, 0.25, 0.5, 1.0], dtype=np.float32
     )
     fraction = land_surface.regolith_sediment_fraction
@@ -995,7 +1005,7 @@ def test_regolith_sediment_fraction_from_the_cell() -> None:
 def test_regolith_sediment_fraction_unknown_raises() -> None:
     """A cell without GLHYMPS data (NaN share) is an error, not taken as rock or sediment."""
     land_surface = _land_surface_with_mock_hydrology(3)
-    land_surface.hydrology.grid.load2d = lambda path: np.array(
+    cast(MagicMock, land_surface.hydrology).grid.load2d = lambda path: np.array(
         [0.0, np.nan, 1.0], dtype=np.float32
     )
     with pytest.raises(ValueError, match="no share of unconsolidated sediment"):
@@ -1005,7 +1015,7 @@ def test_regolith_sediment_fraction_unknown_raises() -> None:
 def test_structure_reaches_regolith_by_dominant_substrate() -> None:
     """The structure continues into the layer below the soil where the cell is mostly sediment."""
     land_surface = _land_surface_with_mock_hydrology(4)
-    land_surface.hydrology.grid.load2d = lambda path: np.array(
+    cast(MagicMock, land_surface.hydrology).grid.load2d = lambda path: np.array(
         [0.0, 0.25, 0.5, 1.0], dtype=np.float32
     )
     np.testing.assert_array_equal(
@@ -1025,7 +1035,9 @@ def test_karst_bypass_fraction() -> None:
     land_surface.HRU.var.land_use_type = np.array(
         [FOREST, FOREST, SEALED, OPEN_WATER, FOREST], dtype=np.int32
     )
-    land_surface.HRU.convert_subgrid_to_HRU = lambda data, method: data.mean(axis=1)
+    cast(MagicMock, land_surface.HRU).convert_subgrid_to_HRU = lambda data, method: (
+        data.mean(axis=1)
+    )
     land_surface.hydrology.karst.karst_fraction = np.array(
         [1.0, 1.0, 1.0, 1.0, 0.3], dtype=np.float32
     )
