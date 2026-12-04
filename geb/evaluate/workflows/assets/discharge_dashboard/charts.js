@@ -837,7 +837,7 @@
       var xCoords = [];
       var yCoords = [];
 
-      var profileWidths = cs.profileWidths;
+      var profileWidths = cs.profileWidths.map(function(w) { return Math.max(w, lastW); });
       var profileDepths = cs.profileDepths || [0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0];
 
       var topK = profileDepths.length - 1;
