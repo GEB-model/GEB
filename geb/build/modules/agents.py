@@ -46,6 +46,35 @@ from ..workflows.farmers import (
 from .base import BuildModelBase
 
 
+def get_flopros_standards(
+    reaches: gpd.GeoDataFrame, flopros: gpd.GeoDataFrame
+) -> pd.DataFrame:
+    """Highest FLOPROS protection standard of the regions each river reach intersects.
+
+    Args:
+        reaches: Geometries of the river reaches (subbasin polygons or river lines),
+            indexed by COMID, in the CRS of ``flopros``.
+        flopros: FLOPROS regions with column ``flood_protection_standard`` (years).
+
+    Returns:
+        Table indexed by COMID with column ``flopros_standard``, rounded to whole years
+        (NaN where a reach intersects no region with a standard).
+    """
+    reaches_with_flopros: gpd.GeoDataFrame = gpd.sjoin(
+        reaches[["geometry"]].rename_axis("COMID"),
+        flopros,
+        how="left",
+        predicate="intersects",
+    ).reset_index()
+    return (
+        reaches_with_flopros.groupby("COMID")["flood_protection_standard"]
+        .max()
+        .round()
+        .rename("flopros_standard")
+        .to_frame()
+    )
+
+
 class Agents(BuildModelBase):
     """Contains all build methods for the agents for GEB."""
 
@@ -2488,7 +2517,7 @@ class Agents(BuildModelBase):
         ``geb.workflows.flood_protection``).
 
         Raises:
-            ValueError: If any river subbasin has no FLOPROS protection standard.
+            ValueError: If any simulated river reach has no FLOPROS protection standard.
         """
         flopros: gpd.GeoDataFrame = self.data_catalog.fetch("flopros").read()
         subbasins: gpd.GeoDataFrame = self.geom["routing/subbasins"]
@@ -2497,22 +2526,31 @@ class Agents(BuildModelBase):
 
         # Protection standard per subbasin; take the highest standard if a subbasin
         # intersects multiple FLOPROS regions
-        subbasins_with_flopros: gpd.GeoDataFrame = gpd.sjoin(
-            subbasins, flopros, how="left", predicate="intersects"
-        ).reset_index()
-        protection_standards: pd.DataFrame = (
-            subbasins_with_flopros.groupby("COMID")["flood_protection_standard"]
-            .max()
-            .round()
-            .rename("flopros_standard")
-            .to_frame()
-        )
+        protection_standards: pd.DataFrame = get_flopros_standards(subbasins, flopros)
+
+        # A river reach that shares its outlet cell with another reach has no subbasin
+        # polygon of its own (the other reach gets the area), but it is simulated when
+        # it has cells in the routing grid. Such a reach gets the highest standard of
+        # the FLOPROS regions that its river line crosses.
+        rivers: gpd.GeoDataFrame = self.geom["routing/rivers"]
+        rivers_without_subbasin: gpd.GeoDataFrame = rivers[
+            rivers["represented_in_grid"]
+            & ~rivers.index.isin(protection_standards.index)
+        ]
+        if len(rivers_without_subbasin) > 0:
+            protection_standards = pd.concat(
+                [
+                    protection_standards,
+                    get_flopros_standards(rivers_without_subbasin, flopros),
+                ]
+            )
+
         missing_comids: pd.Index = protection_standards.index[
             protection_standards["flopros_standard"].isna()
         ]
         if len(missing_comids) > 0:
             raise ValueError(
-                f"{len(missing_comids)} river subbasins do not intersect any FLOPROS "
+                f"{len(missing_comids)} river reaches do not intersect any FLOPROS "
                 f"polygon with a protection standard (e.g. COMIDs {list(missing_comids[:10])}). "
                 "FLOPROS data is unavailable for (part of) this region."
             )
