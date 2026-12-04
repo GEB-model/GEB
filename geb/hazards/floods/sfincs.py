@@ -6,9 +6,11 @@ and read simulation results.
 
 """
 
+import gc
 import logging
 import math
 import shutil
+import tempfile
 import warnings
 from pathlib import Path
 from types import TracebackType
@@ -27,7 +29,6 @@ from hydromt_sfincs import SfincsModel
 from pyflwdir import FlwdirRaster
 from pyflwdir.dem import fill_depressions
 from pyproj import CRS
-from rioxarray.merge import merge_arrays
 from scipy.ndimage import binary_dilation, value_indices
 from shapely import line_locate_point, unary_union
 from shapely.geometry import GeometryCollection, LineString, MultiPoint, Point, shape
@@ -53,7 +54,11 @@ from geb.hazards.floods.workflows.subgrid import (
     read_subgrid_bed_elevation,
     subgrid_water_volume,
 )
-from geb.hazards.floods.workflows.utils import get_end_point
+from geb.hazards.floods.workflows.utils import (
+    SpilledRaster,
+    get_end_point,
+    merge_spilled_rasters_max,
+)
 from geb.workflows.extreme_value_analysis import ReturnPeriodModel
 from geb.workflows.io import (
     create_hash_from_parameters,
@@ -168,6 +173,28 @@ class SFINCSRootModel:
         folder: Path = self._root / self.name
         folder.mkdir(parents=True, exist_ok=True)
         return folder
+
+    @property
+    def hash_path(self) -> Path:
+        """Gets the path of the file with the hash of the model inputs and code.
+
+        The hash is only written when the model is built with overwrite='auto'.
+
+        Returns:
+            The path to the model hash file.
+        """
+        return self.path / "model.hash"
+
+    @property
+    def model_hash(self) -> str | None:
+        """Gets the hash of the inputs and code the model on disk was built with.
+
+        Returns:
+            The model hash, or None if the model was not built with overwrite='auto'.
+        """
+        if not self.hash_path.exists():
+            return None
+        return read_hash(self.hash_path)
 
     @property
     def figures_path(self) -> Path:
@@ -333,7 +360,7 @@ class SFINCSRootModel:
         elif overwrite == "auto":
             parameters: dict[str, Any] = locals()
             parameters.pop("self")
-            hash_file: Path = self.path / "model.hash"
+            hash_file: Path = self.hash_path
             current_hash: str = create_hash_from_parameters(
                 parameters, code_path=Path(__file__).parent
             )
@@ -361,6 +388,11 @@ class SFINCSRootModel:
                 "Overwrite is False and model exists, reading existing model..."
             )
             return self.read()
+
+        # a model built without 'auto' has no hash of its inputs, so remove any stale
+        # hash file left by an earlier (partial) build
+        if overwrite != "auto":
+            self.hash_path.unlink(missing_ok=True)
 
         if not isinstance(grid_size_multiplier, int) or grid_size_multiplier <= 0:
             raise ValueError("grid_size_multiplier must be a positive integer")
@@ -2118,6 +2150,18 @@ class SFINCSRootModel:
         """Cleans up the SFINCS model directory."""
         shutil.rmtree(self.path, ignore_errors=True)
 
+    def close(self) -> None:
+        """Closes the SFINCS model and releases its data from memory.
+
+        Cached rivers, subbasins and area of interest are also released. The model
+        can be read again from disk with `read`.
+        """
+        if self._sfincs_model is not None:
+            self._sfincs_model.close()
+            self._sfincs_model = None
+        for attribute in ("_rivers", "_subbasins", "_area_of_interest"):
+            self.__dict__.pop(attribute, None)
+
     def __enter__(self) -> SFINCSRootModel:
         """Enters the context of the SFINCS simulation.
 
@@ -2133,8 +2177,7 @@ class SFINCSRootModel:
         traceback: TracebackType | None,
     ) -> None:
         """Exits the context of the SFINCS simulation."""
-        if self._sfincs_model is not None:
-            self.sfincs_model.close()
+        self.close()
 
 
 class MultipleSFINCSSimulations:
@@ -2176,21 +2219,37 @@ class MultipleSFINCSSimulations:
         if not self.simulations:
             raise ValueError("No simulations available to read flood depth from.")
 
-        flood_depths: list[xr.DataArray] = []
-        for simulation in self.simulations:
-            simulation_max_flood_depth: xr.DataArray = simulation.read_max_flood_depth(
+        if len(self.simulations) == 1:
+            rp_map: xr.DataArray = self.simulations[0].read_max_flood_depth(
                 minimum_flood_depth
             )
-            # merge_arrays expects the origin to be bottom-left, so we flip the y-axis
-            simulation_max_flood_depth = simulation_max_flood_depth.isel(
-                y=slice(None, None, -1)
-            )
-            flood_depths.append(simulation_max_flood_depth)
+            assert rp_map.rio.crs is not None
+            return rp_map
 
-        rp_map: xr.DataArray = merge_arrays(flood_depths, method="max")
-        rp_map = rp_map.isel(
-            y=slice(None, None, -1)
-        )  # flip back to original orientation
+        # Holding all (subgrid-resolution) flood maps in memory at once and then
+        # merging them with rasterio requires several times the size of the
+        # final map in RAM. Instead, each map is read one at a time and spilled
+        # to a temporary .npy file, after which the maps are merged into a single
+        # pre-allocated output array, streaming the inputs from disk.
+        with tempfile.TemporaryDirectory(
+            dir=self.simulations[0].path.parent, prefix="merge_max_flood_depth_"
+        ) as tmp_dir:
+            tiles: list[SpilledRaster] = []
+            for i, simulation in enumerate(self.simulations):
+                simulation_max_flood_depth: xr.DataArray = (
+                    simulation.read_max_flood_depth(minimum_flood_depth)
+                )
+                tiles.append(
+                    SpilledRaster.spill(
+                        simulation_max_flood_depth, Path(tmp_dir) / f"{i}.npy"
+                    )
+                )
+                # DataArrays with a cached .rio accessor form a reference cycle, so
+                # they are only freed by the cyclic garbage collector.
+                del simulation_max_flood_depth
+                gc.collect()
+
+            rp_map = merge_spilled_rasters_max(tiles)
 
         assert rp_map.rio.crs is not None
 
