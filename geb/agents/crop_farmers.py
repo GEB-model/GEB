@@ -3189,6 +3189,42 @@ class CropFarmers(AgentBaseClass):
             a_array[g] = a
             b_array[g] = b
             r_squared_array[g] = r2
+
+            if not np.isfinite(r2):
+                dropped_worst_points = bool(drop_k and len(Xv) > drop_k + 1)
+                X_fit = Xv2 if dropped_worst_points else Xv
+                y_fit = np.exp(ln_y2) if dropped_worst_points else yv
+                adaptation_combinations, adaptation_counts = np.unique(
+                    np.asarray(self.var.adaptations[agent_idx, :], dtype=np.int8),
+                    axis=0,
+                    return_counts=True,
+                )
+                print(
+                    "GROUP_FIT_DIAG",
+                    f"date={self.model.current_time}",
+                    f"run={self.model.run_name}",
+                    f"group={g}",
+                    f"n_farmers={len(agent_idx)}",
+                    f"base_classes={np.unique(self.var.farmer_base_class[agent_idx]).tolist()}",
+                    f"crop_calendar_groups={np.unique(self.crop_calendar_group[agent_idx]).tolist()}",
+                    f"pr_classes={np.unique(self.pr_class[agent_idx]).tolist()}",
+                    f"n_valid_years_before_drop={len(Xv)}",
+                    f"n_fit_years_after_drop={len(X_fit)}",
+                    f"n_unique_X_before_drop={np.unique(Xv).size}",
+                    f"n_unique_X_fit={np.unique(X_fit).size}",
+                    f"X_valid={Xv.tolist()}",
+                    f"y_valid={yv.tolist()}",
+                    f"X_fit={X_fit.tolist()}",
+                    f"y_fit={y_fit.tolist()}",
+                    f"y_fit_variance={np.var(y_fit) if len(y_fit) else np.nan}",
+                    f"a={a}",
+                    f"b={b}",
+                    f"r2={r2}",
+                    f"adaptation_combinations={adaptation_combinations.tolist()}",
+                    f"adaptation_counts={adaptation_counts.tolist()}",
+                    flush=True,
+                )
+
             if np.isnan(r2):
                 raise ValueError(f"Group {g} has insufficient valid data for fitting.")
 
@@ -5303,6 +5339,19 @@ class CropFarmers(AgentBaseClass):
                 self.pr_class,
             )
             print("Nr of base groups", len(np.unique(self.var.farmer_base_class[:])))
+
+            base_group_ids, base_group_counts = np.unique(
+                self.var.farmer_base_class[:], return_counts=True
+            )
+            print(
+                "GROUP_CENSUS",
+                f"date={self.model.current_time}",
+                f"run={self.model.run_name}",
+                f"pr_edges_mm={np.asarray(edges_pr).tolist()}",
+                f"group_ids={base_group_ids.tolist()}",
+                f"group_counts={base_group_counts.tolist()}",
+                flush=True,
+            )
 
             if (
                 not self.model.in_spinup
