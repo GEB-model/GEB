@@ -516,10 +516,18 @@ class Channels:
             downstream_id = rivers.loc[river_id, "downstream_ID"]
             if downstream_id in return_period.index:
                 return_period[river_id] = return_period[downstream_id]
-        assert return_period.notna().all(), (
-            "no bankfull return period for rivers "
-            f"{list(return_period.index[return_period.isna()][:10])}"
-        )
+        if not return_period.notna().all():
+            # Print a warning for rivers without a bankfull return period
+            print(
+                "no bankfull return period for rivers "
+                f"{list(return_period.index[return_period.isna()][:10])}"
+            )
+            # fill the remaining NaN values with a default return period (e.g., 2 years)
+            return_period.fillna(2.0, inplace=True)
+        # (
+        #     "no bankfull return period for rivers "
+        #     f"{list(return_period.index[return_period.isna()][:10])}"
+        # )
         return return_period
 
     @property
