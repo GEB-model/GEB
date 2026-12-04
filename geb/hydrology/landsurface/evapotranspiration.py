@@ -13,7 +13,15 @@ from ..landcovers import (
     PADDY_IRRIGATED,
     SEALED,
 )
-from .constants import MIN_ACTIVE_SNOW_SWE_M, N_SOIL_LAYERS
+from .constants import (
+    N_SOIL_LAYERS,
+    RHO_WATER_KG_PER_M3,
+    SPECIFIC_HEAT_CAPACITY_WATER_J_PER_KG_K,
+)
+from .energy import (
+    get_snow_cover_fraction,
+    get_temperature_and_frozen_fraction_from_enthalpy_scalar,
+)
 
 
 @njit(cache=NUMBA_CACHE, inline="always")
@@ -603,8 +611,10 @@ def limit_evaporation_under_snow(
 ) -> tuple[np.float32, np.float32]:
     """Limit soil evaporation and transpiration when snow covers the ground.
 
-    Snow covers the soil, so no soil evaporation occurs. Low vegetation (grass, crops)
-    is buried and does not transpire. Forest crowns stand above the snow pack, so
+    Snow covers a share of the ground that grows with its water equivalent
+    (get_snow_cover_fraction, the same share as for the albedo and the vapour exchange
+    of the snow): soil evaporation and the transpiration of low vegetation (grass,
+    crops) occur only on the snow-free part. Forest crowns stand above the snow pack, so
     forest keeps its potential transpiration (a model assumption). It is small in
     winter in any case: the frozen soil stops it (handled in the transpiration
     itself) and the seasonal activity of evergreen trees and the leaf area of
@@ -619,11 +629,18 @@ def limit_evaporation_under_snow(
     Returns:
         The potential direct evaporation and potential transpiration under snow (m).
     """
-    if snow_water_equivalent_m <= MIN_ACTIVE_SNOW_SWE_M:
-        return potential_direct_evaporation_m, potential_transpiration_m
+    snow_free_fraction: np.float32 = np.float32(1.0) - get_snow_cover_fraction(
+        snow_water_equivalent_m
+    )
     if land_use_type == FOREST:
-        return np.float32(0.0), potential_transpiration_m
-    return np.float32(0.0), np.float32(0.0)
+        return (
+            potential_direct_evaporation_m * snow_free_fraction,
+            potential_transpiration_m,
+        )
+    return (
+        potential_direct_evaporation_m * snow_free_fraction,
+        potential_transpiration_m * snow_free_fraction,
+    )
 
 
 @njit(cache=NUMBA_CACHE, parallel=True)
@@ -711,3 +728,76 @@ def accumulate_crop_evapotranspiration(
             potential_evapotranspiration_crop_life_per_crop_stage[
                 crop_stage_index, i
             ] += potential_et_m
+
+
+@njit(cache=NUMBA_CACHE, inline="always")
+def remove_transpiration_heat(
+    soil_enthalpy_J_per_m2: ArrayFloat32,
+    solid_heat_capacity_J_per_m2_K: ArrayFloat32,
+    water_content_before_m: ArrayFloat32,
+    water_content_m: ArrayFloat32,
+    topwater_before_m: np.float32,
+    topwater_m: np.float32,
+) -> np.float32:
+    """Remove the sensible heat of the transpired water from the soil layers.
+
+    The water leaves each layer at the temperature of that layer (at least 0 C);
+    water taken from the ponded water leaves the top layer.
+
+    Args:
+        soil_enthalpy_J_per_m2: Enthalpy per soil layer (J/m2); updated in place.
+        solid_heat_capacity_J_per_m2_K: Heat capacity of the solids per layer (J/m2/K).
+        water_content_before_m: Water content per layer before transpiration (m).
+        water_content_m: Water content per layer after transpiration (m).
+        topwater_before_m: Ponded water before transpiration (m).
+        topwater_m: Ponded water after transpiration (m).
+
+    Returns:
+        Heat removed (J/m2).
+    """
+    heat_removed_J_per_m2: np.float32 = np.float32(0.0)
+    for layer in range(N_SOIL_LAYERS):
+        transpired_m: np.float32 = max(
+            np.float32(0.0), water_content_before_m[layer] - water_content_m[layer]
+        )
+        if transpired_m > np.float32(0.0):
+            layer_temperature_C, _ = (
+                get_temperature_and_frozen_fraction_from_enthalpy_scalar(
+                    enthalpy_J_per_m2=soil_enthalpy_J_per_m2[layer],
+                    solid_heat_capacity_J_per_m2_K=solid_heat_capacity_J_per_m2_K[
+                        layer
+                    ],
+                    water_content_m=water_content_before_m[layer],
+                    topwater_m=topwater_before_m if layer == 0 else np.float32(0.0),
+                )
+            )
+            heat_J_per_m2: np.float32 = (
+                transpired_m
+                * RHO_WATER_KG_PER_M3
+                * SPECIFIC_HEAT_CAPACITY_WATER_J_PER_KG_K
+                * max(layer_temperature_C, np.float32(0.0))
+            )
+            soil_enthalpy_J_per_m2[layer] -= heat_J_per_m2
+            heat_removed_J_per_m2 += heat_J_per_m2
+
+    transpired_from_topwater_m: np.float32 = max(
+        np.float32(0.0), topwater_before_m - topwater_m
+    )
+    if transpired_from_topwater_m > np.float32(0.0):
+        top_layer_temperature_C, _ = (
+            get_temperature_and_frozen_fraction_from_enthalpy_scalar(
+                enthalpy_J_per_m2=soil_enthalpy_J_per_m2[0],
+                solid_heat_capacity_J_per_m2_K=solid_heat_capacity_J_per_m2_K[0],
+                water_content_m=water_content_before_m[0],
+                topwater_m=topwater_before_m,
+            )
+        )
+        heat_J_per_m2 = (
+            transpired_from_topwater_m
+            * RHO_WATER_KG_PER_M3
+            * SPECIFIC_HEAT_CAPACITY_WATER_J_PER_KG_K
+            * max(top_layer_temperature_C, np.float32(0.0))
+        )
+        soil_enthalpy_J_per_m2[0] -= heat_J_per_m2
+        heat_removed_J_per_m2 += heat_J_per_m2
+    return heat_removed_J_per_m2

@@ -221,7 +221,7 @@ class WaterBodies(Module):
 
         waterbody_data = waterbody_data_raw.loc[order_of_waterbodies_in_grid]
         bankfull_river_elev: ArrayFloat32 = self.grid.load2d(
-            self.model.files["grid"]["routing/bankfull_river_elevation_m"]
+            self.model.files["grid"]["routing/river_surface_elevation_m"]
         )
         waterbody_data["elevation"] = bankfull_river_elev[
             self.var.waterbody_outflow_linear_mapping

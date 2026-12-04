@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 
-from geb.hydrology.landsurface.constants import N_SOIL_LAYERS
+from geb.hydrology.landsurface.constants import N_SOIL_LAYERS, REGOLITH_LAYER_INDEX
 from geb.hydrology.landsurface.redistribution import (
     calculate_capillary_rise_and_percolation_parameters,
     calculate_saturated_matric_flux_potential,
@@ -90,6 +90,9 @@ def test_distribute_soil_water_ross_basic() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # Check that water moved downwards (layer 0 decreased, layer 1 increased)
@@ -167,6 +170,9 @@ def test_distribute_soil_water_ross_active_layer_masking() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # Layers above active_idx must NOT change
@@ -242,6 +248,9 @@ def test_distribute_soil_water_ross_extreme_dry_wet() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # Mass balance (float32 sum of about 1.6 m: allow a few ulp)
@@ -313,6 +322,9 @@ def test_distribute_soil_water_ross_interflow_matrix() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
     lateral_outflow_no = results_no_interflow[5]
 
@@ -341,6 +353,9 @@ def test_distribute_soil_water_ross_interflow_matrix() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
     lateral_outflow_with = results_with_interflow[5]
 
@@ -411,6 +426,9 @@ def test_distribute_soil_water_ross_structural_interflow() -> None:
             groundwater_depth_m=np.float32(10.0),
             deep_soil_temperature_C=np.float32(10.0),
             interflow_structural_depth_m=np.float32(2.0),
+            structural_vertical_conductivity_m_per_s=np.float32(0.0),
+            structure_reaches_regolith=False,
+            base_perched_fraction=np.float32(1.0),
         )
         total = np.float32(np.sum(water_content_m) + results[2] + results[5])
         assert total == pytest.approx(np.float32(np.sum(w_initial)), abs=3e-7)
@@ -470,6 +488,9 @@ def test_distribute_soil_water_ross_cosine_slope_projection() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # Steep slope (slope = 1.0 -> cos_slope = 1/sqrt(2) = 0.707, interflow off to isolate vertical gravity)
@@ -496,6 +517,9 @@ def test_distribute_soil_water_ross_cosine_slope_projection() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # Percolation and deep recharge are reduced on steep slopes by cos(slope)
@@ -554,6 +578,9 @@ def test_distribute_soil_water_ross_interflow_dry_soil() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     lateral_outflow = results[5]
@@ -623,6 +650,9 @@ def test_distribute_soil_water_ross_frozen_barrier() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # Mass balance (float32 sum of about 1.6 m: allow a few ulp)
@@ -718,6 +748,9 @@ def test_ross_redistribution_scenarios(ksat: float, gw_ksat: float) -> None:
                 groundwater_depth_m=np.float32(10.0),
                 deep_soil_temperature_C=np.float32(10.0),
                 interflow_structural_depth_m=np.float32(2.0),
+                structural_vertical_conductivity_m_per_s=np.float32(0.0),
+                structure_reaches_regolith=False,
+                base_perched_fraction=np.float32(1.0),
             )
             history_w.append(current_w.copy() / soil_layer_height_m)
             history_e.append(current_enth.copy() / 1e6)
@@ -831,6 +864,9 @@ def test_distribute_soil_water_ross_percolation_to_groundwater() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # Column should have lost water to groundwater
@@ -892,6 +928,9 @@ def _lateral_outflow_of_profile(volumetric_water_content: list[float]) -> np.flo
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )[5]
 
 
@@ -986,6 +1025,9 @@ def test_distribute_soil_water_ross_active_wetting_front_lateral_flow() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # 2. Inactive wetting front (green_ampt_active_layer_idx = -1)
@@ -1021,6 +1063,9 @@ def test_distribute_soil_water_ross_active_wetting_front_lateral_flow() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # Lateral interflow operates on free water above field capacity, with or without an
@@ -1072,6 +1117,9 @@ def test_distribute_soil_water_ross_active_wetting_front_lateral_flow() -> None:
         groundwater_depth_m=np.float32(10.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
     assert lateral_outflow_fc == pytest.approx(0.0, abs=1e-7)
 
@@ -1133,6 +1181,9 @@ def test_distribute_soil_water_ross_capillary_rise_shallow_gw() -> None:
         groundwater_depth_m=groundwater_depth_m,
         deep_soil_temperature_C=deep_soil_temp_C,
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # Assertions
@@ -1206,6 +1257,9 @@ def test_distribute_soil_water_ross_capillary_rise_deep_gw_shutoff() -> None:
         groundwater_depth_m=groundwater_depth_m,
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     assert cap_gw == 0.0, "Capillary rise must be zero when water table is deep"
@@ -1272,6 +1326,9 @@ def test_distribute_soil_water_ross_capillary_rise_supply_limited() -> None:
         groundwater_depth_m=groundwater_depth_m,
         deep_soil_temperature_C=deep_soil_temp_C,
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
     assert cap_gw_ref > 0.0
 
@@ -1308,6 +1365,9 @@ def test_distribute_soil_water_ross_capillary_rise_supply_limited() -> None:
         deep_soil_temperature_C=deep_soil_temp_C,
         max_capillary_rise_m=np.float32(0.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
     assert cap_gw_zero == 0.0, "Capillary rise must be zero when available supply is 0"
     assert perc_gw_e_zero >= 0.0, (
@@ -1348,6 +1408,9 @@ def test_distribute_soil_water_ross_capillary_rise_supply_limited() -> None:
         deep_soil_temperature_C=deep_soil_temp_C,
         max_capillary_rise_m=half_supply,
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
     assert cap_gw_lim <= half_supply + 1e-7, (
         f"Capillary rise {cap_gw_lim} exceeded supply limit {half_supply}"
@@ -1926,6 +1989,9 @@ def test_distribute_soil_water_ross_wet_bottom_dry_upper_layers_no_spurious_capi
         groundwater_depth_m=np.float32(15.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # Capillary rise from 15 m deep water table must be zero (not ~5.3 mm/hr spurious influx)
@@ -1984,6 +2050,9 @@ def test_distribute_soil_water_ross_vertical_vs_lateral_ksat_decoupling() -> Non
         groundwater_depth_m=np.float32(1.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # 2. Simulation with 10x vertical ksat (karst) but identical lateral ksat
@@ -2011,6 +2080,9 @@ def test_distribute_soil_water_ross_vertical_vs_lateral_ksat_decoupling() -> Non
         groundwater_depth_m=np.float32(1.0),
         deep_soil_temperature_C=np.float32(10.0),
         interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(0.0),
+        structure_reaches_regolith=False,
+        base_perched_fraction=np.float32(1.0),
     )
 
     # Vertical drainage to groundwater should increase under 10x vertical ksat
@@ -2073,6 +2145,9 @@ def test_distribute_soil_water_ross_structural_conductivity_declines_with_depth(
             groundwater_depth_m=np.float32(10.0),
             deep_soil_temperature_C=np.float32(10.0),
             interflow_structural_depth_m=np.float32(structural_depth_m),
+            structural_vertical_conductivity_m_per_s=np.float32(0.0),
+            structure_reaches_regolith=False,
+            base_perched_fraction=np.float32(1.0),
         )
         total = np.float32(np.sum(water_content_m) + results[2] + results[5])
         assert total == pytest.approx(np.float32(np.sum(w_initial)), abs=1e-6)
@@ -2176,6 +2251,9 @@ def test_distribute_soil_water_ross_water_table_in_the_soil() -> None:
                 groundwater_depth_m=np.float32(groundwater_depth_m),
                 deep_soil_temperature_C=np.float32(10.0),
                 interflow_structural_depth_m=np.float32(2.0),
+                structural_vertical_conductivity_m_per_s=np.float32(0.0),
+                structure_reaches_regolith=False,
+                base_perched_fraction=np.float32(1.0),
             )
         )
         assert (w <= ws + 1e-6).all()
@@ -2238,6 +2316,7 @@ def _hillslope_interflow(
         np.ones(N_SOIL_LAYERS, dtype=np.float32),
         q,
         dq,
+        base_perched_fraction=np.float32(1.0),
     )
     assert (dq >= 0.0).all()
     full_soil_outflow = (
@@ -2299,3 +2378,99 @@ def test_hillslope_interflow_rises_steeply_into_the_structured_topsoil() -> None
     filling[5] = 0.2  # 40 % of the soil
     q_high, _, _ = _hillslope_interflow(filling, structure)
     assert q_high.sum() > 2.0 * q_low.sum()
+
+
+def _run_ross_with_structure(
+    theta: np.ndarray,
+    structural_vertical_conductivity_m_per_s: float,
+    structure_reaches_regolith: bool,
+) -> tuple[np.ndarray, np.ndarray, tuple]:
+    """Run one hour of distribute_soil_water_ross on a flat, slowly conducting profile.
+
+    Args:
+        theta: Initial volumetric water content per layer (-).
+        structural_vertical_conductivity_m_per_s: Conductivity of the soil structure
+            at the surface (m/s).
+        structure_reaches_regolith: Whether the structure continues into the
+            regolith layer (substrate of unconsolidated sediment).
+
+    Returns:
+        Initial and final water content per layer (m) and the outputs of the scheme.
+    """
+    soil_layer_height_m = np.array(
+        [0.05, 0.1, 0.15, 0.3, 0.4, 1.0, 2.0], dtype=np.float32
+    )
+    wr = np.full(N_SOIL_LAYERS, 0.05, dtype=np.float32) * soil_layer_height_m
+    ws = np.full(N_SOIL_LAYERS, 0.5, dtype=np.float32) * soil_layer_height_m
+    wfc = np.full(N_SOIL_LAYERS, 0.3, dtype=np.float32) * soil_layer_height_m
+    # a slow matrix, so that drainage through the structure stands out
+    ksat = np.full(N_SOIL_LAYERS, 1e-9, dtype=np.float32)
+    w_initial = (theta * soil_layer_height_m).astype(np.float32)
+    water_content_m = w_initial.copy()
+    results = distribute_soil_water_ross(
+        timestep_length_s=np.float32(3600.0),
+        water_content_m=water_content_m,
+        water_content_residual_m=wr,
+        water_content_saturated_m=ws,
+        water_content_specific_retention_m=wfc,
+        soil_enthalpy_J_per_m2=np.full(N_SOIL_LAYERS, 1e7, dtype=np.float32),
+        solid_heat_capacity_J_per_m2_K=np.full(N_SOIL_LAYERS, 1e6, dtype=np.float32),
+        vertical_saturated_hydraulic_conductivity_m_per_s=ksat,
+        horizontal_saturated_hydraulic_conductivity_m_per_s=ksat,
+        soil_layer_height=soil_layer_height_m,
+        bubbling_pressure_m_positive=np.full(N_SOIL_LAYERS, 0.6666, dtype=np.float32),
+        lambda_=np.full(N_SOIL_LAYERS, 0.3, dtype=np.float32),
+        slope_m_per_m=np.float32(0.0),
+        hillslope_length_m=np.float32(100.0),
+        interflow_structural_conductivity_m_per_s=np.float32(0.0),
+        green_ampt_active_layer_idx=np.int32(-1),
+        topwater_m=np.float32(0.0),
+        gw_ksat_m_per_s=np.float32(0.0),
+        groundwater_depth_m=np.float32(20.0),
+        deep_soil_temperature_C=np.float32(10.0),
+        interflow_structural_depth_m=np.float32(2.0),
+        structural_vertical_conductivity_m_per_s=np.float32(
+            structural_vertical_conductivity_m_per_s
+        ),
+        structure_reaches_regolith=structure_reaches_regolith,
+        base_perched_fraction=np.float32(1.0),
+    )
+    # mass balance: soil change = - percolation - lateral outflow + capillary rise
+    total = np.float32(np.sum(water_content_m) + results[2] + results[5] - results[3])
+    assert total == pytest.approx(np.float32(np.sum(w_initial)), abs=1e-6)
+    return w_initial, water_content_m, results
+
+
+def test_distribute_soil_water_ross_structural_drainage_of_free_water() -> None:
+    """Free water above the specific retention drains down through the soil structure.
+
+    With a structure conductivity the wet upper layers lose free water to the drier
+    layers below; without it only the slow matrix moves water. Mass is conserved.
+    """
+    theta = np.array([0.48, 0.48, 0.48, 0.2, 0.2, 0.2, 0.2], dtype=np.float32)
+    w_initial, w_matrix, _ = _run_ross_with_structure(theta, 0.0, False)
+    _, w_structure, _ = _run_ross_with_structure(theta, 1e-5, False)
+    # the slow matrix hardly moves water in an hour
+    assert np.abs(w_matrix - w_initial).max() < 1e-4
+    # the structure drains the wet top layers into the layers below
+    assert w_structure[:3].sum() < w_matrix[:3].sum() - 1e-3
+    assert w_structure[3:].sum() > w_matrix[3:].sum() + 1e-3
+
+
+def test_distribute_soil_water_ross_structure_into_regolith() -> None:
+    """The structure drains into the regolith layer only over sediment.
+
+    Over weathered rock the interface between the lowest soil layer and the regolith
+    layer carries only matrix flow, as without structure; over unconsolidated sediment
+    free water also drains through the structure. The soil layers above the lowest one
+    see no difference.
+    """
+    # free water only in the lowest soil layer, above a dry regolith layer
+    theta = np.array([0.3, 0.3, 0.3, 0.3, 0.3, 0.48, 0.2], dtype=np.float32)
+    _, w_matrix, _ = _run_ross_with_structure(theta, 0.0, False)
+    _, w_blocked, _ = _run_ross_with_structure(theta, 1e-5, False)
+    _, w_open, _ = _run_ross_with_structure(theta, 1e-5, True)
+    regolith = REGOLITH_LAYER_INDEX
+    assert w_blocked[regolith] == pytest.approx(w_matrix[regolith], abs=1e-7)
+    assert w_open[regolith] > w_blocked[regolith] + 1e-3
+    np.testing.assert_allclose(w_blocked[:4], w_open[:4], atol=1e-6)

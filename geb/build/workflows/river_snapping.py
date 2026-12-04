@@ -83,11 +83,11 @@ def plot_snapping(
     fig, ax = plt.subplots(
         subplot_kw={"projection": ccrs.PlateCarree()}, figsize=(15, 10)
     )
-    ax.coastlines()  # ty:ignore[unresolved-attribute]
-    ax.add_feature(cfeature.BORDERS)  # ty:ignore[unresolved-attribute]
-    ax.add_feature(cfeature.LAND)  # ty:ignore[unresolved-attribute]
-    ax.add_feature(cfeature.OCEAN)  # ty:ignore[unresolved-attribute]
-    ax.add_feature(cfeature.LAKES)  # ty:ignore[unresolved-attribute]
+    ax.coastlines()  # ty:ignore[missing-attribute]
+    ax.add_feature(cfeature.BORDERS)  # ty:ignore[missing-attribute]
+    ax.add_feature(cfeature.LAND)  # ty:ignore[missing-attribute]
+    ax.add_feature(cfeature.OCEAN)  # ty:ignore[missing-attribute]
+    ax.add_feature(cfeature.LAKES)  # ty:ignore[missing-attribute]
 
     # Set the extent to zoom in around the point location
     buffer = 0.05  # Adjust this value to control the zoom level
@@ -97,7 +97,7 @@ def plot_snapping(
     ymin = original_coords[1] - buffer
     ymax = original_coords[1] + buffer
 
-    ax.set_extent(  # ty:ignore[unresolved-attribute]
+    ax.set_extent(  # ty:ignore[missing-attribute]
         [
             xmin,
             xmax,
@@ -167,7 +167,7 @@ def plot_snapping(
         cbar_kwargs={"label": "Upstream area [m2]"},
         zorder=0,
         alpha=1,
-    )  # ty:ignore[missing-argument]
+    )
     rivers.plot(ax=ax, color="blue", linewidth=1)
     gpd.GeoSeries([closest_river_segment.geometry]).plot(
         ax=ax, color="green", linewidth=3, label="Closest river segment"

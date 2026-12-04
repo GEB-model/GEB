@@ -21,14 +21,16 @@ FILES: list[str] = []
 class Sword(Adapter):
     """The SWORD adapter for downloading and processing SWORD data."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, version: str, **kwargs: Any) -> None:
         """Initialize the SWORD adapter.
 
         Args:
             *args: Positional arguments to pass to the Adapter constructor.
+            version: SWORD version as it appears in the file names (e.g. "v16").
             **kwargs: Keyword arguments to pass to the Adapter constructor.
         """
         super().__init__(*args, **kwargs)
+        self.version: str = version
 
     def fetch(self, url: str) -> Adapter:
         """Process SWORD zip file to extract and convert to parquet.
@@ -54,9 +56,9 @@ class Sword(Adapter):
             for continent in ("sa", "na", "oc", "eu", "af", "as"):
                 reaches: Path = (
                     self.root
-                    / "SWORD_v16_gpkg"
+                    / f"SWORD_{self.version}_gpkg"
                     / "gpkg"
-                    / f"{continent}_sword_reaches_v16.gpkg"
+                    / f"{continent}_sword_reaches_{self.version}.gpkg"
                 )
 
                 gdfs.append(gpd.read_file(reaches))

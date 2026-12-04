@@ -5,8 +5,10 @@ import numpy as np
 import shapely
 import xarray as xr
 from affine import Affine
+from scipy.ndimage import distance_transform_edt
 
 from geb.build.methods import build_method
+from geb.hydrology.landsurface.constants import SEDIMENT_CELL_MINIMUM_SEDIMENT_FRACTION
 from geb.workflows.io import get_window
 from geb.workflows.raster import (
     convert_nodata,
@@ -18,6 +20,79 @@ from geb.workflows.raster import (
 )
 
 from .base import BuildModelBase
+
+# log10 permeability (m2) of the unconsolidated-sediment classes of GLHYMPS
+# (Gleeson et al., 2014, Table 1).
+GLHYMPS_UNCONSOLIDATED_LOG10_PERMEABILITY_M2: tuple[float, ...] = (-14.0, -13.0, -10.9)
+
+
+def get_hard_rock_mask(
+    is_model_cell: np.ndarray,
+    aquifer_thickness_m: np.ndarray,
+    karst_fraction: np.ndarray,
+    unconsolidated_sediment_fraction: np.ndarray,
+    weathering_depth_m: np.ndarray,
+    maximum_hard_rock_aquifer_thickness_m: float,
+) -> np.ndarray:
+    """Cells where the aquifer is only the weathered top of hard rock.
+
+    Hard rock: a thin GLOBGM aquifer, no karst, mostly no unconsolidated sediment, and
+    a known weathering depth. Karst cells keep the GLOBGM aquifer, because karst
+    drains deep through its conduits.
+
+    Args:
+        is_model_cell: True for cells inside the model.
+        aquifer_thickness_m: GLOBGM aquifer thickness (m).
+        karst_fraction: Karst fraction of each cell (0-1).
+        unconsolidated_sediment_fraction: Share of each cell on unconsolidated
+            sediment (0-1).
+        weathering_depth_m: Depth of the weathering front below the stream (m), NaN
+            where unknown.
+        maximum_hard_rock_aquifer_thickness_m: Largest GLOBGM aquifer thickness that
+            counts as hard rock (m).
+
+    Returns:
+        True for hard-rock cells.
+    """
+    return (
+        is_model_cell
+        & (aquifer_thickness_m <= maximum_hard_rock_aquifer_thickness_m)
+        & (karst_fraction == 0.0)
+        & (unconsolidated_sediment_fraction < SEDIMENT_CELL_MINIMUM_SEDIMENT_FRACTION)
+        & np.isfinite(weathering_depth_m)
+    )
+
+
+def get_lowest_third_median_regolith_thickness_m(
+    height_above_stream_blocks_m: np.ndarray, regolith_blocks_m: np.ndarray
+) -> np.ndarray:
+    """Median regolith thickness over the lowest third of the subgrid pixels of each cell.
+
+    Args:
+        height_above_stream_blocks_m: Height above the stream of the subgrid pixels of
+            every cell, shape (rows, cols, pixels per cell), NaN outside the model (m).
+        regolith_blocks_m: Regolith thickness of the same pixels, NaN where unknown (m).
+
+    Returns:
+        Median over the lowest third (at least one pixel) per cell, NaN where none of
+        those pixels has a regolith thickness (m).
+    """
+    n_pixels: int = height_above_stream_blocks_m.shape[2]
+    order: np.ndarray = np.argsort(
+        np.where(
+            np.isfinite(height_above_stream_blocks_m),
+            height_above_stream_blocks_m,
+            np.inf,
+        ),
+        axis=2,
+    )
+    lowest_third: np.ndarray = np.take_along_axis(regolith_blocks_m, order, axis=2)[
+        :, :, : max(1, n_pixels // 3)
+    ]
+    has_data: np.ndarray = np.isfinite(lowest_third).any(axis=2)
+    median_m: np.ndarray = np.full(has_data.shape, np.nan, dtype=np.float32)
+    median_m[has_data] = np.nanmedian(lowest_third[has_data], axis=1)
+    return median_m
 
 
 class GroundWater(BuildModelBase):
@@ -99,6 +174,176 @@ class GroundWater(BuildModelBase):
             )
         coverage.data = coverage_values
         self.set_grid(coverage, name="groundwater/karst_fraction")
+
+    @build_method(
+        depends_on=["setup_groundwater", "setup_karst", "setup_elevation_zones"],
+        required=True,
+    )
+    def setup_weathered_rock(
+        self,
+        maximum_hard_rock_aquifer_thickness_m: float = 50.5,
+        minimum_weathering_depth_m: float = 2.0,
+    ) -> None:
+        """Set up the rock permeability and the weathering front in hard rock.
+
+        Saves the GLHYMPS rock permeability per cell (mean of log10 k), the share of
+        each cell on unconsolidated sediment, and, in hard rock, the depth of the
+        weathering front below the stream. In hard rock the aquifer ends at this front.
+        Its depth is the regolith thickness of Pelletier et al. (2016) near the
+        streams: the median over the lowest third of the cell's subgrid pixels.
+
+        Args:
+            maximum_hard_rock_aquifer_thickness_m: Largest GLOBGM aquifer thickness
+                that counts as hard rock (m); GLOBGM's minimum is 50 m.
+            minimum_weathering_depth_m: Shallowest weathering front below the stream
+                (m).
+        """
+        mask: xr.DataArray = self.grid["mask"]
+        subgrid_mask: xr.DataArray = self.subgrid["mask"]
+        factor: int = self.subgrid_factor
+
+        # rock permeability, area-weighted per grid cell
+        xmin, ymin, xmax, ymax = mask.rio.bounds(recalc=True)
+        polygons: gpd.GeoDataFrame = self.data_catalog.fetch("glhymps").read(
+            bounds=(xmin - 0.1, ymin - 0.1, xmax + 0.1, ymax + 0.1)
+        )
+        log10_k_subgrid: xr.DataArray = rasterize_like(
+            polygons,
+            column="log10_permeability_m2",
+            raster=subgrid_mask,
+            dtype=np.float32,
+            nodata=np.nan,
+            all_touched=False,
+        )
+        log10_k: xr.DataArray = (
+            log10_k_subgrid.where(~subgrid_mask)
+            .coarsen(x=factor, y=factor, boundary="exact")
+            .mean()
+        )
+        log10_k_grid: xr.DataArray = self.full_like(
+            mask, fill_value=np.nan, nodata=np.nan, dtype=np.float32
+        )
+        log10_k_values: np.ndarray = log10_k.values.astype(np.float32)
+
+        # share of each cell on unconsolidated sediment (on the subgrid, where each
+        # pixel still has the value of its class)
+        is_sediment_class: xr.DataArray = xr.zeros_like(log10_k_subgrid, dtype=bool)
+        for class_log10_k in GLHYMPS_UNCONSOLIDATED_LOG10_PERMEABILITY_M2:
+            is_sediment_class = is_sediment_class | (
+                np.abs(log10_k_subgrid - np.float32(class_log10_k)) < 0.01
+            )
+        is_sediment_subgrid: xr.DataArray = is_sediment_class.where(
+            log10_k_subgrid.notnull()
+        )
+        sediment_fraction: xr.DataArray = (
+            is_sediment_subgrid.where(~subgrid_mask)
+            .coarsen(x=factor, y=factor, boundary="exact")
+            .mean()
+        )
+        sediment_fraction_grid: xr.DataArray = self.full_like(
+            mask, fill_value=np.nan, nodata=np.nan, dtype=np.float32
+        )
+        sediment_fraction_values: np.ndarray = sediment_fraction.values.astype(
+            np.float32
+        )
+        # GLHYMPS covers land only: cells on lakes or sea take the values of the
+        # nearest cell with data
+        without_glhymps: np.ndarray = ~mask.values & ~np.isfinite(
+            sediment_fraction_values
+        )
+        if without_glhymps.any():
+            with_glhymps: np.ndarray = ~mask.values & np.isfinite(
+                sediment_fraction_values
+            )
+            nearest_row, nearest_col = distance_transform_edt(
+                ~with_glhymps, return_distances=False, return_indices=True
+            )
+            nearest = (nearest_row[without_glhymps], nearest_col[without_glhymps])
+            sediment_fraction_values[without_glhymps] = sediment_fraction_values[
+                nearest
+            ]
+            log10_k_values[without_glhymps] = log10_k_values[nearest]
+            self.logger.info(
+                f"{int(without_glhymps.sum())} of {int((~mask.values).sum())} cells "
+                "have no GLHYMPS data and take the nearest cell's values"
+            )
+        log10_k_grid.data = log10_k_values
+        self.set_grid(log10_k_grid, name="groundwater/glhymps_log10_permeability_m2")
+        sediment_fraction_grid.data = sediment_fraction_values
+        self.set_grid(
+            sediment_fraction_grid, name="groundwater/unconsolidated_sediment_fraction"
+        )
+
+        # weathering front below the stream in hard rock
+        regolith: xr.DataArray = self.data_catalog.fetch(
+            "GlobalSoilRegolithSediment"
+        ).read()["upland_hill_slope_regolith_thickness"]
+        height: xr.DataArray = self.subgrid["landsurface/height_above_stream_m"]
+        regolith_subgrid: np.ndarray = (
+            regolith.sel(
+                x=slice(xmin - 0.05, xmax + 0.05), y=slice(ymax + 0.05, ymin - 0.05)
+            )
+            .sel(x=height.x, y=height.y, method="nearest")
+            .values.astype(np.float32)
+        )
+        ny, nx = mask.shape
+        height_blocks: np.ndarray = (
+            height.values.reshape(ny, factor, nx, factor)
+            .transpose(0, 2, 1, 3)
+            .reshape(ny, nx, factor * factor)
+        )
+        regolith_blocks: np.ndarray = (
+            regolith_subgrid.reshape(ny, factor, nx, factor)
+            .transpose(0, 2, 1, 3)
+            .reshape(ny, nx, factor * factor)
+        )
+        depth_m: np.ndarray = get_lowest_third_median_regolith_thickness_m(
+            height_blocks, regolith_blocks
+        )
+        depth_m = np.maximum(depth_m, minimum_weathering_depth_m)
+
+        layer_boundaries: np.ndarray = self.other[
+            "groundwater/boundary_layer_boundary_elevation"
+        ].values[:, 1:-1, 1:-1]
+        aquifer_thickness_m: np.ndarray = layer_boundaries[0] - layer_boundaries[-1]
+        karst_fraction: np.ndarray = self.grid["groundwater/karst_fraction"].values
+        is_hard_rock: np.ndarray = get_hard_rock_mask(
+            is_model_cell=~mask.values,
+            aquifer_thickness_m=aquifer_thickness_m,
+            karst_fraction=karst_fraction,
+            unconsolidated_sediment_fraction=sediment_fraction_grid.values,
+            weathering_depth_m=depth_m,
+            maximum_hard_rock_aquifer_thickness_m=maximum_hard_rock_aquifer_thickness_m,
+        )
+        n_without_regolith: int = int(
+            get_hard_rock_mask(
+                is_model_cell=~mask.values,
+                aquifer_thickness_m=aquifer_thickness_m,
+                karst_fraction=karst_fraction,
+                unconsolidated_sediment_fraction=sediment_fraction_grid.values,
+                weathering_depth_m=np.zeros_like(depth_m),
+                maximum_hard_rock_aquifer_thickness_m=maximum_hard_rock_aquifer_thickness_m,
+            ).sum()
+            - is_hard_rock.sum()
+        )
+        self.logger.info(
+            f"{n_without_regolith} hard-rock cells have no regolith data and keep "
+            "the GLOBGM aquifer"
+        )
+        weathering_depth: xr.DataArray = self.full_like(
+            mask, fill_value=np.nan, nodata=np.nan, dtype=np.float32
+        )
+        weathering_depth.data = np.where(is_hard_rock, depth_m, np.nan).astype(
+            np.float32
+        )
+        self.logger.info(
+            f"Hard rock in {is_hard_rock.sum()} of {(~mask.values).sum()} cells; "
+            f"weathering front below the stream median "
+            f"{np.nanmedian(weathering_depth.values):.1f} m"
+        )
+        self.set_grid(
+            weathering_depth, name="groundwater/weathering_depth_below_stream_m"
+        )
 
     @build_method(depends_on=["setup_elevation", "setup_grid_elevation"], required=True)
     def setup_groundwater(

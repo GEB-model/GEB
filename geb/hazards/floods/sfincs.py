@@ -1358,7 +1358,7 @@ class SFINCSRootModel:
         elevation, d8 = fill_depressions(elevation, nodata=np.nan)
         flow_raster = pyflwdir.from_array(
             d8,
-            transform=np.array(self.elevation.rio.transform()),
+            transform=self.elevation.rio.transform(),
             latlon=self.is_geographic,
         )
 
@@ -1915,7 +1915,7 @@ class SFINCSRootModel:
                     )
 
                 hydrograph_dict: dict[str, Any] = {
-                    time.isoformat(): Q.item()  # ty: ignore[unresolved-attribute]
+                    time.isoformat(): Q.item()  # ty: ignore[missing-attribute]
                     for time, Q in hydrograph_df.iterrows()
                 }
                 self.rivers.at[river_idx, f"hydrograph_{return_period}"] = (
@@ -1997,7 +1997,7 @@ class SFINCSRootModel:
 
         # apply sea level rise adjustment if provided
         if sea_level_rise is not None and year is not None:
-            available_years = sea_level_rise.index.year  # ty:ignore[unresolved-attribute]
+            available_years = sea_level_rise.index.year  # ty:ignore[missing-attribute]
             min_available_year = available_years.min()
             max_available_year = available_years.max()
             # Clamp to the available sea level rise year range so out-of-range requests

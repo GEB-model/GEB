@@ -9,7 +9,6 @@ from geb.hydrology.landsurface.constants import (
     KELVIN_OFFSET,
     LATENT_HEAT_FUSION_J_PER_KG,
     MAX_SNOW_DENSITY_KG_PER_M3,
-    MIN_ACTIVE_SNOW_SWE_M,
     RHO_WATER_KG_PER_M3,
     SNOW_EMISSIVITY,
     SPECIFIC_HEAT_CAPACITY_WATER_J_PER_KG_K,
@@ -18,6 +17,7 @@ from geb.hydrology.landsurface.constants import (
 from geb.hydrology.landsurface.energy import (
     calculate_sensible_heat_flux,
     calculate_snow_net_radiation_flux,
+    get_snow_cover_fraction,
 )
 from geb.hydrology.landsurface.snow_glaciers import (
     FRESH_SNOW_DENSITY_KG_PER_M3,
@@ -1251,11 +1251,16 @@ def test_snowpack_arctic_scenario() -> None:
 
 
 def test_snowpack_high_altitude_scenario() -> None:
-    """High-altitude snowpack with strong radiation should lose mass over 72 h."""
+    """High-altitude snowpack with strong radiation should lose mass over 72 h.
+
+    Air between -8 and +8 degC: with the snow-cover albedo (Douville et al., 1995) a
+    deep pack reflects most of the sunlight, so a colder scenario only melts and
+    refreezes in the pack.
+    """
     n_hours = 72
     timesteps = np.arange(n_hours)
 
-    air_temp_C = (-2 + 8 * np.sin(2 * np.pi * (timesteps - 6) / 24)).astype(np.float32)
+    air_temp_C = (0 + 8 * np.sin(2 * np.pi * (timesteps - 6) / 24)).astype(np.float32)
     pr_series = np.zeros(n_hours, dtype=np.float32)
     pr_series[15:20] = np.float32(0.002 / 3.6)
     pr_series[45:50] = np.float32(0.001 / 3.6)
@@ -1654,7 +1659,7 @@ def test_thin_snow_pack_sublimation_scaled_by_snow_cover() -> None:
     )
     # Snow at air temperature cannot be cooled further by sublimation, so at most the
     # covered fraction of the full-cover rate sublimates.
-    snow_cover_fraction = float(initial_swe_m / MIN_ACTIVE_SNOW_SWE_M)
+    snow_cover_fraction = float(get_snow_cover_fraction(np.float32(initial_swe_m)))
     assert (
         float(full_cover_sublimation_m_per_hour) * snow_cover_fraction
         <= float(applied_sublimation_m_per_hour)
@@ -2058,6 +2063,46 @@ def test_rain_on_snow_thermal_advection() -> None:
     )
     assert math.isclose(float(snow_melt_m_per_hour), expected_melt_m, rel_tol=1e-4)
     assert math.isclose(float(swe_top), 0.05 - expected_melt_m, rel_tol=1e-4)
+
+
+def test_get_snow_cover_fraction() -> None:
+    """Snow cover follows SWE / (SWE + 10 mm) (Douville et al., 1995, eq. 7)."""
+    assert get_snow_cover_fraction(np.float32(0.0)) == 0.0
+    assert math.isclose(get_snow_cover_fraction(np.float32(0.010)), 0.5, rel_tol=1e-6)
+    assert math.isclose(get_snow_cover_fraction(np.float32(0.090)), 0.9, rel_tol=1e-6)
+    # negative SWE from round-off counts as no snow
+    assert get_snow_cover_fraction(np.float32(-1e-9)) == 0.0
+
+
+def test_snow_albedo_blend_follows_snow_cover() -> None:
+    """At 10 mm SWE the surface albedo is halfway between soil and snow."""
+    soil_albedo: np.float32 = np.float32(0.2)
+    snow_albedo: np.float32 = np.float32(0.8)
+    shortwave_W_per_m2: np.float32 = np.float32(500.0)
+    arguments: dict = {
+        "longwave_radiation_W_per_m2": np.float32(300.0),
+        "snow_temperature_C": np.float32(-5.0),
+        "leaf_area_index": np.float32(0.0),
+        "air_temperature_K": np.float32(268.15),
+        "soil_albedo": soil_albedo,
+        "snow_albedo": snow_albedo,
+    }
+    # The shortwave part of net radiation is (1 - albedo) * shortwave, so the
+    # difference between two shortwave inputs isolates the albedo.
+    net_with_sun, _ = calculate_snow_net_radiation_flux(
+        shortwave_radiation_W_per_m2=shortwave_W_per_m2,
+        total_snow_water_equivalent_m=np.float32(0.010),
+        **arguments,
+    )
+    net_without_sun, _ = calculate_snow_net_radiation_flux(
+        shortwave_radiation_W_per_m2=np.float32(0.0),
+        total_snow_water_equivalent_m=np.float32(0.010),
+        **arguments,
+    )
+    surface_albedo: float = 1.0 - float(net_with_sun - net_without_sun) / float(
+        shortwave_W_per_m2
+    )
+    assert math.isclose(surface_albedo, 0.5, rel_tol=1e-4)
 
 
 def test_snow_radiation_canopy_shading() -> None:

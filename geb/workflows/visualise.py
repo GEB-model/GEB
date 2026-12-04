@@ -134,7 +134,7 @@ def plot_sunburst(
         )
 
     fig.canvas.draw()
-    renderer = fig.canvas.get_renderer()  # ty:ignore[unresolved-attribute]
+    renderer = fig.canvas.get_renderer()  # ty:ignore[missing-attribute]
 
     for seg in segments:
         level = seg["level"]

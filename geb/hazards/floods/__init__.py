@@ -411,7 +411,7 @@ class Floods(Module):
         forcing_grid: xr.DataArray = forcing_grid.rio.write_crs(self.model.crs)
 
         if self.config["forcing_method"] == "headwater_points":
-            simulation.set_headwater_forcing_from_grid(  # ty:ignore[unresolved-attribute]
+            simulation.set_headwater_forcing_from_grid(  # ty:ignore[missing-attribute]
                 discharge_grid=forcing_grid,
             )
 
@@ -527,7 +527,7 @@ class Floods(Module):
                 # find all basins where the discharge exceeds bankfull discharge during the event
                 subbasins_where_bankful_is_exceeded = (
                     max_discharge_per_river_during_event.loc[active_rivers.index]
-                    > active_rivers["return_period_2_years_daily_m3_per_s"]
+                    > active_rivers["bankfull_daily_m3_per_s"]
                 )
 
                 # select those basins and their downstream basins for simulation
@@ -1363,33 +1363,36 @@ class Floods(Module):
                     zoomlevel=12,
                     figsize=(11, 7),  # ty: ignore[invalid-argument-type]
                 )
-            flood_depth_return_period.plot(  # ty: ignore[missing-argument]
-                x="x",
-                y="y",
-                ax=ax,
-                vmin=0,
-                vmax=float(flood_depth_return_period.max().values),
-                cmap=flood_cmap,
-                cbar_kwargs={"shrink": 0.6, "anchor": (0, 0)},
-            )
-            # Expand axes to the full catchment extent, not just the first subbasin
-            ax.set_xlim(
-                float(flood_depth_return_period.x.min()),
-                float(flood_depth_return_period.x.max()),
-            )
-            ax.set_ylim(
-                float(flood_depth_return_period.y.min()),
-                float(flood_depth_return_period.y.max()),
-            )
-            ax.set_title(f"Maximum Flood Depth — {return_period}-year Return Period")
-            figures_dir: Path = self.simulation_root / figure_model_name / "figures"
-            figures_dir.mkdir(parents=True, exist_ok=True)
-            fig.savefig(
-                figures_dir / f"flood_depth_rp{return_period}.png",
-                dpi=300,
-                bbox_inches="tight",
-            )
-            plt.close(fig)
+                flood_depth_return_period.plot(
+                    x="x",
+                    y="y",
+                    ax=ax,
+                    vmin=0,
+                    vmax=float(flood_depth_return_period.max().values),
+                    cmap=flood_cmap,
+                    cbar_kwargs={"shrink": 0.6, "anchor": (0, 0)},
+                )
+                # Expand axes to the full catchment extent, not just the first subbasin
+                ax.set_xlim(
+                    float(flood_depth_return_period.x.min()),
+                    float(flood_depth_return_period.x.max()),
+                )
+                ax.set_ylim(
+                    float(flood_depth_return_period.y.min()),
+                    float(flood_depth_return_period.y.max()),
+                )
+                ax.set_title(
+                    f"Maximum Flood Depth — {return_period}-year Return Period"
+                )
+                figures_dir: Path = sfincs_inland_root_models[0]._root
+                fig.savefig(
+                    figures_dir / f"flood_depth_rp{return_period}.png",
+                    dpi=300,
+                    bbox_inches="tight",
+                )
+                plt.close(fig)
+
+            # simulation.cleanup()
 
     def save_discharge(self, discharge_m3_s_per_substep: TwoDArrayFloat32) -> None:
         """Saves the current discharge for the current timestep.

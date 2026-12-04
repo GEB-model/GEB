@@ -357,7 +357,7 @@ def _transfer_waterbody_outflows(
 # in a numba prange body, a write through an array attribute of a NamedTuple argument
 # with a loop-dependent index is silently lost (numba 0.68), so the parallel kernel
 # released retention water to the river without emptying the basin.
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def _solve_kinematic_reach(
     reach_idx: int,
     upstream_inflow_m3_s: np.float32,

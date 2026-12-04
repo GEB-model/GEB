@@ -568,7 +568,7 @@ def _dump_speed_profile(profile: cProfile.Profile, name: str, date: str) -> None
     ps = pstats.Stats(profile)
     data: list[dict[str, str]] = []
 
-    for func, (cc, nc, tt, ct, callers) in ps.stats.items():  # ty:ignore[unresolved-attribute]
+    for func, (cc, nc, tt, ct, callers) in ps.stats.items():  # ty:ignore[missing-attribute]
         filename: str
         filename, line, func_name = func
 

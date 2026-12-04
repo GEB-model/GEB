@@ -46,12 +46,14 @@ LAND_USE_TYPE_TO_ESA_WORLDCOVER: dict[int, int] = {
 }
 ESA_WORLDCOVER_CROPLAND: int = 40
 
-# Roughness added for obstructions on a floodplain that a one-dimensional river model
-# does not resolve: hedges, fences, road and rail embankments, bridges, buildings.
-# Cowan (1956) and Arcement and Schneider (1989) add 0.020-0.030 to the roughness of
-# the surface for "appreciable" obstructions (15-50 % of the cross-section). The flood
-# model resolves such obstacles in its elevation grid and uses the surface roughness only.
-FLOODPLAIN_OBSTRUCTION_MANNINGS_N: float = 0.025
+# Roughness added on floodplains for the unevenness of the land surface
+# (Arcement and Schneider, 1989, Table 3: moderate).
+FLOODPLAIN_SURFACE_IRREGULARITY_MANNINGS_N: float = 0.010
+
+# Roughness added on floodplains for obstructions such as hedges, fences and
+# buildings (Arcement and Schneider, 1989, Table 3: minor). The flood model resolves
+# these in its elevation grid and does not add them.
+FLOODPLAIN_OBSTRUCTION_MANNINGS_N: float = 0.012
 
 
 def get_land_cover_mannings_roughness_table() -> pd.DataFrame:
@@ -100,8 +102,8 @@ def get_floodplain_mannings_n(
 ) -> ArrayFloat32:
     """Get the Manning roughness of floodplain land in a one-dimensional river model.
 
-    The roughness of the land cover plus the roughness of the obstructions that the
-    river model does not resolve (see FLOODPLAIN_OBSTRUCTION_MANNINGS_N).
+    The land cover roughness plus the surface unevenness and the obstructions
+    (Arcement and Schneider, 1989).
 
     Args:
         land_use_type: Land use type of each unit (see geb.hydrology.landcovers).
@@ -112,5 +114,6 @@ def get_floodplain_mannings_n(
     """
     return (
         get_land_use_mannings_n(land_use_type, is_cultivated)
+        + np.float32(FLOODPLAIN_SURFACE_IRREGULARITY_MANNINGS_N)
         + np.float32(FLOODPLAIN_OBSTRUCTION_MANNINGS_N)
     ).astype(np.float32)

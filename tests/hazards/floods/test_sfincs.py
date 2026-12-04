@@ -53,7 +53,7 @@ def plot_flood_map(flood_map: xr.DataArray, name: str) -> None:
         name: The name of the plot file.
     """
     fig, ax = plt.subplots(figsize=(10, 6))
-    flood_map.plot(ax=ax)  # ty:ignore[missing-argument]
+    flood_map.plot(ax=ax)
     plt.savefig(SFINCS_PLOT_FOLDER / f"{name}.png")
 
 
