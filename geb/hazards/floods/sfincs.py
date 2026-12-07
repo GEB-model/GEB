@@ -576,13 +576,13 @@ class SFINCSRootModel:
                 crs=self.mask.rio.crs,
             )
             if len(area) > 1:
-                # remove isolated cells by keeping only the largest polygon
-                area["area"] = area.geometry.area
-                area = area.sort_values("area", ascending=False).iloc[0:1]
-                area = area.drop(columns=["area"])
-                # raise ValueError(
-                #     "Calculated outflow area is not a single polygon, cannot calculate outflow conditions"
-                # )
+                # remove isolated cells by keeping only the polygon touching the active rivers
+                area = area[area.geometry.intersects(self.active_rivers.union_all())]
+            if len(area) > 1:
+                # if there are still multiple polygons, raise an error
+                raise ValueError(
+                    "Multiple polygons found in the model mask after creating outflow boundary. This should not happen."
+                )
 
             self.calculate_outflow_conditions(area=area)
 
