@@ -197,7 +197,7 @@ def test_off_waterbodies_filtered_out_at_spinup() -> None:
         "grid": {
             "waterbodies/waterbody_id": "dummy_grid_path",
             "waterbodies/waterbody_outflow_points": "dummy_grid_path/waterbody_outflow_points",
-            "routing/bankfull_river_elevation_m": "dummy_grid_path",
+            "routing/river_surface_elevation_m": "dummy_grid_path",
         },
         "geom": {"waterbodies/waterbody_data": "dummy_geom_path"},
     }

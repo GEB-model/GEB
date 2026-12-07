@@ -13,6 +13,7 @@ from geb.hydrology.landcovers import (
     SEALED,
 )
 from geb.hydrology.landsurface.potential_evapotranspiration import (
+    CROP_HEIGHT_M,
     FOREST_AERODYNAMIC_RESISTANCE_TIMES_WIND_M,
     GRASS_AERODYNAMIC_RESISTANCE_TIMES_WIND_M,
     MINIMUM_WIND_SPEED_M_PER_S,
@@ -27,12 +28,14 @@ from geb.hydrology.landsurface.potential_evapotranspiration import (
     get_daily_wind_and_minimum_relative_humidity,
     get_dual_crop_coefficients,
     get_expected_heat_units,
+    get_forest_interception_capacity,
     get_hourly_weather,
     get_interception_capacity,
     get_isothermal_net_radiation,
     get_maximum_crop_coefficient,
     get_minimum_temperature_index,
     get_potential_evapotranspiration,
+    get_potential_transpiration_and_soil_evaporation,
     get_psychrometric_constant,
     get_radiative_resistance,
     get_reference_evapotranspiration,
@@ -187,6 +190,112 @@ def test_get_potential_evapotranspiration() -> None:
     )
     expected_value = np.float32(2.5)
     assert np.isclose(potential_evapotranspiration_m, expected_value, rtol=1e-6)
+
+
+def test_get_potential_transpiration_and_soil_evaporation() -> None:
+    """Transpiration follows Kcb, soil evaporation the rest of Kc (FAO-56 dual)."""
+    (
+        potential_transpiration_m,
+        potential_soil_evaporation_m,
+        energy_limited_soil_evaporation_m,
+    ) = get_potential_transpiration_and_soil_evaporation(
+        reference_evapotranspiration_grass_m=np.float32(0.004),
+        crop_factor=np.float32(1.1),
+        basal_crop_factor=np.float32(0.8),
+        maximum_crop_factor=np.float32(1.2),
+        CO2_induced_crop_factor_adustment=np.float32(1.0),
+    )
+    assert math.isclose(potential_transpiration_m, 0.8 * 0.004, rel_tol=1e-5)
+    assert math.isclose(potential_soil_evaporation_m, 0.3 * 0.004, rel_tol=1e-5)
+    assert math.isclose(energy_limited_soil_evaporation_m, 0.4 * 0.004, rel_tol=1e-5)
+
+
+def test_CO2_adjustment_reduces_transpiration_only() -> None:
+    """Elevated CO2 closes stomata: transpiration drops, soil evaporation does not."""
+    arguments: dict[str, np.float32] = {
+        "reference_evapotranspiration_grass_m": np.float32(0.004),
+        "crop_factor": np.float32(1.1),
+        "basal_crop_factor": np.float32(0.8),
+        "maximum_crop_factor": np.float32(1.2),
+    }
+    reference = get_potential_transpiration_and_soil_evaporation(
+        **arguments, CO2_induced_crop_factor_adustment=np.float32(1.0)
+    )
+    elevated_CO2 = get_potential_transpiration_and_soil_evaporation(
+        **arguments,
+        CO2_induced_crop_factor_adustment=np.float32(
+            get_CO2_induced_crop_factor_adustment(550.0)
+        ),
+    )
+    assert math.isclose(elevated_CO2[0], 0.95 * reference[0], rel_tol=1e-5)
+    assert elevated_CO2[1] == reference[1]
+    assert elevated_CO2[2] == reference[2]
+
+
+def test_potential_transpiration_and_soil_evaporation_never_negative() -> None:
+    """A basal crop factor above the crop factor gives no negative soil evaporation."""
+    (
+        _,
+        potential_soil_evaporation_m,
+        energy_limited_soil_evaporation_m,
+    ) = get_potential_transpiration_and_soil_evaporation(
+        reference_evapotranspiration_grass_m=np.float32(0.004),
+        crop_factor=np.float32(0.5),
+        basal_crop_factor=np.float32(0.6),
+        maximum_crop_factor=np.float32(0.5),
+        CO2_induced_crop_factor_adustment=np.float32(1.0),
+    )
+    assert potential_soil_evaporation_m == 0.0
+    assert energy_limited_soil_evaporation_m == 0.0
+
+
+def test_crop_climate_adjustment_only_above_threshold() -> None:
+    """Mid- and end-season Kcb are adjusted to the climate only above 0.45 (FAO-56 eq. 70)."""
+    # Crop 0 has a large and crop 1 a small mid- and end-season crop coefficient;
+    # each is evaluated in the mid-season (progress 0.5) and at the end (1.0).
+    crop_map: np.ndarray = np.array([0, 1, 0, 1], dtype=np.int32)
+    crop_progress: np.ndarray = np.array([0.5, 0.5, 1.0, 1.0], dtype=np.float32)
+    number_of_cells: int = crop_map.size
+    # windy and dry, so the adjustment is clearly positive
+    wind_2m_m_per_s: np.float32 = np.float32(4.0)
+    minimum_relative_humidity_percent: np.float32 = np.float32(25.0)
+
+    basal_crop_factor: np.ndarray = get_crop_factors_and_root_depths_and_lai(
+        land_use_map=np.full(number_of_cells, NON_PADDY_IRRIGATED, dtype=np.int32),
+        leaf_area_index_forest=np.zeros(number_of_cells, dtype=np.float32),
+        leaf_area_index_forest_evergreen=np.zeros(number_of_cells, dtype=np.float32),
+        leaf_area_index_grassland_like=np.zeros(number_of_cells, dtype=np.float32),
+        evergreen_activity=np.ones(number_of_cells, dtype=np.float32),
+        wind_2m_m_per_s=np.full(number_of_cells, wind_2m_m_per_s, dtype=np.float32),
+        minimum_relative_humidity_percent=np.full(
+            number_of_cells, minimum_relative_humidity_percent, dtype=np.float32
+        ),
+        crop_map=crop_map,
+        crop_progress=crop_progress,
+        land_owners=np.zeros(number_of_cells, dtype=np.int32),
+        crop_stage_lengths=np.array([[10, 10, 60, 20], [10, 10, 60, 20]], np.int32),
+        crop_sub_stage_lengths=np.array(
+            [[10, 10, 20, 20, 30, 10], [10, 10, 20, 20, 30, 10]], dtype=np.int32
+        ),
+        crop_factor_per_crop_stage=np.array(
+            [[0.3, 1.2, 1.0], [0.3, 0.45, 0.4]], dtype=np.float32
+        ),
+        crop_root_depths=np.array([[1.0, 1.0], [1.0, 1.0]], dtype=np.float32),
+        grassland_root_depth_m=np.float32(0.3),
+    )[1]
+
+    climate_adjustment: float = float(
+        get_crop_coefficient_climate_adjustment(
+            wind_2m_m_per_s, minimum_relative_humidity_percent, CROP_HEIGHT_M
+        )
+    )
+    assert climate_adjustment > 0.0
+    # Kcb = Kc - 0.05: 1.15 and 0.95 are adjusted, 0.40 and 0.35 are not
+    np.testing.assert_allclose(
+        basal_crop_factor,
+        [1.15 + climate_adjustment, 0.40, 0.95 + climate_adjustment, 0.35],
+        rtol=1e-5,
+    )
 
 
 def test_get_CO2_induced_crop_factor_adustment() -> None:
@@ -345,8 +454,9 @@ def test_get_crop_factors_and_root_depths_and_lai() -> None:
     )
 
     def calc_cap_m(lai: float) -> float:
-        cover = 1.0 - np.exp(-0.7 * lai)
-        return (0.935 * cover + 0.498 * lai - 0.00575 * (lai**2)) / 1000.0
+        # constant term ramped to 0 below the lowest measured LAI (1.2)
+        ramp = min(1.0, lai / 1.2)
+        return (0.935 * ramp + 0.498 * lai - 0.00575 * (lai**2)) / 1000.0
 
     expected_interception_capacity_m = np.array(
         [
@@ -354,7 +464,7 @@ def test_get_crop_factors_and_root_depths_and_lai() -> None:
             calc_cap_m(2.0),
             calc_cap_m(3.5),
             calc_cap_m(2.5),
-            calc_cap_m(2.197),
+            0.1e-3 * 2.197,  # forest: 0.1 mm per unit leaf area
             calc_cap_m(2.3),
             0.65 * calc_cap_m(1.8),  # sealed: grass on the unpaved 65 %
             0.0,
@@ -506,16 +616,12 @@ def test_get_crop_factors_and_root_depths_and_lai_non_cropland() -> None:
     )
 
     # Grassland -> uses grassland LAI (1.8), capacity from Von Hoyningen-Huene formula
-    expected_cap_grass = (
-        0.935 * (1 - np.exp(-0.7 * 1.8)) + 0.498 * 1.8 - 0.00575 * (1.8**2)
-    ) / 1000.0
+    expected_cap_grass = (0.935 + 0.498 * 1.8 - 0.00575 * (1.8**2)) / 1000.0
     assert math.isclose(leaf_area_index[0], 1.8, abs_tol=1e-6)
     assert math.isclose(interception_capacity_m[0], expected_cap_grass, abs_tol=1e-6)
 
-    # Forest with high LAI (10.0) -> capacity from Von Hoyningen-Huene formula
-    expected_cap_forest = (
-        0.935 * (1 - np.exp(-7.0)) + 0.498 * 10.0 - 0.00575 * (10.0**2)
-    ) / 1000.0
+    # Forest with high LAI (10.0) -> 0.1 mm per unit leaf area
+    expected_cap_forest = 0.1e-3 * 10.0
     assert math.isclose(leaf_area_index[1], 10.0, abs_tol=1e-6)
     assert math.isclose(interception_capacity_m[1], expected_cap_forest, abs_tol=1e-6)
 
@@ -1094,17 +1200,44 @@ def test_daily_wind_and_minimum_relative_humidity() -> None:
 
 
 def test_interception_capacity_grows_smoothly_from_zero() -> None:
-    """No jump at low leaf area; the LISFLOOD value for a closed canopy."""
+    """No jump at low leaf area (unlike the LISFLOOD cut-off at LAI 0.1)."""
     assert get_interception_capacity(np.float32(0.0)) == 0.0
-    leaf_area = np.linspace(0.0, 1.0, 101, dtype=np.float32)
+    leaf_area = np.linspace(0.0, 2.0, 201, dtype=np.float32)
     capacity = np.array([get_interception_capacity(lai) for lai in leaf_area])
     assert (np.diff(capacity) > 0).all()
     assert np.diff(capacity).max() < 0.02e-3  # at most 0.02 mm per 0.01 LAI
-    for lai in (5.0, 8.0):
-        lisflood_m = (0.935 + 0.498 * lai - 0.00575 * lai**2) / 1000.0
+
+
+def test_interception_capacity_regression_in_measured_range() -> None:
+    """Von Hoyningen-Huene (1983, eq. 6a) unchanged from the lowest measured LAI."""
+    for lai in (1.2, 2.5, 5.2, 10.0):
+        regression_m = (0.935 + 0.498 * lai - 0.00575 * lai**2) / 1000.0
         assert math.isclose(
-            get_interception_capacity(np.float32(lai)), lisflood_m, rel_tol=0.01
+            get_interception_capacity(np.float32(lai)), regression_m, rel_tol=1e-5
         )
+    # Below LAI 1.2 the constant term is ramped linearly to zero
+    expected_at_0_6_m = (0.935 * 0.5 + 0.498 * 0.6 - 0.00575 * 0.36) / 1000.0
+    assert math.isclose(
+        get_interception_capacity(np.float32(0.6)), expected_at_0_6_m, rel_tol=1e-5
+    )
+
+
+def test_forest_interception_capacity_per_leaf_area() -> None:
+    """Forest canopies hold 0.1 mm per unit leaf area (Aston, 1979; Gash et al., 1995)."""
+    assert get_forest_interception_capacity(np.float32(0.0)) == 0.0
+    assert get_forest_interception_capacity(np.float32(-1.0)) == 0.0
+    assert math.isclose(
+        get_forest_interception_capacity(np.float32(5.0)), 0.5e-3, rel_tol=1e-5
+    )
+    # Les Landes pine forest: 0.25 mm at LAI 2.3 (Gash et al., 1995)
+    assert math.isclose(
+        get_forest_interception_capacity(np.float32(2.3)), 0.25e-3, rel_tol=0.1
+    )
+
+
+def test_interception_capacity_negative_leaf_area() -> None:
+    """A negative leaf area index (edge case) gives no capacity."""
+    assert get_interception_capacity(np.float32(-0.5)) == 0.0
 
 
 def test_dual_crop_coefficients_with_active_leaf_fraction() -> None:

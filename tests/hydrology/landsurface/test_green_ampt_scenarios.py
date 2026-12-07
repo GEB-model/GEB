@@ -13,6 +13,8 @@ from geb.hydrology.landsurface.energy import (
 from geb.hydrology.landsurface.water import generate_rainfall_lookup_table, infiltration
 from tests.testconfig import output_folder
 
+from .test_water import field_capacity_m
+
 output_folder_green_ampt: Path = output_folder / "green_ampt"
 output_folder_green_ampt.mkdir(exist_ok=True, parents=True)
 
@@ -123,10 +125,12 @@ def run_infiltration_simulation(
             wetting_front_deficit,
             green_ampt_active_layer_idx,
             soil_enthalpies[0],
+            _karst_bypass_recharge_m,
         ) = infiltration(
             np.int64(42),
             ws,
             wres,
+            field_capacity_m(ws, wres, saturated_hydraulic_conductivity, lambda_param),
             saturated_hydraulic_conductivity,
             np.float32(0.0),
             land_use_type,
@@ -149,6 +153,12 @@ def run_infiltration_simulation(
             dunne_effective_saturation=np.float32(0.0),
             surface_crust_factor=np.float32(0.2),
             macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+            karst_bypass_fraction=np.float32(0.0),
+            macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+            macropore_storage_m=np.zeros(1, dtype=np.float32),
+            macropore_capacity_m=np.float32(1.0),
+            structural_depth_m=np.float32(2.0),
+            structure_reaches_regolith=True,
         )
 
         # Simulate percolation (drainage) between layers to prevent top saturation blocks
@@ -427,10 +437,12 @@ def test_ga_full_column_saturation_processes() -> None:
             wetting_front_deficit,
             green_ampt_active_layer_idx,
             soil_enthalpies[0],
+            _karst_bypass_recharge_m,
         ) = infiltration(
             np.int64(42),
             ws,
             wres,
+            field_capacity_m(ws, wres, saturated_hydraulic_conductivity, lambda_param),
             saturated_hydraulic_conductivity,
             np.float32(0.0),
             land_use_type,
@@ -452,6 +464,12 @@ def test_ga_full_column_saturation_processes() -> None:
             dunne_effective_saturation=np.float32(0.0),
             surface_crust_factor=np.float32(0.2),
             macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+            karst_bypass_fraction=np.float32(0.0),
+            macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+            macropore_storage_m=np.zeros(1, dtype=np.float32),
+            macropore_capacity_m=np.float32(1.0),
+            structural_depth_m=np.float32(2.0),
+            structure_reaches_regolith=True,
         )
 
         # Simulate Drainage (simple gravity flow)
@@ -576,10 +594,12 @@ def test_ga_top_layer_refill_priority() -> None:
         wetting_front_deficit,
         green_ampt_active_layer_idx,
         soil_enthalpies[0],
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         wres,
+        field_capacity_m(ws, wres, ksat, lam),
         ksat,
         np.float32(0.0),
         land_use,
@@ -601,6 +621,12 @@ def test_ga_top_layer_refill_priority() -> None:
         dunne_effective_saturation=np.float32(0.0),
         surface_crust_factor=np.float32(0.2),
         macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     # Verify:
@@ -722,10 +748,12 @@ def test_ga_saturation_excess_runoff() -> None:
         wetting_front_deficit,
         green_ampt_active_layer_idx,
         soil_enthalpies[0],
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         wres,
+        field_capacity_m(ws, wres, ksat, lam),
         ksat,
         np.float32(0.0),
         land_use,
@@ -747,6 +775,12 @@ def test_ga_saturation_excess_runoff() -> None:
         dunne_effective_saturation=np.float32(0.0),
         surface_crust_factor=np.float32(0.2),
         macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     # All rain should be runoff

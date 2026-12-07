@@ -168,10 +168,10 @@ def balance_check(
     store = 0
 
     if how == "cellwise":
-        influx = np.add.reduce(list(influxes))
-        outflux = np.add.reduce(list(outfluxes))
-        prestorage = np.add.reduce(list(prestorages))
-        poststorage = np.add.reduce(list(poststorages))
+        influx = np.add.reduce([np.asarray(x) for x in influxes])
+        outflux = np.add.reduce([np.asarray(x) for x in outfluxes])
+        prestorage = np.add.reduce([np.asarray(x) for x in prestorages])
+        poststorage = np.add.reduce([np.asarray(x) for x in poststorages])
 
         balance = influx - outflux + prestorage - poststorage
 

@@ -7,20 +7,30 @@ from unittest.mock import MagicMock
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyflwdir
 import pytest
 import xarray as xr
 from affine import Affine
 from shapely.geometry import LineString
 
 from geb.build.modules.hydrography import (
+    SWORD_SMALLEST_MEASURED_WIDTH_M,
     Hydrography,
+    _downstream_segment,
     _extract_1sec_subgrid,
+    _flooded_subpixels,
+    _segment_network,
+    _shared_flood_from_rivers,
+    _upstream_segments,
     calculate_dem_floodplain_geometry,
     calculate_stream_length,
+    get_SWORD_river_widths,
     hillslope_length_from_streams_length,
+    match_sword_reaches,
     raise_to_downstream,
     river_cell_surface_elevation,
 )
+from geb.hydrology.routing.river_surface import width_profile_areas_m2
 
 
 def test_calculate_stream_length_high_res_diagonal() -> None:
@@ -159,19 +169,36 @@ def test_calculate_dem_floodplain_geometry() -> None:
         dims=("y", "x"),
     )
 
-    fp_slope_m_per_m, fp_profile_w_m = calculate_dem_floodplain_geometry(
+    fp_slope_m_per_m, fp_profile_w_m, fp_storage_m2 = calculate_dem_floodplain_geometry(
         flow_raster_high_res=flw_high_res,
         elevation_high_res=elev_high_res,
         elevation_1sec=elev_1sec,
         upstream_area_high_res_m2=upstream_area_high_res,
         idxs_outflow_low_res=idxs_outflow_low_res,
         river_raster_low_res=river_raster_low_res,
+        river_water_surface_low_res=xr.DataArray(
+            np.array([[np.nan, 4.0], [np.nan, 2.0]], dtype=np.float32),
+            coords=cell_area_low_res.coords,
+            dims=cell_area_low_res.dims,
+        ),
         cell_area_low_res=cell_area_low_res,
         river_length_low_res=river_length_low_res,
         ldd_scale_factor=2,
     )
 
     assert fp_slope_m_per_m.shape == (2, 2)
+    # the storage table has the shape of the width profile, holds at least the
+    # integral of the widths and grows with depth; for the small streams it is that
+    # integral
+    widths_integral = width_profile_areas_m2(
+        fp_profile_w_m.values.reshape(10, -1).T
+    ).T.reshape(fp_profile_w_m.shape)
+    assert fp_storage_m2.shape == fp_profile_w_m.shape
+    assert (fp_storage_m2.values >= widths_integral - 1e-3).all()
+    np.testing.assert_allclose(
+        fp_storage_m2.values[:, :, 0], widths_integral[:, :, 0], rtol=1e-6
+    )
+    assert (np.diff(fp_storage_m2.values, axis=0) >= 0).all()
     # cells that are not routed rivers carry small streams and get their own profile
     assert not np.isnan(fp_slope_m_per_m.values[0, 0])
     assert not np.isnan(fp_slope_m_per_m.values[1, 0])
@@ -179,8 +206,11 @@ def test_calculate_dem_floodplain_geometry() -> None:
     assert not np.isnan(fp_slope_m_per_m.values[0, 1])
     assert not np.isnan(fp_slope_m_per_m.values[1, 1])
     assert (fp_slope_m_per_m.values[:, 1] >= 0.0).all()
-    # When top width is constant across the final interval, side slope is 0.0 (vertical continuation)
-    assert np.allclose(fp_slope_m_per_m.values[:, 1], 0.0)
+    # Above the profile, each valley side widens as in the last profile interval
+    np.testing.assert_allclose(
+        fp_slope_m_per_m.values[:, 1],
+        0.5 * (fp_profile_w_m.values[-1, :, 1] - fp_profile_w_m.values[-2, :, 1]) / 2.5,
+    )
 
     # 3D 10-point profile assertions
     assert fp_profile_w_m.shape == (10, 2, 2)
@@ -198,6 +228,186 @@ def test_calculate_dem_floodplain_geometry() -> None:
         assert (
             fp_profile_w_m.values[k, :, 1] >= fp_profile_w_m.values[k - 1, :, 1]
         ).all()
+
+
+def test_shared_flood_from_rivers_drainage_limit() -> None:
+    """Every segment floods its own land: its tributaries, not the stem above it.
+
+    Cross-section (same in every row): big river D (segment 0, surface 10 m) in
+    column 1; a tributary creek C (segment 1, surface 10.3 m, joins D) in column 4 on
+    D's plain; land of D's own stem upstream, U (segment 3, the main upstream segment
+    of D, no river pixels here), in column 7; and the river E of a neighbouring basin
+    (segment 2, surface 10 m) in column 9 behind a low divide. Column 0 drains to no
+    segment of the model.
+
+    column    0     1    2     3     4    5     6     7     8     9
+    terrain   10.5  D    10.5  10.5  C    10.5  10.5  10.5  10.6  E
+    drains    -     D    D     D     C    C     C     U     E     E
+    """
+    cross_section = np.array(
+        [10.5, 10.0, 10.5, 10.5, 10.3, 10.5, 10.5, 10.5, 10.6, 10.0],
+        dtype=np.float32,
+    )
+    drains = np.array([-1, 0, 0, 0, 1, 1, 1, 3, 2, 2], dtype=np.int32)
+    n_rows, n_cols = 5, cross_section.size
+    terrain = np.tile(cross_section, (n_rows, 1)).ravel()
+    pixel_index = np.arange(terrain.size).reshape(n_rows, n_cols)
+    river_pixels = np.concatenate(
+        [pixel_index[:, 1], pixel_index[:, 4], pixel_index[:, 9]]
+    ).astype(np.int64)
+    river_surface = np.repeat(np.array([10.0, 10.3, 10.0], dtype=np.float32), n_rows)
+    # C and U both drain into D; U carries the larger upstream area
+    downstream = np.array([-1, 0, -1, 0], dtype=np.int64)
+    network = _segment_network(downstream)
+    upstream_start, upstream_segments = _upstream_segments(network)
+    main_upstream = network.main_upstream(
+        uparea=np.array([1000.0, 10.0, 50.0, 900.0, 0.0])
+    )[:-1].astype(np.int64)
+    np.testing.assert_array_equal(main_upstream, [3, -1, -1, -1])
+    depths = np.array([0.1, 0.25, 0.5, 1.0], dtype=np.float32)
+    flooded, dead = _shared_flood_from_rivers(
+        terrain_m=terrain,
+        subpixel_elevation_m=np.repeat(terrain[:, np.newaxis], 9, axis=1),
+        pixel_area_m2=np.ones(terrain.size),
+        river_pixels=river_pixels,
+        river_surface_m=river_surface,
+        segment_start=np.array([0, 5, 10, 15, 15], dtype=np.int64),
+        drain_segment=np.tile(drains, n_rows),
+        upstream_start=upstream_start,
+        upstream_segments=upstream_segments,
+        main_upstream_segment=main_upstream,
+        n_cols=n_cols,
+        depths_m=depths,
+        below_river_tolerance_m=np.float32(1.0),
+    )
+    # D: its river, then its plain, the land of the tributary C and the land outside
+    # the model; not the plain of its own stem U (U's own segments count it) and not
+    # the neighbouring basin
+    np.testing.assert_allclose(flooded[0], [5, 5, 35, 35])
+    # the creek channel lies 0.3 m above D, reached over the 0.5 m plain: once the
+    # water tops the plain it holds 0.2 m more than the width profile (5 pixels of 1 m2)
+    np.testing.assert_allclose(dead[0], [0, 0, 1.0, 1.0], atol=1e-6)
+    # C: its own land only (D's land drains to the segment C joins); the plain lies
+    # 0.2 m above the creek
+    np.testing.assert_allclose(flooded[1], [5, 15, 15, 15])
+    # E: not D's, C's or U's land, although the divide is low
+    np.testing.assert_allclose(flooded[2], [5, 5, 5, 10])
+    # U has no river pixels here
+    np.testing.assert_allclose(flooded[3], 0.0)
+    np.testing.assert_allclose(dead[1:], 0.0, atol=1e-6)
+
+
+def test_shared_flood_from_rivers_dead_storage() -> None:
+    """A backswamp behind a levee adds no storage below the sill and its full volume above it.
+
+    column    0      1      2      3
+    terrain   river  10.5   10.2   10.8
+    """
+    cross_section = np.array([10.0, 10.5, 10.2, 10.8], dtype=np.float32)
+    n_rows, n_cols = 2, cross_section.size
+    terrain = np.tile(cross_section, (n_rows, 1)).ravel()
+    subpixels = np.repeat(terrain[:, np.newaxis], 9, axis=1)
+    # one subpixel of each levee pixel lies at the river surface: a hollow in the
+    # levee that fills only once the water reaches the levee pixel
+    subpixels[[1, 5], 0] = np.float32(10.0)
+    upstream_start, upstream_segments = _upstream_segments(
+        _segment_network(np.array([-1], dtype=np.int64))
+    )
+    flooded, dead = _shared_flood_from_rivers(
+        terrain_m=terrain,
+        subpixel_elevation_m=subpixels,
+        pixel_area_m2=np.full(terrain.size, 9.0),
+        river_pixels=np.array([0, 4], dtype=np.int64),
+        river_surface_m=np.array([10.0, 10.0], dtype=np.float32),
+        segment_start=np.array([0, 2], dtype=np.int64),
+        drain_segment=np.full(terrain.size, -1, dtype=np.int32),
+        upstream_start=upstream_start,
+        upstream_segments=upstream_segments,
+        main_upstream_segment=np.array([-1], dtype=np.int64),
+        n_cols=n_cols,
+        depths_m=np.array([0.1, 0.25, 0.5, 1.0], dtype=np.float32),
+        below_river_tolerance_m=np.float32(1.0),
+    )
+    # water surface: the river; at 0.5 m the levee and the backswamp behind it (both
+    # reached at 0.5 m); at 1 m the valley side
+    np.testing.assert_allclose(flooded[0], [2 * 9, 2 * 9, 2 * 27, 2 * 36])
+    # dead storage: none below the sill (0.5 m, although the backswamp lies at
+    # 0.2 m), then at once the water below the sill: 0.3 m over the backswamp
+    # (9 m2) and 0.5 m in the hollow (1 m2), in both rows
+    np.testing.assert_allclose(dead[0], [0, 0, 2 * 3.2, 2 * 3.2], rtol=1e-5)
+
+
+def test_flooded_subpixels() -> None:
+    """Subpixels join the water surface over the sill; once reached, they hold their full depth."""
+    subpixels = np.array(
+        [100.0, 100.0, 100.0, 100.3, 100.3, 100.3, 102.0, 102.0, np.nan],
+        dtype=np.float32,
+    )
+
+    def flood(height: float, depth: float) -> tuple[int, float]:
+        n, dead = _flooded_subpixels(
+            subpixels,
+            np.float32(100.0),
+            np.float32(height),
+            np.float32(0.0),
+            np.float32(depth),
+        )
+        return n, float(dead)
+
+    # reached from the river (0 m): own heights, the missing subpixel at 0 m; no
+    # dead storage
+    assert [flood(0.0, d)[0] for d in (0.1, 0.5, 1.0, 2.0)] == [4, 7, 7, 9]
+    assert all(flood(0.0, d)[1] == 0.0 for d in (0.1, 0.5, 1.0, 2.0))
+    # behind a sill of 1.5 m: nothing before the water tops the sill
+    assert flood(1.5, 1.0) == (0, 0.0)
+    # at 2 m all subpixels are in the water surface, and those below the sill hold
+    # the water below it: 3 x 1.5 m (at 0 m), 3 x 1.2 m (at 0.3 m), 1.5 m (missing)
+    n, dead = flood(1.5, 2.0)
+    assert n == 9
+    assert dead == pytest.approx(3 * 1.5 + 3 * 1.2 + 1.5, rel=1e-5)
+    # land below the river surface is full at the reference level: behind a sill it
+    # stores only the water above the surface
+    below = np.full(9, 99.0, dtype=np.float32)
+    n, dead = _flooded_subpixels(
+        below, np.float32(100.0), np.float32(0.5), np.float32(-1.0), np.float32(1.0)
+    )
+    assert n == 9
+    assert float(dead) == pytest.approx(9 * 0.5, rel=1e-5)
+
+
+def test_main_upstream_segment_ties() -> None:
+    """The main upstream segment has the largest upstream area; ties go to the lowest index."""
+    downstream = np.array([-1, 0, 0, 0, 1], dtype=np.int64)
+    main = _segment_network(downstream).main_upstream(
+        uparea=np.array([9.0, 5.0, 5.0, 2.0, 1.0, 0.0])
+    )[:-1]
+    np.testing.assert_array_equal(main, [1, 4, -1, -1, -1])
+
+
+def test_downstream_and_upstream_segments() -> None:
+    """Segments are linked along the flow path from each segment's outlet.
+
+    Pixels 0 -> 1 -> 2 -> 3 -> 4 -> 5 (pit). River cells: outflow pixel 0 (segment 1),
+    outflow pixels 2, 4 (segment 0) and 3 (segment 1 again: the rasterised segments
+    interleave); pixel 1 is the outflow of a cell without a river, which the path
+    passes through. Segment 1's outlet is pixel 3 (its largest upstream area), from
+    where it drains into segment 0; segment 0 drains into no segment. Following every
+    cell instead would let segment 0 (pixel 2) drain into segment 1 (pixel 3) and back.
+    """
+    # one row of six pixels flowing east (D8 code 1) into a pit (0)
+    flow_raster = pyflwdir.from_array(
+        np.array([[1, 1, 1, 1, 1, 0]], dtype=np.uint8), ftype="d8"
+    )
+    downstream = _downstream_segment(
+        flow_raster=flow_raster,
+        outflow_pixels=np.array([0, 2, 3, 4], dtype=np.int64),
+        outflow_segment=np.array([1, 0, 1, 0], dtype=np.int64),
+        segment_outlet_pixels=np.array([4, 3], dtype=np.int64),
+    )
+    np.testing.assert_array_equal(downstream, [-1, 0])
+    start, segments = _upstream_segments(_segment_network(downstream))
+    assert sorted(segments[start[0] : start[1]]) == [0, 1]
+    assert list(segments[start[1] : start[2]]) == [1]
 
 
 def test_extract_1sec_subgrid() -> None:
@@ -327,6 +537,11 @@ def test_setup_floodplains_method() -> None:
     mock_model.grid = {
         "idxs_outflow": idxs_outflow,
         "routing/river_ids": river_ids,
+        "routing/dem_water_surface_elevation_m": xr.DataArray(
+            np.array([[np.nan, 4.0], [np.nan, 2.0]], dtype=np.float32),
+            coords=cell_area.coords,
+            dims=cell_area.dims,
+        ),
         "cell_area": cell_area,
         "routing/river_length_m": river_len,
     }
@@ -338,6 +553,11 @@ def test_setup_floodplains_method() -> None:
 
     assert "routing/floodplain_side_slope_m_per_m" in saved_grids
     assert "routing/floodplain_profile_widths_m" in saved_grids
+    assert "routing/floodplain_storage_areas_m2_per_m" in saved_grids
+    assert (
+        saved_grids["routing/floodplain_storage_areas_m2_per_m"].shape
+        == saved_grids["routing/floodplain_profile_widths_m"].shape
+    )
     slope_res = saved_grids["routing/floodplain_side_slope_m_per_m"]
     profile_res = saved_grids["routing/floodplain_profile_widths_m"]
     assert slope_res.shape == (2, 2)
@@ -728,13 +948,14 @@ def test_calculate_dem_floodplain_geometry_without_rivers() -> None:
         dims=("y", "x"),
     )
 
-    side_slope, profile_widths = calculate_dem_floodplain_geometry(
+    side_slope, profile_widths, storage_areas = calculate_dem_floodplain_geometry(
         flow_raster_high_res=flw_high_res,
         elevation_high_res=elev_high_res,
         elevation_1sec=elev_1sec,
         upstream_area_high_res_m2=upstream_area_high_res,
         idxs_outflow_low_res=idxs_outflow_low_res,
         river_raster_low_res=np.full((2, 2), -1, dtype=np.int32),
+        river_water_surface_low_res=xr.full_like(cell_area_low_res, np.nan),
         cell_area_low_res=cell_area_low_res,
         river_length_low_res=river_length_low_res,
         ldd_scale_factor=2,
@@ -743,3 +964,89 @@ def test_calculate_dem_floodplain_geometry_without_rivers() -> None:
     assert np.isfinite(side_slope.values).all()
     assert np.isfinite(profile_widths.values).all()
     assert (np.diff(profile_widths.values, axis=0) >= 0).all()
+    np.testing.assert_allclose(
+        storage_areas.values,
+        width_profile_areas_m2(profile_widths.values.reshape(10, -1).T).T.reshape(
+            profile_widths.shape
+        ),
+        rtol=1e-6,
+    )
+
+
+def _sword_case() -> tuple[MagicMock, gpd.GeoDataFrame]:
+    """Two model rivers and five SWORD reaches near 50 N.
+
+    - river 1 (1000 km2) along 50.000 N, river 2 (50 km2, a tributary) along 50.005 N
+      (about 560 m north);
+    - SWORD reach 11 (river type 1, 1100 km2) along 50.001 N, next to river 1;
+    - SWORD reach 26 (type 6, a ghost reach) on river 1: not a river reach;
+    - SWORD reach 41 (type 1, 1000 km2) on river 2: nearest to river 2 but the
+      drainage areas differ by a factor of 20, so it is not matched;
+    - SWORD reach 51 (type 1) 0.1 degree (about 11 km) south: too far away;
+    - SWORD reach 61 (type 1, a canal: lakeflag 2, 55 km2) along river 2: the drainage
+      areas agree, but a canal is not a river.
+
+    Returns:
+        The data catalog (entry "sword") and the model rivers.
+    """
+    rivers: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        {"uparea_m2": [1000e6, 50e6]},
+        index=pd.Index([1, 2], name="COMID"),
+        geometry=[
+            LineString([(5.0, 50.0), (5.1, 50.0)]),
+            LineString([(5.0, 50.005), (5.1, 50.005)]),
+        ],
+        crs="EPSG:4326",
+    )
+    sword: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        {
+            "reach_id": [11, 26, 41, 51, 61],
+            "facc": [1100.0, 1000.0, 1000.0, 1000.0, 55.0],
+            "width": [120.0, 300.0, 80.0, 90.0, 45.0],
+            "lakeflag": [0, 0, 0, 0, 2],
+        },
+        geometry=[
+            LineString([(5.0, 50.001), (5.1, 50.001)]),
+            LineString([(5.0, 50.0), (5.1, 50.0)]),
+            LineString([(5.0, 50.005), (5.1, 50.005)]),
+            LineString([(5.0, 49.9), (5.1, 49.9)]),
+            LineString([(5.0, 50.0051), (5.1, 50.0051)]),
+        ],
+        crs="EPSG:4326",
+    )
+    data_catalog: MagicMock = MagicMock()
+    data_catalog.fetch.return_value.read.return_value = sword
+    return data_catalog, rivers
+
+
+def test_match_sword_reaches() -> None:
+    """SWORD river reaches match the nearest model river with a similar drainage area."""
+    data_catalog, rivers = _sword_case()
+    reach_ids, reach_lengths, sword = match_sword_reaches(
+        data_catalog, rivers, logging.getLogger("test")
+    )
+
+    data_catalog.fetch.assert_called_once_with("sword")
+    # only river reaches (type 1, no canals) are kept
+    assert sorted(sword.index) == [11, 41, 51]
+    assert reach_ids.shape == (1, 2)
+    # river 1 gets reach 11 over its whole length (about 7.2 km at 50 N)
+    assert reach_ids[0, 0] == 11
+    assert 6_500.0 < reach_lengths[0, 0] < 8_000.0
+    # river 2: reach 41 lies on it, but its drainage area is 20 times larger
+    assert reach_ids[0, 1] == -1
+    assert np.isnan(reach_lengths[0, 1])
+
+
+def test_get_SWORD_river_widths_drops_the_pixel_floor() -> None:
+    """Widths at or below one Landsat pixel diagonally are not measurements."""
+    sword: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        {"width": [120.0, 30.0 * np.sqrt(2.0), 48.0]},
+        index=pd.Index([11, 21, 31], name="reach_id"),
+    )
+    assert 30.0 * np.sqrt(2.0) < SWORD_SMALLEST_MEASURED_WIDTH_M < 48.0
+    reach_ids: np.ndarray = np.array([[11, 21, -1], [31, -1, -1]], dtype=np.int64)
+    widths: np.ndarray = get_SWORD_river_widths(sword, reach_ids)
+    np.testing.assert_array_equal(
+        widths, [[120.0, np.nan, np.nan], [48.0, np.nan, np.nan]]
+    )

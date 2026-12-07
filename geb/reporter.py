@@ -909,7 +909,7 @@ class Reporter:
         There are also several pre-defined report configurations that can be activated by adding
         special keys to the report configuration. Multi-station/entity reporters export to a single consolidated parquet file:
         - _discharge_stations: if set to True, discharge at all discharge stations is reported.
-        - _bankfull_depths: if set to True, bankfull depths across rivers and at discharge stations are reported.
+        - _bankfull_depths: if set to True, bankfull depths, widths and discharges (the bankfull discharge, bankfull_daily_m3_per_s, not the 2-year flood) across rivers and at discharge stations are reported.
         - _retention_basins: if set to True, discharge and storage for all retention basins are reported as single parquet files.
         - _meteorological_stations: if set to True, daily evaporation components and potential evapotranspiration at the land unit under each meteorological (eddy covariance) station are reported, one parquet file per variable.
         - _groundwater_wells: if set to True, the daily groundwater head of the top layer (m above sea level) is reported at each observation well with at least MIN_GROUNDWATER_WELL_MONTHS monthly observations in the simulation period, in a single parquet file.
@@ -1173,7 +1173,7 @@ class Reporter:
                                     "varname": "var.rivers",
                                     "type": "geodataframe",
                                     "function": (
-                                        f"sample_loc,{river_id_int},return_period_2_years_daily_m3_per_s"
+                                        f"sample_loc,{river_id_int},bankfull_daily_m3_per_s"
                                     ),
                                     "frequency": {
                                         "every": "year",
@@ -1226,7 +1226,7 @@ class Reporter:
                                     "varname": "var.rivers",
                                     "type": "geodataframe",
                                     "function": (
-                                        f"sample_loc,{river_ID_int},return_period_2_years_daily_m3_per_s"
+                                        f"sample_loc,{river_ID_int},bankfull_daily_m3_per_s"
                                     ),
                                     "frequency": {
                                         "every": "year",

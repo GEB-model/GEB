@@ -171,6 +171,7 @@ def distribute_well_abstraction_m3_per_layer(
     layer_boundary_elevation: TwoDArrayFloat,
     heads: TwoDArrayFloat,
     specific_yield: TwoDArrayFloat,
+    specific_storage: TwoDArrayFloat,
     area: ArrayFloat,
     min_remaining_layer_storage_m: float = 0.0,
 ) -> TwoDArrayFloat64:
@@ -178,12 +179,16 @@ def distribute_well_abstraction_m3_per_layer(
 
     Abstraction is done from the top layer to the bottom layer.
     If the layer is dry, the next layer is considered until the well rate is fully distributed.
+    The storage of a layer is the same as in get_groundwater_storage_m, which limits the
+    abstraction: drainable storage, plus the elastic storage of a confined layer (head
+    above the layer top).
 
     Args:
         well_rate: The well rate, in m3/step. Negative values indicate abstraction.
         layer_boundary_elevation: Elevation of the layer boundaries, in m.
         heads: The heads of the model grid, in m.
         specific_yield: The specific yield of the model grid (-).
+        specific_storage: The specific storage of the model grid (1/m).
         area: The area of each cell, in m2.
         min_remaining_layer_storage_m: The minimum remaining layer storage in m.
             More storage cannot be abstracted with wells.
@@ -201,26 +206,31 @@ def distribute_well_abstraction_m3_per_layer(
             layer_top = layer_boundary_elevation[layer_ix, cell_ix]
             layer_bottom = layer_boundary_elevation[layer_ix + 1, cell_ix]
 
-            groundwater_layer_top = min(layer_head, layer_top)
-            if groundwater_layer_top - min_remaining_layer_storage_m > layer_bottom:
-                layer_specific_yield = specific_yield[layer_ix, cell_ix]
+            layer_specific_yield = specific_yield[layer_ix, cell_ix]
+            layer_thickness = layer_top - layer_bottom
+            if layer_head >= layer_top:
                 layer_storage = (
-                    (
-                        groundwater_layer_top
-                        - layer_bottom
-                        - min_remaining_layer_storage_m
-                    )
+                    max(layer_thickness - min_remaining_layer_storage_m, 0.0)
+                    * layer_specific_yield
+                    + specific_storage[layer_ix, cell_ix]
+                    * layer_thickness
+                    * (layer_head - layer_top)
+                ) * layer_area
+            elif layer_head - min_remaining_layer_storage_m > layer_bottom:
+                layer_storage = (
+                    (layer_head - layer_bottom - min_remaining_layer_storage_m)
                     * layer_specific_yield
                     * layer_area
                 )
+            else:
+                continue
 
-                well_rate_per_layer[layer_ix, cell_ix] = -min(
-                    layer_storage, -remaining_well_rate
-                )
-
-                remaining_well_rate -= well_rate_per_layer[layer_ix, cell_ix]
-                if remaining_well_rate == 0:
-                    break
+            well_rate_per_layer[layer_ix, cell_ix] = -min(
+                layer_storage, -remaining_well_rate
+            )
+            remaining_well_rate -= well_rate_per_layer[layer_ix, cell_ix]
+            if remaining_well_rate == 0:
+                break
 
         assert remaining_well_rate > -1e-10, (
             "Well rate could not be distributed, layers are too dry"
@@ -1244,6 +1254,7 @@ class ModFlowSimulation:
             self.layer_boundary_elevation,
             self.heads,
             self.specific_yield,
+            self.specific_storage,
             self.area,
             min_remaining_layer_storage_m=np.float64(
                 self.min_remaining_layer_storage_m

@@ -221,7 +221,7 @@ def plot_water_balance(
     yearly_totals_df_m3_per_year.to_csv(folder / "water_balance_yearly.csv")
     self.model.logger.info("Water balance yearly values saved.")
 
-    years: pd.Index = yearly_totals_df_m3_per_year.index.year  # ty:ignore[unresolved-attribute]
+    years: pd.Index = yearly_totals_df_m3_per_year.index.year  # ty:ignore[missing-attribute]
     n_years: int = len(years)
 
     bar_chart_fig, bar_chart_axes = plt.subplots(

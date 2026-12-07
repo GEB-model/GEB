@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from llvmlite import binding
 from numba import config, njit, prange, threading_layer
 
+from geb.numba_config import NUMBA_CACHE
 from geb.workflows.io import fetch_and_save
 
 # set environment variable for GEB package directory
@@ -157,15 +158,15 @@ def load_numba_threading_layer() -> None:
     binding.load_library_permanently(str(tbb_library))
 
     # set threading layer
-    config.THREADING_LAYER = "tbb"  # ty:ignore[unresolved-attribute]
+    config.THREADING_LAYER = "tbb"  # ty:ignore[missing-attribute]
 
     # test import
-    from numba.np.ufunc import tbbpool  # noqa: F401 # ty: ignore[unresolved-import]
+    from numba.np.ufunc import tbbpool  # noqa: F401 # ty: ignore[missing-module-member]
     from numba.np.ufunc.parallel import _check_tbb_version_compatible
 
     _check_tbb_version_compatible()
 
-    @njit(parallel=True)
+    @njit(parallel=True, cache=NUMBA_CACHE)
     def test_threading_layer() -> npt.NDArray[np.int32]:
         array = np.zeros(10, dtype=np.int32)
         """Test function to check if TBB is loaded correctly."""
@@ -187,7 +188,7 @@ if __debug__:
     # of an array in a Numba-compiled function will return invalid values or lead
     # to an access violation error (it’s reading from invalid memory locations).
     # Setting BOUNDSCHECK to 1 will enable bounds checking for all array accesses
-    numba.config.BOUNDSCHECK = 1  # ty:ignore[unresolved-attribute]
+    numba.config.BOUNDSCHECK = 1  # ty:ignore[missing-attribute]
 
 os.environ["NUMBA_ENABLE_AVX"] = "0"  # Enable AVX instructions
 # os.environ["NUMBA_PARALLEL_DIAGNOSTICS"] = "4"

@@ -16,14 +16,14 @@ import numpy.typing as npt
 import pandas as pd
 
 try:
-    from pgmpy.estimators import (  # ty:ignore[unresolved-import]
+    from pgmpy.estimators import (  # ty:ignore[import-not-found]
         BayesianEstimator,
         HillClimbSearch,
         K2Score,
     )
-    from pgmpy.factors.discrete import State  # ty:ignore[unresolved-import]
-    from pgmpy.models import BayesianNetwork  # ty:ignore[unresolved-import]
-    from pgmpy.sampling import BayesianModelSampling  # ty:ignore[unresolved-import]
+    from pgmpy.factors.discrete import State  # ty:ignore[import-not-found]
+    from pgmpy.models import BayesianNetwork  # ty:ignore[import-not-found]
+    from pgmpy.sampling import BayesianModelSampling  # ty:ignore[import-not-found]
 
 except ImportError as e:
     raise ImportError(

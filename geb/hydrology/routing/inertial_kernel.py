@@ -15,6 +15,7 @@ from geb.geb_types import (
     ArrayInt32,
     TwoDArrayFloat32,
 )
+from geb.numba_config import NUMBA_CACHE
 
 from .geometry import (
     GEOM_CFL_CONSTANT,
@@ -144,7 +145,7 @@ class SubstepBuffers(NamedTuple):
     )
 
 
-@njit(fastmath=True, parallel=True)
+@njit(parallel=True, cache=NUMBA_CACHE)
 def _gather_inputs(
     sorted_idxs: ArrayInt32,
     q_in: ArrayFloat32,
@@ -186,7 +187,7 @@ def _gather_inputs(
         trans_out[i] = trans_in[idx]
 
 
-@njit(fastmath=True, parallel=True)
+@njit(parallel=True, cache=NUMBA_CACHE)
 def _scatter_outputs(
     sorted_idxs: ArrayInt32,
     q_perm: ArrayFloat32,
@@ -228,7 +229,7 @@ def _scatter_outputs(
         storage_out[idx] = storage_perm[i]
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def _compute_reach_stage_and_cfl_depth(
     reach_idx: int,
     volume_m3: np.float32,
@@ -247,7 +248,9 @@ def _compute_reach_stage_and_cfl_depth(
         reach_idx: Reach index within local inertial domain.
         volume_m3: Reach storage volume (m³).
         geom_inbank: Compact 2D in-bank reach geometry array (meters, dimensionless).
-        geom_floodplain_areas: Precomputed cumulative cross-sectional areas at 10 fixed profile depth levels (m²).
+        geom_floodplain_areas: Storage areas at the 10 profile depth levels (m²): the
+            integral of the top widths plus the dead storage of depressions behind sills
+            (not the flow areas, geom_floodplain_flow_areas).
         geom_floodplain_widths: Precomputed total top widths at 10 fixed profile depth levels (meters).
 
     Returns:
@@ -332,7 +335,7 @@ def _compute_reach_stage_and_cfl_depth(
         return stage, h_vol
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def _compute_reach_stage_from_vol(
     reach_idx: int,
     volume_m3: np.float32,
@@ -346,7 +349,9 @@ def _compute_reach_stage_from_vol(
         reach_idx: Reach index within local inertial domain.
         volume_m3: Reach storage volume (m³).
         geom_inbank: Compact 2D in-bank reach geometry array (meters, dimensionless).
-        geom_floodplain_areas: Precomputed cumulative cross-sectional areas at 10 fixed profile depth levels (m²).
+        geom_floodplain_areas: Storage areas at the 10 profile depth levels (m²): the
+            integral of the top widths plus the dead storage of depressions behind sills
+            (not the flow areas, geom_floodplain_flow_areas).
         geom_floodplain_widths: Precomputed total top widths at 10 fixed profile depth levels (meters).
 
     Returns:
@@ -362,7 +367,7 @@ def _compute_reach_stage_from_vol(
     return stage
 
 
-@njit(fastmath=True)
+@njit(cache=NUMBA_CACHE)
 def _compute_stage_from_storage_inertial(
     n_inertial: int,
     river_storage_m3_inertial: ArrayFloat64,
@@ -378,7 +383,9 @@ def _compute_stage_from_storage_inertial(
         river_storage_m3_inertial: Storage volume array for inertial reaches (m³).
         geom_inbank: Precomputed in-bank geometry lookup table.
         stage_buf: Target stage buffer storing reach water surface elevations (meters).
-        geom_floodplain_areas: Precomputed cumulative cross-sectional areas at 10 fixed profile depth levels (m²).
+        geom_floodplain_areas: Storage areas at the 10 profile depth levels (m²): the
+            integral of the top widths plus the dead storage of depressions behind sills
+            (not the flow areas, geom_floodplain_flow_areas).
         geom_floodplain_widths: Precomputed total top widths at 10 fixed profile depth levels (meters).
     """
     for reach_idx in prange(n_inertial):
@@ -394,7 +401,7 @@ def _compute_stage_from_storage_inertial(
         )
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def _compute_reach_cfl_depths(
     reach_idx: int,
     total_flow_rate: np.float32,
@@ -414,7 +421,9 @@ def _compute_reach_cfl_depths(
         geom_inbank: In-bank geometry lookup array.
         geom_cfl: CFL parameter matrix.
         gravity_acceleration: Gravitational acceleration (m/s²).
-        geom_floodplain_areas: Precomputed cumulative cross-sectional areas at 10 fixed profile depth levels (m²).
+        geom_floodplain_areas: Storage areas at the 10 profile depth levels (m²): the
+            integral of the top widths plus the dead storage of depressions behind sills
+            (not the flow areas, geom_floodplain_flow_areas).
         geom_floodplain_widths: Precomputed total top widths at 10 fixed profile depth levels (meters).
 
     Returns:
@@ -460,7 +469,7 @@ def _compute_reach_cfl_depths(
     return h_vol, h_flow, h_gov, celerity
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def _evaluate_reach_cfl_dt_from_depth(
     reach_idx: int,
     total_flow_rate: np.float32,
@@ -523,7 +532,7 @@ def _evaluate_reach_cfl_dt_from_depth(
     return min(dt_cfl, dt_f32)
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def _evaluate_reach_cfl_dt(
     reach_idx: int,
     total_flow_rate: np.float32,
@@ -548,7 +557,9 @@ def _evaluate_reach_cfl_dt(
         geom_inbank: Compact in-bank geometry table.
         geom_cfl: Precomputed CFL stability parameters table.
         dt_f32: Routing macro-timestep duration (seconds).
-        geom_floodplain_areas: Precomputed cumulative cross-sectional areas at 10 fixed profile depth levels (m²).
+        geom_floodplain_areas: Storage areas at the 10 profile depth levels (m²): the
+            integral of the top widths plus the dead storage of depressions behind sills
+            (not the flow areas, geom_floodplain_flow_areas).
         geom_floodplain_widths: Precomputed total top widths at 10 fixed profile depth levels (meters).
 
     Returns:
@@ -803,7 +814,7 @@ _compute_inertial_substeps_cfl_parallel = njit(parallel=True)(
 compute_inertial_substeps_cfl = _compute_inertial_substeps_cfl_parallel
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def _update_waterbodies_substep(
     n_inertial: int,
     substep_fraction_f64: float,
@@ -882,7 +893,7 @@ def _update_waterbodies_substep(
                     wb.outflow_m3[wb_id_node] += np.float32(release)
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def _solve_momentum_loop(
     n_inertial: int,
     substep_discharge_m3_s: ArrayFloat32,
@@ -918,7 +929,8 @@ def _solve_momentum_loop(
     inertial_up_indices = topo.inertial_up_indices
 
     geom_inbank = geom.geom_inbank
-    geom_floodplain_areas = geom.geom_floodplain_areas
+    # flow section: the width profile without the dead storage
+    geom_floodplain_flow_areas = geom.geom_floodplain_flow_areas
     geom_floodplain_widths = geom.geom_floodplain_widths
     pit_slope_inertial = geom.pit_slope_inertial
 
@@ -1019,7 +1031,7 @@ def _solve_momentum_loop(
             curr_discharge=substep_discharge_m3_s[reach_idx],
             min_wet_depth_m=min_wet_depth_m,
             geom_inbank=geom_inbank,
-            geom_floodplain_areas=geom_floodplain_areas,
+            geom_floodplain_areas=geom_floodplain_flow_areas,
             geom_floodplain_widths=geom_floodplain_widths,
             g_dt_substep=g_dt_substep,
             sqrt_gravity=sqrt_gravity,
@@ -1030,7 +1042,7 @@ def _solve_momentum_loop(
         substep_discharge_m3_s[reach_idx] = discharge
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def _apply_reverse_flow_limits(
     n_inertial: int,
     substep_discharge_m3_s: ArrayFloat32,
@@ -1094,10 +1106,81 @@ def _apply_reverse_flow_limits(
                     substep_discharge_m3_s[reach_idx] = np.float32(0.0)
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
+def _reach_room_for_stage_rise_m3(
+    reach_idx: int,
+    depth_m: np.float32,
+    delta_z_m: np.float32,
+    geom_inbank: TwoDArrayFloat32,
+    geom_floodplain_areas: TwoDArrayFloat32,
+    geom_floodplain_widths: TwoDArrayFloat32,
+) -> np.float32:
+    """Volume that raises the water of a reach by delta_z_m from depth_m.
+
+    Above the levee crest (the bank top without levees) the volume is the change of the
+    floodplain storage areas, which include the dead storage of depressions behind
+    sills: L (A_s(d + dz) - A_s(d)), with d the depth above the bank top. Below it, and
+    as a lower bound, the top width times the rise.
+
+    Args:
+        reach_idx: Reach index within local inertial domain.
+        depth_m: Water depth above the channel bed (m).
+        delta_z_m: Rise of the water level (m), non-negative.
+        geom_inbank: Compact 2D in-bank reach geometry table.
+        geom_floodplain_areas: Storage areas (with dead storage) at the 10 depth levels (m²).
+        geom_floodplain_widths: Total top widths at the 10 depth levels (meters).
+
+    Returns:
+        Volume (m³).
+    """
+    bankfull_depth: np.float32 = geom_inbank[reach_idx, GEOM_IN_BANKFULL_DEPTH]
+    levee_depth: np.float32 = geom_inbank[reach_idx, GEOM_IN_LEVEE_DEPTH]
+    bf_width: np.float32 = geom_inbank[reach_idx, GEOM_IN_RIVER_WIDTH]
+    side_slope: np.float32 = geom_inbank[
+        reach_idx, GEOM_IN_FLOODPLAIN_SIDE_SLOPE_M_PER_M
+    ]
+    reach_length: np.float32 = (
+        np.float32(1.0) / geom_inbank[reach_idx, GEOM_IN_INVERSE_LENGTH]
+    )
+    top_width: np.float32 = max(
+        compute_top_width_from_depth(
+            water_depth_m=depth_m,
+            bankfull_depth_m=bankfull_depth,
+            bankfull_width_m=bf_width,
+            shape_exponent=geom_inbank[reach_idx, GEOM_IN_SHAPE_EXPONENT],
+            floodplain_widths=geom_floodplain_widths[reach_idx],
+            side_slope_z=side_slope,
+            levee_depth_m=levee_depth,
+        ),
+        bf_width * np.float32(0.1),
+    )
+    room_m3: np.float32 = top_width * reach_length * delta_z_m
+    if depth_m > levee_depth and bankfull_depth > np.float32(0.0):
+        storage_room_m3: np.float32 = reach_length * (
+            compute_overbank_area_from_depth(
+                overbank_depth_m=depth_m + delta_z_m - bankfull_depth,
+                bankfull_width_m=bf_width,
+                floodplain_areas=geom_floodplain_areas[reach_idx],
+                floodplain_widths=geom_floodplain_widths[reach_idx],
+                side_slope_z=side_slope,
+            )
+            - compute_overbank_area_from_depth(
+                overbank_depth_m=depth_m - bankfull_depth,
+                bankfull_width_m=bf_width,
+                floodplain_areas=geom_floodplain_areas[reach_idx],
+                floodplain_widths=geom_floodplain_widths[reach_idx],
+                side_slope_z=side_slope,
+            )
+        )
+        room_m3 = max(room_m3, storage_room_m3)
+    return room_m3
+
+
+@njit(inline="always", cache=NUMBA_CACHE)
 def _apply_confluence_inflow_limits(
     substep_discharge_m3_s: ArrayFloat32,
     geom_inbank: TwoDArrayFloat32,
+    geom_floodplain_areas: TwoDArrayFloat32,
     geom_floodplain_widths: TwoDArrayFloat32,
     topo: InertialTopology,
     buffers: SubstepBuffers,
@@ -1118,6 +1201,8 @@ def _apply_confluence_inflow_limits(
     Args:
         substep_discharge_m3_s: Primary reach discharge array updated in-place (m³/s).
         geom_inbank: Compact 2D in-bank reach geometry table.
+        geom_floodplain_areas: Storage areas (with the dead storage of depressions
+            behind sills) at the 10 profile depth levels (m²).
         geom_floodplain_widths: Precomputed total top widths at 10 fixed profile depth levels (meters).
         topo: Network connectivity and topological ordering structure.
         buffers: Pre-allocated workspace scratch buffers.
@@ -1167,36 +1252,19 @@ def _apply_confluence_inflow_limits(
         stage_c: np.float32 = buffers.stage_buf[reach_idx]
         bed_c: np.float32 = geom_inbank[reach_idx, GEOM_IN_BED_ELEVATION]
         depth_c: np.float32 = max(stage_c - bed_c, np.float32(0.0))
-        bankfull_depth_c: np.float32 = geom_inbank[reach_idx, GEOM_IN_BANKFULL_DEPTH]
 
         # Confluence absorption capacity is bounded by approaching upstream water stage.
         # Water cannot flow into the confluence reach to raise its stage above the feeding tributaries.
         delta_z_max: np.float32 = max(max_up_stage - stage_c, np.float32(0.0))
 
-        inv_length_c: np.float32 = geom_inbank[reach_idx, GEOM_IN_INVERSE_LENGTH]
-        reach_length_c: np.float32 = np.float32(1.0) / inv_length_c
-        bf_width_c: np.float32 = geom_inbank[reach_idx, GEOM_IN_RIVER_WIDTH]
-        fp_slope_c: np.float32 = geom_inbank[
-            reach_idx, GEOM_IN_FLOODPLAIN_SIDE_SLOPE_M_PER_M
-        ]
-
-        shape_exp_c: np.float32 = geom_inbank[reach_idx, GEOM_IN_SHAPE_EXPONENT]
-        levee_depth_c: np.float32 = geom_inbank[reach_idx, GEOM_IN_LEVEE_DEPTH]
-        top_width_c: np.float32 = max(
-            compute_top_width_from_depth(
-                water_depth_m=depth_c,
-                bankfull_depth_m=bankfull_depth_c,
-                bankfull_width_m=bf_width_c,
-                shape_exponent=shape_exp_c,
-                floodplain_widths=geom_floodplain_widths[reach_idx],
-                side_slope_z=fp_slope_c,
-                levee_depth_m=levee_depth_c,
-            ),
-            bf_width_c * np.float32(0.1),
+        delta_v_cap: np.float32 = _reach_room_for_stage_rise_m3(
+            reach_idx=reach_idx,
+            depth_m=depth_c,
+            delta_z_m=delta_z_max,
+            geom_inbank=geom_inbank,
+            geom_floodplain_areas=geom_floodplain_areas,
+            geom_floodplain_widths=geom_floodplain_widths,
         )
-
-        surface_area_c: np.float32 = top_width_c * reach_length_c
-        delta_v_cap: np.float32 = surface_area_c * delta_z_max
 
         q_out_c: np.float32 = substep_discharge_m3_s[reach_idx]
         outflow_vol_c: np.float32 = (
@@ -1227,7 +1295,7 @@ def _apply_confluence_inflow_limits(
                     substep_discharge_m3_s[u_k_single_idx] = q_cand_s * scale
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def _route_inertial_retention(
     substep_discharge_m3_s: ArrayFloat32,
     previous_discharge_m3_s_inertial: ArrayFloat32,
@@ -1317,7 +1385,7 @@ def _route_inertial_retention(
             river_storage_m3_inertial[reach_idx] += float(released_vol - diverted_vol)
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def _update_continuity_and_cfl(
     n_inertial: int,
     substep_discharge_m3_s: ArrayFloat32,
@@ -1532,7 +1600,7 @@ def _update_continuity_and_cfl(
     return min_dt_next
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def _accumulate_downstream_waterbody_inflows(
     substep_discharge_m3_s: ArrayFloat32,
     wb: WaterbodyCoupling,
@@ -1709,6 +1777,7 @@ def _run_inertial_substeps(
         _apply_confluence_inflow_limits(
             substep_discharge_m3_s=substep_discharge_m3_s,
             geom_inbank=geom.geom_inbank,
+            geom_floodplain_areas=geom.geom_floodplain_areas,
             geom_floodplain_widths=geom.geom_floodplain_widths,
             topo=topo,
             buffers=buffers,

@@ -154,7 +154,7 @@ def downscale_flood_depth(
             Flood depth (m, NaN where not flooded), or None if nothing is flooded.
         """
         row_start, row_end, col_start, col_end = block
-        window = Window(col_start, row_start, col_end - col_start, row_end - row_start)
+        window = Window.from_slices((row_start, row_end), (col_start, col_end))
         elevation: np.ndarray = (
             elevation_source().read(1, window=window).astype(np.float32)
         )

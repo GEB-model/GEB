@@ -186,6 +186,44 @@ def assign_elevation_zones(
     return zones, zone_height, zone_fraction
 
 
+# Fractions of the land of a grid cell (%) at which its subgrid elevation is stored, for
+# the part of the cell where the water table reaches the surface (the active drainage
+# network of the groundwater).
+LAND_ELEVATION_PERCENTILES: tuple[float, ...] = tuple(
+    float(p) for p in range(0, 101, 10)
+)
+
+
+def get_cell_elevation_percentiles_m(
+    subgrid_elevation_m: np.ndarray, subgrid_factor: int
+) -> np.ndarray:
+    """Hypsometry of each grid cell: its subgrid elevation at fractions of its land.
+
+    Args:
+        subgrid_elevation_m: Subgrid elevation (rows, cols), NaN outside the model (m).
+        subgrid_factor: Number of subgrid pixels per grid cell along each axis.
+
+    Returns:
+        Elevation at the fractions LAND_ELEVATION_PERCENTILES of the land of each cell,
+        shape (number of fractions, grid rows, grid cols), NaN where a cell has no land
+        (m).
+    """
+    rows: int = subgrid_elevation_m.shape[0] // subgrid_factor
+    columns: int = subgrid_elevation_m.shape[1] // subgrid_factor
+    blocks: np.ndarray = (
+        subgrid_elevation_m[: rows * subgrid_factor, : columns * subgrid_factor]
+        .reshape(rows, subgrid_factor, columns, subgrid_factor)
+        .transpose(0, 2, 1, 3)
+        .reshape(rows, columns, subgrid_factor * subgrid_factor)
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="All-NaN slice")
+        percentiles: np.ndarray = np.nanpercentile(
+            blocks, LAND_ELEVATION_PERCENTILES, axis=2
+        )
+    return percentiles.astype(np.float32)
+
+
 class LandSurface(BuildModelBase):
     """Implements land surface submodel, responsible for land surface characteristics and processes."""
 
@@ -892,6 +930,11 @@ class LandSurface(BuildModelBase):
         # Pixels outside the model domain get NaN; small negative heights from the
         # depression filling are set to 0 (the pixel lies at stream level).
         height = np.where(outside | (height == nodata), np.nan, np.maximum(height, 0.0))
+        height_da: xr.DataArray = self.full_like(
+            elevation_da, fill_value=np.nan, nodata=np.nan, dtype=np.float32
+        )
+        height_da.data = height.astype(np.float32)
+        self.set_subgrid(height_da, name="landsurface/height_above_stream_m")
 
         open_water: np.ndarray = (
             self.subgrid["landsurface/land_use_classes"].values == OPEN_WATER
@@ -902,7 +945,7 @@ class LandSurface(BuildModelBase):
             grid_mask.shape[1] * self.subgrid_factor,
         )
 
-        zones, zone_height, zone_fraction = assign_elevation_zones(
+        zones, _, zone_fraction = assign_elevation_zones(
             height,
             open_water,
             self.subgrid_factor,
@@ -920,10 +963,7 @@ class LandSurface(BuildModelBase):
         zones_da.data = zones
         self.set_subgrid(zones_da, name="landsurface/elevation_zones")
 
-        for values, name in (
-            (zone_height, "landsurface/elevation_zone_height_above_stream_m"),
-            (zone_fraction, "landsurface/elevation_zone_fraction"),
-        ):
+        for values, name in ((zone_fraction, "landsurface/elevation_zone_fraction"),):
             zone_da = xr.DataArray(
                 values,
                 dims=("zone", "y", "x"),
@@ -935,6 +975,23 @@ class LandSurface(BuildModelBase):
             )
             zone_da.attrs["_FillValue"] = np.nan
             self.set_grid(zone_da, name=name)
+
+        # Hypsometry of every cell, for the part of the cell where the water table
+        # reaches the surface (the active drainage network of the groundwater)
+        land_elevation: np.ndarray = np.where(outside, np.nan, elevation).astype(
+            np.float32
+        )
+        percentiles_da = xr.DataArray(
+            get_cell_elevation_percentiles_m(land_elevation, self.subgrid_factor),
+            dims=("percentile", "y", "x"),
+            coords={
+                "percentile": np.array(LAND_ELEVATION_PERCENTILES, dtype=np.float32),
+                "y": grid_mask.y,
+                "x": grid_mask.x,
+            },
+        )
+        percentiles_da.attrs["_FillValue"] = np.nan
+        self.set_grid(percentiles_da, name="landsurface/elevation_percentiles_m")
 
     @build_method(depends_on=[], required=True)
     def setup_vegetation(

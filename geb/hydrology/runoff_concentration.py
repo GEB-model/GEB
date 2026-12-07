@@ -12,6 +12,7 @@ from geb.geb_types import (
 )
 from geb.hydrology.landcovers import GRASSLAND_LIKE
 from geb.module import Module
+from geb.numba_config import NUMBA_CACHE
 from geb.workflows import balance_check
 
 if TYPE_CHECKING:
@@ -83,7 +84,7 @@ def triangular_weights(peak_hour: float, lag_time_hours: int) -> ArrayFloat32:
     return weights
 
 
-@njit(fastmath=True, parallel=True)
+@njit(parallel=True, cache=NUMBA_CACHE)
 def compute_slope_dependent_triangular_weights(
     hillslope_length_m: ArrayFloat32,
     slope_m_per_m: ArrayFloat32,
@@ -183,7 +184,7 @@ def compute_slope_dependent_triangular_weights(
     return weights
 
 
-@njit(fastmath=True, parallel=True)
+@njit(parallel=True, cache=NUMBA_CACHE)
 def apply_triangular(
     hourly_inflow_m: TwoDArrayFloat,
     weights: TwoDArrayFloat,

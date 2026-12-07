@@ -66,6 +66,7 @@ def get_channel_bed_elevation(
     bank_elevation_m: ArrayFloat32,
     bankfull_depth_m: ArrayFloat32,
     is_channel: ArrayBool,
+    is_waterbody: ArrayBool,
     downstream_idx: ArrayInt32,
     upstream_to_downstream: ArrayInt32,
 ) -> ArrayFloat32:
@@ -78,12 +79,14 @@ def get_channel_bed_elevation(
     level reaches the DEM river surface at bankfull discharge. Cells without a channel
     (kinematic cells, waterbodies) keep the bank elevation. Where the bankfull depth grows
     less downstream than the bank drops, the bed is lowered to stay non-increasing
-    downstream.
+    downstream of channels and waterbodies. Streams without a channel (kinematic cells)
+    only pass their flow into the river and do not lower its bed.
 
     Args:
         bank_elevation_m: Bank (bankfull water level) elevation per cell (m).
         bankfull_depth_m: Bankfull depth per cell (m).
         is_channel: Whether a cell has a local inertial river channel.
+        is_waterbody: Whether a cell is part of a lake or reservoir.
         downstream_idx: Downstream cell per cell (-1 for pits).
         upstream_to_downstream: Cells ordered from upstream to downstream.
 
@@ -97,12 +100,17 @@ def get_channel_bed_elevation(
     for j in range(upstream_to_downstream.size):
         cell = upstream_to_downstream[j]
         ds = downstream_idx[cell]
-        if ds >= 0 and is_channel[ds] and bed[ds] > bed[cell]:
+        if (
+            ds >= 0
+            and is_channel[ds]
+            and (is_channel[cell] or is_waterbody[cell])
+            and bed[ds] > bed[cell]
+        ):
             bed[ds] = bed[cell]
     return bed
 
 
-@njit(fastmath=True, parallel=True)
+@njit(parallel=True, cache=NUMBA_CACHE)
 def _scatter_water_stage(
     sorted_idxs: ArrayInt32,
     n_kinematic: int,
@@ -143,7 +151,7 @@ def _scatter_water_stage(
                 stage_out[node] = bed_elevation[node]
 
 
-@njit(fastmath=True)
+@njit(cache=NUMBA_CACHE)
 def _sum_indexed_discharge(discharge: ArrayFloat32, indices: ArrayInt32) -> np.float32:
     """Sums discharge values at specific indices in-place without array slicing allocations.
 
@@ -269,6 +277,7 @@ class LocalInertial:
         levee_depth_m: ArrayFloat32,
         floodplain_side_slope_m_per_m: ArrayFloat32,
         floodplain_profile_widths_m: TwoDArrayFloat32,
+        floodplain_dead_storage_areas_m2: TwoDArrayFloat32,
         waterbody_lake_area: ArrayFloat32,
         waterbody_lake_factor: ArrayFloat32,
         waterbody_outflow_height: ArrayFloat32,
@@ -310,7 +319,11 @@ class LocalInertial:
                 bankfull depth where there are no levees.
             floodplain_side_slope_m_per_m: Valley side-slope ratio z (m/m horizontal:vertical).
             waterbody_lake_area: Surface area of each waterbody (m²).
-            floodplain_profile_widths_m: 10-point cross-sectional top widths at fixed depth levels (meters).
+            floodplain_profile_widths_m: 10-point cross-sectional top widths at fixed depth levels (meters):
+                top width and floodplain flow section.
+            floodplain_dead_storage_areas_m2: Cumulative dead storage of depressions behind
+                sills at the 10 depth levels (m² of cross-section), added to the storage
+                of the width profile for volume and stage.
             waterbody_lake_factor: Rating curve multiplier factor for lake outflow calculation.
             waterbody_outflow_height: Sill/outflow height above channel bed for each waterbody (meters).
             waterbody_outflow_bed_elev: Channel bed elevation at each waterbody outlet (meters).
@@ -421,13 +434,17 @@ class LocalInertial:
             bank_elevation_m=self.bank_elevation,
             bankfull_depth_m=self.bankfull_depth.astype(np.float32),
             is_channel=self._is_channel,
+            is_waterbody=self.waterbody_ids != -1,
             downstream_idx=ds_node_orig.astype(np.int32),
             upstream_to_downstream=self.idxs_up_to_downstream.astype(np.int32),
         )
 
         has_ds: ArrayBool = ds_node_orig != -1
+        # Channels do not rise downstream; streams without a channel only pass their
+        # flow into the river (see get_channel_bed_elevation).
         is_routed_river_reach: ArrayBool = (
             has_ds
+            & self._is_channel
             & (self.waterbody_ids == -1)
             & (self.waterbody_ids[ds_node_orig] == -1)
         )
@@ -540,6 +557,16 @@ class LocalInertial:
         )
         self._floodplain_profile_widths_inertial: TwoDArrayFloat32 = (
             floodplain_profile_widths_m[
+                sorted_idxs[inertial_start:inertial_end]
+            ].astype(np.float32)
+        )
+        if floodplain_dead_storage_areas_m2.shape != floodplain_profile_widths_m.shape:
+            raise ValueError(
+                "floodplain_dead_storage_areas_m2 must have the shape of "
+                "floodplain_profile_widths_m."
+            )
+        self._floodplain_dead_storage_inertial: TwoDArrayFloat32 = (
+            floodplain_dead_storage_areas_m2[
                 sorted_idxs[inertial_start:inertial_end]
             ].astype(np.float32)
         )
@@ -890,6 +917,7 @@ class LocalInertial:
             bed_elevation=self._bed_elevation_inertial,
             floodplain_side_slope_m_per_m=self._floodplain_side_slope_inertial_m_per_m,
             floodplain_profile_widths=self._floodplain_profile_widths_inertial,
+            floodplain_dead_storage_areas=self._floodplain_dead_storage_inertial,
             ds_bed_elevation=self._topology.ds_bed_elevation,
             interface_bed_elevation_max=self._routing_topology.interface_bed_elev_max,
             manning_n_sq=self._manning_n_sq_inertial,
@@ -938,6 +966,7 @@ class LocalInertial:
             bank_elevation_m=self.bank_elevation,
             bankfull_depth_m=self.bankfull_depth.astype(np.float32),
             is_channel=self._is_channel,
+            is_waterbody=self.waterbody_ids != -1,
             downstream_idx=self._ds_node_orig.astype(np.int32),
             upstream_to_downstream=self.idxs_up_to_downstream.astype(np.int32),
         )

@@ -7,6 +7,8 @@ from geb.hydrology.landsurface.water import (
     get_green_ampt_params,
 )
 
+from .test_water import field_capacity_m
+
 
 def test_calculate_effective_wetting_front_suction_values() -> None:
     """Test effective wetting front suction against analytical solutions for standard soils."""
@@ -280,12 +282,14 @@ def test_infiltration_wetting_front_decay_during_hiatus() -> None:
         deficit_out,
         active_idx,
         _,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         seed=np.int64(123),
         ws=ws,
         wres=wres,
+        wfc=field_capacity_m(ws, wres, ksat, lamb),
         saturated_hydraulic_conductivity_m_per_s=ksat,
-        groundwater_toplayer_conductivity_m_per_s=np.float32(1e-6),
+        substrate_conductivity_m_per_s=np.float32(1e-6),
         land_use_type=np.int32(1),
         w=w,
         topwater_m=np.float32(0.0),  # No topwater / rain hiatus!
@@ -306,6 +310,12 @@ def test_infiltration_wetting_front_decay_during_hiatus() -> None:
         dunne_effective_saturation=np.float32(0.0),
         surface_crust_factor=np.float32(0.2),
         macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     # Infiltration and runoff must be 0

@@ -724,7 +724,7 @@ def save_outflow_discharge_plots(
         plt.show()
         plt.close(yearly_figure)
 
-        outflow_series.index.freq = outflow_series.index.inferred_freq  # ty:ignore[unresolved-attribute]
+        outflow_series.index.freq = outflow_series.index.inferred_freq  # ty:ignore[missing-attribute]
 
         return_period_model: ReturnPeriodModel = ReturnPeriodModel(
             series=outflow_series,
@@ -1119,7 +1119,7 @@ def _draw_score_maps(
                     s,
                     e,
                     n,
-                    source=ctx.providers.Esri.WorldImagery,  # ty:ignore[unresolved-attribute]
+                    source=ctx.providers.Esri.WorldImagery,  # ty:ignore[missing-attribute]
                     use_cache=True,
                 )
                 basemap_cache = (fetched_img, fetched_ext)
