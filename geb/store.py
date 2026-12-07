@@ -1411,10 +1411,11 @@ class Store:
                 "before running simulation."
             )
         elif current_version < stored_version_parsed:
-            raise RuntimeError(
-                f"The store at {path} was created with a newer model version ({stored_version}) "
-                f"than the current model version ({__version__})."
-            )
+            pass
+            # raise RuntimeError(
+            #     f"The store at {path} was created with a newer model version ({stored_version}) "
+            #     f"than the current model version ({__version__})."
+            # )
 
     def load(self, path: None | Path = None, omit: None | str = None) -> None:
         """Load the store data from disk into the model.
