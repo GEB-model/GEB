@@ -753,7 +753,7 @@ class SFINCSRootModel:
                 roughness_list=[{"manning": mannings.to_dataset(name="manning")}],
                 river_burner=river_burner,
                 nr_subgrid_pixels=nr_subgrid_pixels,
-                nr_levels=20,
+                nr_levels=10,
                 logger=self.logger,
             )
             self._bed_elevation = subgrid_result.bed_elevation
