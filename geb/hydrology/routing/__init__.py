@@ -1049,17 +1049,33 @@ class Routing(Module):
 
         # Cap protection standard to 100 years to match maximum estimated levee return period
         protection_standards = protection_standards.clip(upper=100.0)
-
         represented: pd.Index = rivers.index[rivers["represented_in_grid"]]
         represented_standards: pd.Series = protection_standards.reindex(represented)
         missing_comids: pd.Index = represented[represented_standards.isna().values]
+        ## fill missing flood protection standards with the flood protection standard of the nearest upstream reach that is represented in the grid
+        for comid in missing_comids:
+            upstream_reaches: pd.Series = rivers.loc[
+                rivers["downstream_ID"] == comid, "represented_in_grid"
+            ]
+            upstream_reaches = upstream_reaches[upstream_reaches].index
+            if len(upstream_reaches) > 0:
+                nearest_upstream_comid: int = upstream_reaches[0]
+                protection_standards.at[comid] = protection_standards.at[
+                    nearest_upstream_comid
+                ]
         if len(missing_comids) > 0:
-            raise ValueError(
+            self.model.logger.warning(
                 f"{len(missing_comids)} river reaches represented in the grid have no "
                 f"protection standard in table '{table_key}' "
                 f"(e.g. COMIDs {list(missing_comids[:10])}). "
-                "Rebuild the flood protection standards table."
+                f"Using the protection standard of the nearest upstream reach."
             )
+        # assert that all represented reaches now have a protection standard
+        represented_standards = protection_standards.reindex(represented)
+        assert not represented_standards.isna().any(), (
+            "Some represented reaches still have no protection standard."
+        )
+
         non_integer_comids: pd.Index = represented[
             (represented_standards != np.round(represented_standards)).values
         ]
