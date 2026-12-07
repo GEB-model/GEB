@@ -713,6 +713,13 @@ class Floods(Module):
 
         # load the subbasin geometry for the model domain
         subbasins = read_geom(self.model.files["geom"]["routing/subbasins"])
+        subbasins_of_interest: Literal["all"] | Literal["auto"] | list[int] = deepcopy(
+            self.config["subbasins"]
+        )
+        if isinstance(subbasins_of_interest, list) and subbasins_of_interest != "auto":
+            # filter subbasins to only those in the list
+            subbasins = subbasins[subbasins.index.isin(subbasins_of_interest)].copy()
+
         coastal = subbasins["is_coastal"].any()
 
         rivers = self.model.hydrology.routing.var.rivers
