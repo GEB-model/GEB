@@ -1,6 +1,7 @@
 """Class to setup, run, and post-process the SFINCS hydrodynamic model."""
 
 import gc
+import shutil
 import tempfile
 from collections import deque
 from copy import deepcopy
@@ -22,9 +23,10 @@ from geb.geb_types import (
 )
 from geb.hazards.event import Event
 from geb.hazards.floods.workflows.utils import (
-    SpilledRaster,
+    LARGE_FLOOD_MAP_PIXELS,
+    ZarrRaster,
     get_start_point,
-    merge_spilled_rasters_max,
+    merge_rasters_max_to_zarr,
 )
 from geb.hydrology.routing import (
     get_discharge_per_river,
@@ -908,15 +910,16 @@ class Floods(Module):
             self._return_period_map_hash_path(return_period).unlink(missing_ok=True)
 
         # Pass 2: the SFINCS root models are read one at a time, all return periods
-        # are simulated, and the resulting maximum flood depth maps are spilled to
-        # disk before the model is released from memory. The spilled maps are merged
-        # per return period at the end. This keeps memory use independent of the
-        # number of subbasins.
+        # are simulated, and the resulting maximum flood depth maps are written to
+        # (sparse) zarr files on disk before the model is released from memory. These
+        # maps are merged per return period at the end, chunk by chunk. This keeps
+        # memory use independent of both the number of subbasins and the size of
+        # the (subgrid-resolution) maps.
         with tempfile.TemporaryDirectory(
             dir=self.simulation_root, prefix="return_period_flood_depth_"
         ) as tmp_dir:
             tile_dir: Path = Path(tmp_dir)
-            tiles_by_return_period: dict[int, list[SpilledRaster]] = {
+            tiles_by_return_period: dict[int, list[ZarrRaster]] = {
                 return_period: [] for return_period in return_periods_to_simulate
             }
 
@@ -933,10 +936,10 @@ class Floods(Module):
                         sea_level_rise=sea_level_rise,
                         year=representative_year,
                     )
-                    self._run_and_spill_max_flood_depth(
+                    self._run_and_store_max_flood_depth(
                         sfincs_coastal_simulation,
                         tile_dir
-                        / f"{sfincs_coastal_root_model.name}_rp{return_period}.npy",
+                        / f"{sfincs_coastal_root_model.name}_rp{return_period}.zarr",
                         tiles_by_return_period[return_period],
                     )
                     del sfincs_coastal_simulation
@@ -987,10 +990,10 @@ class Floods(Module):
                             discharge_for_return_periods=discharge_for_return_periods,
                         )
                     )
-                    self._run_and_spill_max_flood_depth(
+                    self._run_and_store_max_flood_depth(
                         sfincs_inland_simulation,
                         tile_dir
-                        / f"{sfincs_inland_root_model.name}_rp{return_period}.npy",
+                        / f"{sfincs_inland_root_model.name}_rp{return_period}.zarr",
                         tiles_by_return_period[return_period],
                     )
                     del sfincs_inland_simulation
@@ -1262,43 +1265,46 @@ class Floods(Module):
         sfincs_inland_simulation.inflow_was_set = True
         return sfincs_inland_simulation
 
-    def _run_and_spill_max_flood_depth(
+    def _run_and_store_max_flood_depth(
         self,
         simulation: SFINCSSimulation,
         tile_path: Path,
-        tiles: list[SpilledRaster],
+        tiles: list[ZarrRaster],
     ) -> None:
-        """Runs a simulation, spills its maximum flood depth to disk and releases it.
+        """Runs a simulation, writes its maximum flood depth to a zarr file and releases it.
+
+        The (subgrid-resolution) flood depth is written to disk chunk by chunk and is
+        never loaded into memory as a whole.
 
         Args:
             simulation: The SFINCS simulation to run.
-            tile_path: Path of the .npy file to spill the maximum flood depth to.
-            tiles: List to which the spilled maximum flood depth is appended.
+            tile_path: Path of the zarr file to write the maximum flood depth to.
+            tiles: List to which the written maximum flood depth is appended.
         """
         simulation.run(gpu=self.config["SFINCS"]["gpu"])
         max_flood_depth: xr.DataArray = simulation.read_max_flood_depth(
-            self.config["minimum_flood_depth"]
+            self.config["minimum_flood_depth"], output_path=tile_path
         )
-        tiles.append(SpilledRaster.spill(max_flood_depth, tile_path))
         # DataArrays with a cached .rio accessor form a reference cycle, so
         # they are only freed by the cyclic garbage collector.
         del max_flood_depth
+        tiles.append(ZarrRaster(tile_path))
         simulation.sfincs_root_model.close()
         gc.collect()
 
     def _write_return_period_map(
         self,
         return_period: int,
-        tiles: list[SpilledRaster],
+        tiles: list[ZarrRaster],
         subbasins: gpd.GeoDataFrame,
         coastal_boundary_exclude_mask: gpd.GeoDataFrame | None,
         figure_root_model_location: tuple[Path, str] | None,
     ) -> None:
-        """Merges the spilled flood depth maps of a return period and writes the result.
+        """Merges the maximum flood depth maps of a return period and writes the result.
 
         Args:
             return_period: The return period of the flood maps.
-            tiles: The spilled maximum flood depth maps of all simulations for this return period.
+            tiles: The maximum flood depth maps of all simulations for this return period.
             subbasins: The subbasins of the model domain, used to create an empty map
                 when there are no simulations.
             coastal_boundary_exclude_mask: Land polygons used to remove inundation in the sea.
@@ -1306,10 +1312,20 @@ class Floods(Module):
             figure_root_model_location: Root folder and name of the SFINCS root model used
                 as basemap for the figures. None if there are no inland models.
         """
-        if len(tiles) == 1:
-            flood_depth_return_period: xr.DataArray = tiles[0].to_dataarray()
-        elif tiles:
-            flood_depth_return_period = merge_spilled_rasters_max(tiles)
+        flood_map_path: Path = self._return_period_map_path(return_period)
+        if tiles:
+            flood_depth_return_period: xr.DataArray = merge_rasters_max_to_zarr(
+                tiles,
+                flood_map_path,
+                logger=self.model.logger,
+                clip_geometries=coastal_boundary_exclude_mask.geometry
+                if coastal_boundary_exclude_mask is not None
+                else None,
+            )
+            # the maps of the simulations are no longer needed, so remove them to
+            # free disk space
+            for tile in tiles:
+                shutil.rmtree(tile.path, ignore_errors=True)
         else:
             self.model.logger.warning(
                 "No rivers found that are represented in grid and/or are not fully inside waterbodies. Creating dummy empty flood map."
@@ -1326,25 +1342,34 @@ class Floods(Module):
             flood_depth_return_period = dummy_mask.astype(np.float32)
             flood_depth_return_period[:] = 0
             flood_depth_return_period.attrs["_FillValue"] = np.nan
-        assert flood_depth_return_period.rio.crs is not None
+            assert flood_depth_return_period.rio.crs is not None
 
-        # the spilled maps are no longer needed, so remove them to free disk space
-        for tile in tiles:
-            tile.path.unlink(missing_ok=True)
+            # mask floodplain with land polygons to remove inundation in the sea
+            if coastal_boundary_exclude_mask is not None:
+                # a list, as rio.clip does not reproject a GeoSeries
+                flood_depth_return_period = flood_depth_return_period.rio.clip(
+                    list(coastal_boundary_exclude_mask.geometry),
+                    coastal_boundary_exclude_mask.crs,
+                    invert=False,
+                )
 
-        # mask floodplain with land polygons to remove inundation in the sea
-        if coastal_boundary_exclude_mask is not None:
-            flood_depth_return_period = flood_depth_return_period.rio.clip(
-                coastal_boundary_exclude_mask.geometry,
-                coastal_boundary_exclude_mask.crs,
-                invert=False,
+            flood_depth_return_period = write_zarr(
+                flood_depth_return_period,
+                flood_map_path,
+                crs=flood_depth_return_period.rio.crs,
             )
 
-        write_zarr(
-            flood_depth_return_period,
-            self.model.output_folder / "flood_maps" / f"{return_period}.zarr",
-            crs=flood_depth_return_period.rio.crs,
-        )
+        if (
+            figure_root_model_location is not None
+            and self.config["write_figures"]
+            and flood_depth_return_period.size > LARGE_FLOOD_MAP_PIXELS
+        ):
+            self.model.logger.info(
+                f"Flood map for return period {return_period} has "
+                f"{flood_depth_return_period.size} pixels, which is too large for a "
+                "figure. Skipping the figure."
+            )
+            figure_root_model_location = None
 
         if figure_root_model_location is not None and self.config["write_figures"]:
             depth_colors = [
@@ -1391,9 +1416,8 @@ class Floods(Module):
                 ax.set_title(
                     f"Maximum Flood Depth — {return_period}-year Return Period"
                 )
-                figures_dir: Path = sfincs_inland_root_models[0]._root
                 fig.savefig(
-                    figures_dir / f"flood_depth_rp{return_period}.png",
+                    figure_root / f"flood_depth_rp{return_period}.png",
                     dpi=300,
                     bbox_inches="tight",
                 )

@@ -971,6 +971,66 @@ def write_zarr(
     return da_disk
 
 
+def create_empty_raster_zarr(
+    path: Path,
+    name: str,
+    x: np.ndarray,
+    y: np.ndarray,
+    crs: int | pyproj.CRS | rasterio.crs.CRS,
+    chunk_size: int,
+    compression_level: int = 18,
+) -> zarr.Array:
+    """Creates an empty 2D (y, x) float32 raster zarr in GEB's zarr format.
+
+    Only the metadata and coordinates are written. Chunks are only stored when
+    written, so chunks that are never written take no disk space and are read as
+    no data (NaN). The file can be read with `read_zarr`.
+
+    Args:
+        path: Path of the zarr file to create. An existing file is overwritten.
+        name: Name of the data variable.
+        x: The x coordinates (pixel centres).
+        y: The y coordinates (pixel centres).
+        crs: The coordinate reference system.
+        chunk_size: Chunk size in pixels along each axis.
+        compression_level: Zstandard compression level.
+
+    Returns:
+        The zarr array, opened for writing.
+    """
+    template = xr.DataArray(
+        dask.array.full(
+            (y.size, x.size),
+            np.nan,
+            dtype=np.float32,
+            chunks=(chunk_size, chunk_size),
+        ),
+        coords={"y": y, "x": x},
+        dims=("y", "x"),
+        name=name,
+        attrs={"_FillValue": np.nan, "_CRS": {"wkt": to_wkt(crs)}},
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    compressor = ZstdCodec(level=compression_level)
+    template.to_zarr(
+        store=path,
+        mode="w",
+        encoding={
+            name: {
+                "chunks": (chunk_size, chunk_size),
+                "compressors": (compressor,),
+                "fill_value": np.nan,
+            },
+            "x": {"compressors": (compressor,), "chunks": (x.size,)},
+            "y": {"compressors": (compressor,), "chunks": (y.size,)},
+        },
+        zarr_format=3,
+        consolidated=False,
+        compute=False,
+    )
+    return zarr.open_array(store=path, zarr_format=3, path=name, mode="r+")
+
+
 def get_window(
     x: xr.DataArray,
     y: xr.DataArray,

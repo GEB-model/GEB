@@ -31,16 +31,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import dask.array
 import numpy as np
 import rasterio
 import xarray as xr
-import zarr
 from affine import Affine
 from rasterio.windows import Window
-from zarr.codecs.zstd import ZstdCodec
 
-from geb.workflows.io import to_wkt
+from geb.workflows.io import create_empty_raster_zarr
 
 # blocks (and output chunks) are multiples of this size, in pixels
 _BLOCK_SIZE_MULTIPLE: int = 256
@@ -176,42 +173,19 @@ def downscale_flood_depth(
         return depth.astype(np.float32)
 
     # empty zarr array (chunks are only stored when written)
-    name: str = output_path.stem
     x: np.ndarray = subgrid_transform.c + (np.arange(width) + 0.5) * subgrid_transform.a
     y: np.ndarray = (
         subgrid_transform.f + (np.arange(height) + 0.5) * subgrid_transform.e
     )
-    template = xr.DataArray(
-        dask.array.full(
-            (height, width),
-            np.nan,
-            dtype=np.float32,
-            chunks=(block_size_pixels, block_size_pixels),
-        ),
-        coords={"y": y, "x": x},
-        dims=("y", "x"),
-        name=name,
-        attrs={"_FillValue": np.nan, "_CRS": {"wkt": to_wkt(subgrid_crs)}},
+    target = create_empty_raster_zarr(
+        path=output_path,
+        name=output_path.stem,
+        x=x,
+        y=y,
+        crs=subgrid_crs,
+        chunk_size=block_size_pixels,
+        compression_level=compression_level,
     )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    compressor = ZstdCodec(level=compression_level)
-    template.to_zarr(
-        store=output_path,
-        mode="w",
-        encoding={
-            name: {
-                "chunks": (block_size_pixels, block_size_pixels),
-                "compressors": (compressor,),
-                "fill_value": np.nan,
-            },
-            "x": {"compressors": (compressor,), "chunks": (width,)},
-            "y": {"compressors": (compressor,), "chunks": (height,)},
-        },
-        zarr_format=3,
-        consolidated=False,
-        compute=False,
-    )
-    target = zarr.open_array(store=output_path, zarr_format=3, path=name, mode="r+")
 
     def process_and_write(block: tuple[int, int, int, int]) -> bool:
         """Computes and writes the flood depth of one block (one output chunk).

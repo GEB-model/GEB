@@ -55,9 +55,9 @@ from geb.hazards.floods.workflows.subgrid import (
     subgrid_water_volume,
 )
 from geb.hazards.floods.workflows.utils import (
-    SpilledRaster,
+    ZarrRaster,
     get_end_point,
-    merge_spilled_rasters_max,
+    merge_rasters_max_to_zarr,
 )
 from geb.workflows.extreme_value_analysis import ReturnPeriodModel
 from geb.workflows.io import (
@@ -2231,14 +2231,18 @@ class MultipleSFINCSSimulations:
         for simulation in self.simulations:
             simulation.run(gpu=gpu)
 
-    def read_max_flood_depth(self, minimum_flood_depth: float | int) -> xr.DataArray:
+    def read_max_flood_depth(
+        self, minimum_flood_depth: float | int, output_path: Path
+    ) -> xr.DataArray:
         """Reads the maximum flood depth map from the simulation output.
 
         Args:
             minimum_flood_depth: Minimum flood depth to consider in the output.
+            output_path: Zarr file to write the (merged) maximum flood depth to.
 
         Returns:
-            An xarray DataArray containing the maximum flood depth.
+            An xarray DataArray containing the maximum flood depth, read lazily
+                from `output_path`.
 
         Raises:
             ValueError: If no simulations are available to read flood depth from.
@@ -2248,35 +2252,34 @@ class MultipleSFINCSSimulations:
 
         if len(self.simulations) == 1:
             rp_map: xr.DataArray = self.simulations[0].read_max_flood_depth(
-                minimum_flood_depth
+                minimum_flood_depth, output_path=output_path
             )
             assert rp_map.rio.crs is not None
             return rp_map
 
-        # Holding all (subgrid-resolution) flood maps in memory at once and then
-        # merging them with rasterio requires several times the size of the
-        # final map in RAM. Instead, each map is read one at a time and spilled
-        # to a temporary .npy file, after which the maps are merged into a single
-        # pre-allocated output array, streaming the inputs from disk.
+        # The (subgrid-resolution) flood maps can be much larger than the memory.
+        # Each map is therefore written to a (sparse) zarr file, after which the
+        # maps are merged chunk by chunk into the output file.
         with tempfile.TemporaryDirectory(
             dir=self.simulations[0].path.parent, prefix="merge_max_flood_depth_"
         ) as tmp_dir:
-            tiles: list[SpilledRaster] = []
+            tiles: list[ZarrRaster] = []
             for i, simulation in enumerate(self.simulations):
+                tile_path: Path = Path(tmp_dir) / f"{i}.zarr"
                 simulation_max_flood_depth: xr.DataArray = (
-                    simulation.read_max_flood_depth(minimum_flood_depth)
-                )
-                tiles.append(
-                    SpilledRaster.spill(
-                        simulation_max_flood_depth, Path(tmp_dir) / f"{i}.npy"
+                    simulation.read_max_flood_depth(
+                        minimum_flood_depth, output_path=tile_path
                     )
                 )
                 # DataArrays with a cached .rio accessor form a reference cycle, so
                 # they are only freed by the cyclic garbage collector.
                 del simulation_max_flood_depth
                 gc.collect()
+                tiles.append(ZarrRaster(tile_path))
 
-            rp_map = merge_spilled_rasters_max(tiles)
+            rp_map = merge_rasters_max_to_zarr(
+                tiles, output_path, logger=self.simulations[0].logger
+            )
 
         assert rp_map.rio.crs is not None
 
