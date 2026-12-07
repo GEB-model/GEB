@@ -12,6 +12,7 @@ from geb.geb_types import (
     ArrayInt32,
     TwoDArrayFloat32,
 )
+from geb.numba_config import NUMBA_CACHE
 
 __all__: list[str] = [
     "GEOM_CFL_CONSTANT",
@@ -39,7 +40,10 @@ __all__: list[str] = [
     "FLOODPLAIN_PROFILE_DEPTHS",
     "FLOODPLAIN_PROFILE_DEPTHS_ARR",
     "NUM_FLOODPLAIN_LEVELS",
+    "bankfull_mean_depth_for_roughness",
+    "bankfull_width_from_upstream_area",
     "build_inertial_geometry",
+    "channel_mannings_n",
     "compute_cross_section_from_depth",
     "compute_floodplain_flow_section",
     "compute_hydraulic_geometry_width",
@@ -50,6 +54,8 @@ __all__: list[str] = [
     "compute_static_geometry",
     "estimate_outflow_height",
     "get_lake_factor",
+    "get_lake_outlet_width",
+    "normal_channel_depth_m",
 ]
 
 # Column indices for in-bank channel geometry (geom_inbank)
@@ -104,8 +110,13 @@ class InertialGeometry(NamedTuple):
         geom_inbank: Compact 2D array of in-bank channel geometry attributes (meters, dimensionless).
         geom_cfl: 2D array of CFL stability condition parameters per reach.
         pit_slope_inertial: Baseline bed slope assigned to terminal pit/boundary reaches (m/m).
-        geom_floodplain_areas: Precomputed cumulative cross-sectional areas at the 10 fixed depth levels (m²).
+        geom_floodplain_areas: Cumulative storage cross-sectional areas at the 10 fixed
+            depth levels (m²): the integral of the top widths plus the dead storage of
+            depressions behind sills; for volume and stage.
         geom_floodplain_widths: Precomputed total top widths at the 10 fixed depth levels (meters).
+        geom_floodplain_flow_areas: Cumulative cross-sectional areas of the width
+            profile alone (trapezoid integral of the top widths) at the 10 depth levels
+            (m²); for the flow section of the floodplain.
     """
 
     geom_inbank: TwoDArrayFloat32
@@ -113,6 +124,7 @@ class InertialGeometry(NamedTuple):
     pit_slope_inertial: ArrayFloat32
     geom_floodplain_areas: TwoDArrayFloat32
     geom_floodplain_widths: TwoDArrayFloat32
+    geom_floodplain_flow_areas: TwoDArrayFloat32
 
 
 def compute_static_geometry(
@@ -193,6 +205,43 @@ def compute_static_geometry(
     )
 
 
+def _profile_widths_and_areas(
+    profile_widths: TwoDArrayFloat32,
+    river_width: ArrayFloat32,
+) -> tuple[TwoDArrayFloat32, TwoDArrayFloat32]:
+    """Top widths and cumulative areas of a floodplain profile above the bank top.
+
+    The widths are floored at the channel width (the column of water above the
+    channel is always part of the section); the areas integrate the widths over the
+    depth levels with the trapezoid rule, from the channel width at the bank top.
+
+    Args:
+        profile_widths: Profile widths at the depth levels (reaches, levels) (meters).
+        river_width: Bankfull top width of the main channel (meters).
+
+    Returns:
+        Top widths and cumulative cross-sectional areas at the depth levels.
+    """
+    widths: TwoDArrayFloat32 = np.maximum(
+        profile_widths.astype(np.float32), river_width[:, np.newaxis]
+    ).astype(np.float32)
+    areas: TwoDArrayFloat32 = np.empty_like(widths)
+    areas[:, 0] = (
+        np.float32(0.5)
+        * (river_width + widths[:, 0])
+        * FLOODPLAIN_PROFILE_DEPTHS_ARR[0]
+    )
+    for k in range(1, NUM_FLOODPLAIN_LEVELS):
+        dh_step: np.float32 = (
+            FLOODPLAIN_PROFILE_DEPTHS_ARR[k] - FLOODPLAIN_PROFILE_DEPTHS_ARR[k - 1]
+        )
+        areas[:, k] = (
+            areas[:, k - 1]
+            + np.float32(0.5) * (widths[:, k - 1] + widths[:, k]) * dh_step
+        )
+    return widths, areas
+
+
 def build_inertial_geometry(
     river_length: ArrayFloat32,
     river_width: ArrayFloat32,
@@ -207,6 +256,7 @@ def build_inertial_geometry(
     pit_slope: ArrayFloat32,
     floodplain_side_slope_m_per_m: ArrayFloat32,
     floodplain_profile_widths: TwoDArrayFloat32,
+    floodplain_dead_storage_areas: TwoDArrayFloat32,
     levee_depth: ArrayFloat32,
 ) -> InertialGeometry:
     """Precomputes reach-static channel cross-sections, thresholds, and CFL parameters.
@@ -228,7 +278,12 @@ def build_inertial_geometry(
         inv_dx_interface: Inverse spatial step at reach boundaries (1/meters).
         pit_slope: Default channel slope for boundary pit reaches (dimensionless).
         floodplain_side_slope_m_per_m: Valley side-slope ratio z (m/m horizontal:vertical).
-        floodplain_profile_widths: 10-point cross-sectional top widths at fixed depth levels (meters).
+        floodplain_profile_widths: 10-point cross-sectional top widths at fixed depth levels (meters):
+            the water surface of the valley, for the top width and the flow section.
+        floodplain_dead_storage_areas: Cumulative dead storage at the 10 depth levels
+            (m² of cross-section): the water in depressions behind sills (backswamps)
+            that the width profile does not hold, added to the storage areas.
+            Non-negative and non-decreasing with depth.
         levee_depth: Depth from channel bed to levee crest (meters); equals bankfull_depth
             where there are no levees.
 
@@ -236,8 +291,8 @@ def build_inertial_geometry(
         Structured InertialGeometry containing the packed 2D geometric matrices.
 
     Raises:
-        ValueError: If floodplain_profile_widths has an invalid shape, or if levee_depth is
-            not finite or lies below bankfull_depth.
+        ValueError: If a floodplain profile has an invalid shape or is not finite, or if
+            levee_depth is not finite or lies below bankfull_depth.
     """
     if not np.all(np.isfinite(levee_depth)) or np.any(levee_depth < bankfull_depth):
         raise ValueError(
@@ -326,38 +381,31 @@ def build_inertial_geometry(
         np.float32
     )
 
-    # Precompute 10-point floodplain profile widths and cumulative cross-sectional areas
-    if floodplain_profile_widths.shape != (n_inertial, NUM_FLOODPLAIN_LEVELS):
+    # Precompute 10-point floodplain profile widths and cumulative cross-sectional areas:
+    # of the width profile (flow section) and with the dead storage (volume and stage)
+    for name, profile in (
+        ("floodplain_profile_widths", floodplain_profile_widths),
+        ("floodplain_dead_storage_areas", floodplain_dead_storage_areas),
+    ):
+        if profile.shape != (n_inertial, NUM_FLOODPLAIN_LEVELS):
+            raise ValueError(
+                f"{name} must have shape ({n_inertial}, {NUM_FLOODPLAIN_LEVELS}), "
+                f"got {profile.shape}."
+            )
+        if not np.all(np.isfinite(profile)):
+            raise ValueError(f"{name} must be finite.")
+    if np.any(floodplain_dead_storage_areas < 0) or np.any(
+        np.diff(floodplain_dead_storage_areas, axis=1) < 0
+    ):
         raise ValueError(
-            f"floodplain_profile_widths must have shape ({n_inertial}, {NUM_FLOODPLAIN_LEVELS}), "
-            f"got {floodplain_profile_widths.shape}."
+            "floodplain_dead_storage_areas must be non-negative and non-decreasing."
         )
-    geom_floodplain_widths: TwoDArrayFloat32 = np.empty(
-        (n_inertial, NUM_FLOODPLAIN_LEVELS), dtype=np.float32
+    geom_floodplain_widths, geom_floodplain_flow_areas = _profile_widths_and_areas(
+        floodplain_profile_widths, river_width
     )
-    for k in range(NUM_FLOODPLAIN_LEVELS):
-        geom_floodplain_widths[:, k] = np.maximum(
-            floodplain_profile_widths[:, k].astype(np.float32), river_width
-        )
-
-    geom_floodplain_areas: TwoDArrayFloat32 = np.empty(
-        (n_inertial, NUM_FLOODPLAIN_LEVELS), dtype=np.float32
-    )
-    geom_floodplain_areas[:, 0] = (
-        np.float32(0.5)
-        * (river_width + geom_floodplain_widths[:, 0])
-        * FLOODPLAIN_PROFILE_DEPTHS_ARR[0]
-    )
-    for k in range(1, NUM_FLOODPLAIN_LEVELS):
-        dh_step: np.float32 = (
-            FLOODPLAIN_PROFILE_DEPTHS_ARR[k] - FLOODPLAIN_PROFILE_DEPTHS_ARR[k - 1]
-        )
-        geom_floodplain_areas[:, k] = (
-            geom_floodplain_areas[:, k - 1]
-            + np.float32(0.5)
-            * (geom_floodplain_widths[:, k - 1] + geom_floodplain_widths[:, k])
-            * dh_step
-        )
+    geom_floodplain_areas: TwoDArrayFloat32 = (
+        geom_floodplain_flow_areas + floodplain_dead_storage_areas
+    ).astype(np.float32)
 
     return InertialGeometry(
         geom_inbank=geom_inbank,
@@ -365,10 +413,11 @@ def build_inertial_geometry(
         pit_slope_inertial=pit_slope,
         geom_floodplain_areas=geom_floodplain_areas,
         geom_floodplain_widths=geom_floodplain_widths,
+        geom_floodplain_flow_areas=geom_floodplain_flow_areas,
     )
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def compute_overbank_depth_and_top_width(
     overbank_area: np.float32,
     bankfull_width_m: np.float32,
@@ -378,12 +427,16 @@ def compute_overbank_depth_and_top_width(
 ) -> tuple[np.float32, np.float32]:
     """Calculates overbank inundation depth and free-surface top width from overbank area.
 
-    Uses a 10-point piecewise linear profile lookup at the depth levels
-    FLOODPLAIN_PROFILE_DEPTHS above bankfull. Beyond the deepest level, quadratic
-    extrapolation using valley side slope z is applied.
+    Uses a 10-point profile at the depth levels FLOODPLAIN_PROFILE_DEPTHS above
+    bankfull: the top width is piecewise linear between the levels and the area is
+    its integral plus a part that grows linearly within each interval, so that the area
+    matches floodplain_areas at every level. That linear part is the dead storage of
+    depressions behind sills (zero when the areas are the integral of the widths), so
+    the dead storage is interpolated linearly between the levels. Beyond the deepest
+    level, quadratic extrapolation using valley side slope z is applied.
 
     Args:
-        overbank_area: Overbank cross-sectional flow area (m²).
+        overbank_area: Overbank cross-sectional storage area (m²).
         bankfull_width_m: Bankfull channel width at datum level (meters).
         floodplain_areas: Cumulative cross-sectional areas at the 10 depth levels (m²).
         floodplain_widths: Top widths at the 10 depth levels (meters).
@@ -395,56 +448,50 @@ def compute_overbank_depth_and_top_width(
     if overbank_area <= np.float32(0.0):
         return np.float32(0.0), bankfull_width_m
 
-    # Case 1: Shallowest slice below level 0
-    if overbank_area < floodplain_areas[0]:
-        h_k: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[0]
-        w_bot: np.float32 = bankfull_width_m
-        w_top: np.float32 = floodplain_widths[0]
-        s: np.float32 = (w_top - w_bot) / (np.float32(2.0) * h_k)
-        disc: np.float32 = w_bot * w_bot + np.float32(4.0) * s * overbank_area
-        h: np.float32 = (
-            np.float32(2.0)
-            * overbank_area
-            / (w_bot + np.sqrt(max(disc, np.float32(0.0))))
-        )
-        top_w: np.float32 = w_bot + np.float32(2.0) * s * h
-        return h, top_w
-
-    # Case 2: Intermediate slices between level k-1 and level k (k in 1..9)
-    k: int = 1
-    while k < 9 and overbank_area >= floodplain_areas[k]:
+    # interval k between level k - 1 (the bank top for k = 0) and level k
+    k: int = 0
+    while k < NUM_FLOODPLAIN_LEVELS and overbank_area >= floodplain_areas[k]:
         k += 1
 
-    if overbank_area < floodplain_areas[k]:
-        a_prev: np.float32 = floodplain_areas[k - 1]
+    if k < NUM_FLOODPLAIN_LEVELS:
+        if k == 0:
+            a_prev: np.float32 = np.float32(0.0)
+            h_prev: np.float32 = np.float32(0.0)
+            w_bot: np.float32 = bankfull_width_m
+        else:
+            a_prev = floodplain_areas[k - 1]
+            h_prev = FLOODPLAIN_PROFILE_DEPTHS_ARR[k - 1]
+            w_bot = floodplain_widths[k - 1]
+        w_top: np.float32 = floodplain_widths[k]
+        dh_k: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[k] - h_prev
+        s: np.float32 = (w_top - w_bot) / (np.float32(2.0) * dh_k)
+        # rate of the dead storage within the interval (m² per m of depth)
+        dead_rate: np.float32 = max(
+            (floodplain_areas[k] - a_prev) / dh_k - np.float32(0.5) * (w_bot + w_top),
+            np.float32(0.0),
+        )
         da: np.float32 = overbank_area - a_prev
-        w_bot = floodplain_widths[k - 1]
-        w_top = floodplain_widths[k]
-        dh_k: np.float32 = (
-            FLOODPLAIN_PROFILE_DEPTHS_ARR[k] - FLOODPLAIN_PROFILE_DEPTHS_ARR[k - 1]
-        )
-        s = (w_top - w_bot) / (np.float32(2.0) * dh_k)
-        disc = w_bot * w_bot + np.float32(4.0) * s * da
+        b: np.float32 = w_bot + dead_rate
+        disc: np.float32 = b * b + np.float32(4.0) * s * da
         delta_h: np.float32 = (
-            np.float32(2.0) * da / (w_bot + np.sqrt(max(disc, np.float32(0.0))))
+            np.float32(2.0) * da / (b + np.sqrt(max(disc, np.float32(0.0))))
         )
-        h = FLOODPLAIN_PROFILE_DEPTHS_ARR[k - 1] + delta_h
-        top_w = w_bot + np.float32(2.0) * s * delta_h
-        return h, top_w
+        delta_h = min(max(delta_h, np.float32(0.0)), dh_k)
+        return h_prev + delta_h, w_bot + np.float32(2.0) * s * delta_h
 
-    # Case 3: Extreme flood exceeding the deepest level
-    a_9: np.float32 = floodplain_areas[9]
+    # Extreme flood exceeding the deepest level
+    a_9: np.float32 = floodplain_areas[NUM_FLOODPLAIN_LEVELS - 1]
     da = overbank_area - a_9
-    w_9: np.float32 = floodplain_widths[9]
+    w_9: np.float32 = floodplain_widths[NUM_FLOODPLAIN_LEVELS - 1]
     z: np.float32 = max(floodplain_side_slope_m_per_m, np.float32(0.0))
     disc = w_9 * w_9 + np.float32(4.0) * z * da
     delta_h = np.float32(2.0) * da / (w_9 + np.sqrt(max(disc, np.float32(0.0))))
-    h = FLOODPLAIN_PROFILE_DEPTHS_ARR[9] + delta_h
-    top_w = w_9 + np.float32(2.0) * z * delta_h
+    h: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[NUM_FLOODPLAIN_LEVELS - 1] + delta_h
+    top_w: np.float32 = w_9 + np.float32(2.0) * z * delta_h
     return h, top_w
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def compute_top_width_from_overbank_depth(
     overbank_depth_m: np.float32,
     bankfull_width_m: np.float32,
@@ -489,7 +536,7 @@ def compute_top_width_from_overbank_depth(
     return floodplain_widths[NUM_FLOODPLAIN_LEVELS - 1] + np.float32(2.0) * z * extra_h
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def compute_overbank_area_from_depth(
     overbank_depth_m: np.float32,
     bankfull_width_m: np.float32,
@@ -501,8 +548,9 @@ def compute_overbank_area_from_depth(
 
     Inverse of compute_overbank_depth_and_top_width: integrates the piecewise linear
     10-point floodplain profile (including the water column above the channel) from
-    bankfull level up to overbank_depth_m, with side-slope extrapolation beyond the deepest
-    profile level.
+    bankfull level up to overbank_depth_m, plus the part of the areas that the widths
+    do not hold (dead storage, interpolated linearly within each interval), with
+    side-slope extrapolation beyond the deepest profile level.
 
     Args:
         overbank_depth_m: Water depth above bankfull level (meters).
@@ -524,16 +572,28 @@ def compute_overbank_area_from_depth(
         side_slope_z=side_slope_z,
     )
 
-    first_profile_depth_m: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[0]
-    if overbank_depth_m <= first_profile_depth_m:
-        return np.float32(0.5) * (bankfull_width_m + top_width) * overbank_depth_m
-
-    for k in range(1, NUM_FLOODPLAIN_LEVELS):
+    for k in range(NUM_FLOODPLAIN_LEVELS):
         if overbank_depth_m <= FLOODPLAIN_PROFILE_DEPTHS_ARR[k]:
-            previous_profile_depth_m: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[k - 1]
-            return floodplain_areas[k - 1] + np.float32(0.5) * (
-                floodplain_widths[k - 1] + top_width
-            ) * (overbank_depth_m - previous_profile_depth_m)
+            if k == 0:
+                a_prev: np.float32 = np.float32(0.0)
+                h_prev: np.float32 = np.float32(0.0)
+                w_bot: np.float32 = bankfull_width_m
+            else:
+                a_prev = floodplain_areas[k - 1]
+                h_prev = FLOODPLAIN_PROFILE_DEPTHS_ARR[k - 1]
+                w_bot = floodplain_widths[k - 1]
+            dh_k: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[k] - h_prev
+            dead_rate: np.float32 = max(
+                (floodplain_areas[k] - a_prev) / dh_k
+                - np.float32(0.5) * (w_bot + floodplain_widths[k]),
+                np.float32(0.0),
+            )
+            delta_h: np.float32 = overbank_depth_m - h_prev
+            return (
+                a_prev
+                + np.float32(0.5) * (w_bot + top_width) * delta_h
+                + dead_rate * delta_h
+            )
 
     deepest_profile_depth_m: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[
         NUM_FLOODPLAIN_LEVELS - 1
@@ -543,7 +603,7 @@ def compute_overbank_area_from_depth(
     ) * (overbank_depth_m - deepest_profile_depth_m)
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def compute_floodplain_flow_section(
     effective_depth_m: np.float32,
     bankfull_depth_m: np.float32,
@@ -560,13 +620,16 @@ def compute_floodplain_flow_section(
     its crest is ponded and does not flow. The flow area is the part of the valley
     profile between the crest level and the water level, without the column above the
     channel. The floodplain is wide and shallow, so its wetted perimeter is its width.
+    Pass the areas of the width profile alone (geom_floodplain_flow_areas): the dead
+    storage of depressions behind sills stores water but does not carry the flow.
 
     Args:
         effective_depth_m: Water depth above the channel bed (meters).
         bankfull_depth_m: Channel depth when full to the top of its banks (meters).
         levee_depth_m: Depth from channel bed to levee crest (meters); equals bankfull_depth_m without levees.
         bankfull_width_m: Bankfull channel width (meters).
-        floodplain_areas: Cumulative cross-sectional areas at the 10 depth levels (m²).
+        floodplain_areas: Cumulative cross-sectional areas of the width profile at the
+            10 depth levels (m²), without dead storage.
         floodplain_widths: Top widths at the 10 depth levels (meters).
         side_slope_z: Valley side-slope ratio z (m/m horizontal:vertical).
 
@@ -612,7 +675,7 @@ def compute_floodplain_flow_section(
     return area, wetted_perimeter
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def compute_hydraulic_geometry_width(
     discharge_m3_s: np.float32,
     alpha: np.float32,
@@ -634,7 +697,7 @@ def compute_hydraulic_geometry_width(
     return alpha * (flow_rate_m3_s**beta)
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def compute_top_width_from_depth(
     water_depth_m: np.float32,
     bankfull_depth_m: np.float32,
@@ -688,7 +751,7 @@ def compute_top_width_from_depth(
     )
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def compute_cross_section_from_depth(
     effective_depth_m: np.float32,
     bankfull_width_m: np.float32,
@@ -782,12 +845,9 @@ def compute_cross_section_from_depth(
     return area, top_width, wetted_perimeter
 
 
-# Bankfull width from the upstream area, W = a A^b (W in m, A in km2): the regression
-# over 1,279 sites in the conterminous United States (drainage areas of 0.2 to
-# 155,000 km2) of Bieger, K., Rathjens, H., Allen, P. M., & Arnold, J. G. (2015).
-# Development and evaluation of bankfull hydraulic geometry relationships for the
-# physiographic regions of the United States. Journal of the American Water Resources
-# Association, doi:10.1111/jawr.12282 (Table 3, "USA").
+# Bankfull width from the upstream area, W = a A^b (W in m, A in km2): the nationwide
+# regression for the United States, drainage areas of 0.2 to 155,000 km2 (Bieger et
+# al., 2015, Table 3).
 BANKFULL_WIDTH_FROM_AREA_COEFFICIENT: np.float32 = np.float32(2.70)
 BANKFULL_WIDTH_FROM_AREA_EXPONENT: np.float32 = np.float32(0.352)
 
@@ -796,12 +856,12 @@ def bankfull_width_from_upstream_area(upstream_area_km2: ArrayFloat32) -> ArrayF
     """First estimate of the bankfull channel width from the upstream area.
 
     W = 2.70 A^0.352 (Bieger et al., 2015, nationwide curve for the United States).
-    The upstream area is a weak predictor of the width: the relation explains two
-    thirds of the variance (R2 = 0.66) and its standard error is a factor of 1.7,
-    and regional curves differ by up to a factor of two from it. Bieger et al. find
-    the bankfull discharge the better predictor (R2 = 0.84). The model therefore
-    uses this relation only until a 2-year flood has been simulated, after which the
-    width follows from the discharge; and only where no width was observed.
+    The upstream area is a weak predictor of the width: widths scatter by a factor of
+    about 1.7, and regional curves give 0.55-3.0 times this width for 100-10,000 km2.
+    The bankfull discharge predicts the width better (Bieger et al., 2015). The model
+    therefore uses this relation only in the first spinup year, before a bankfull
+    discharge has been simulated, after which the width follows from the discharge;
+    and only where no width was observed.
 
     Args:
         upstream_area_km2: Upstream area (km2).
@@ -816,63 +876,115 @@ def bankfull_width_from_upstream_area(upstream_area_km2: ArrayFloat32) -> ArrayF
     ).astype(np.float32)
 
 
+# Discharge regression of measured rivers (Bjerklie et al., 2003, eq. 17):
+# Q = 7.22 W^1.02 Y^1.74 S^0.35, with Q in m3/s, top width W and mean depth Y in m and
+# slope S in m/m. Fitted on in-bank flows in mostly straight single-thread reaches, for
+# slopes 7e-7 to 0.04, widths 2.9 to 2,290 m and mean depths 0.18 to 48 m.
+BJERKLIE_DISCHARGE_COEFFICIENT: float = 7.22
+BJERKLIE_WIDTH_EXPONENT: float = 1.02
+BJERKLIE_DEPTH_EXPONENT: float = 1.74
+BJERKLIE_SLOPE_EXPONENT: float = 0.35
+
+
 def channel_mannings_n(
     slope_m_per_m: ArrayFloat32,
-    hydraulic_radius_m: ArrayFloat32 | np.float32,
+    mean_depth_m: ArrayFloat32 | np.float32,
+    width_m: ArrayFloat32,
 ) -> ArrayFloat32:
-    """Channel Manning's n from the channel slope and the hydraulic radius.
+    """Channel Manning's n from the slope, mean depth and width of the channel.
 
-    Uses Jarrett (1984), n = 0.323 * S^0.38 * R^-0.16, clipped to [0.030, 0.15]:
-    steeper channels are rougher, deeper flow is smoother. The lower bound of 0.030
-    represents large lowland rivers (typically 0.030-0.035), where Jarrett's relation,
-    derived for steep upland channels, would give unrealistically smooth channels.
-    The upper bound is the roughest channel in Jarrett's measurements (0.159): steep,
-    shallow streams over cobbles and boulders.
+    From the discharge relation of Bjerklie et al. (2003),
+    Q = 7.22 W^1.02 Y^1.74 S^0.35, written as Manning's n for a wide channel:
+
+        n = W^(1 - 1.02) Y^(5/3 - 1.74) S^(1/2 - 0.35) / 7.22.
 
     Args:
-        slope_m_per_m: Channel bed slope (m/m).
-        hydraulic_radius_m: Hydraulic radius of the channel when full to the banks (meters).
+        slope_m_per_m: Slope of the channel or its water surface (m/m), positive.
+        mean_depth_m: Mean depth of the flow (m), positive; the bankfull mean depth
+            for the roughness of a channel.
+        width_m: Top width of the flow (m), positive.
 
     Returns:
         Channel Manning's n (s/m^(1/3)).
     """
-    jarrett_n: ArrayFloat32 = (
-        np.float32(0.323)
-        * (np.maximum(slope_m_per_m, np.float32(0.0)) ** np.float32(0.38))
-        * (np.maximum(hydraulic_radius_m, np.float32(0.05)) ** np.float32(-0.16))
-    )
-    return np.clip(jarrett_n, np.float32(0.030), np.float32(0.15)).astype(np.float32)
+    return (
+        np.asarray(width_m, dtype=np.float32)
+        ** np.float32(1.0 - BJERKLIE_WIDTH_EXPONENT)
+        * np.asarray(mean_depth_m, dtype=np.float32)
+        ** np.float32(5.0 / 3.0 - BJERKLIE_DEPTH_EXPONENT)
+        * np.asarray(slope_m_per_m, dtype=np.float32)
+        ** np.float32(0.5 - BJERKLIE_SLOPE_EXPONENT)
+        / np.float32(BJERKLIE_DISCHARGE_COEFFICIENT)
+    ).astype(np.float32)
 
 
-def bankfull_mean_depth_for_jarrett_roughness(
+def normal_channel_depth_m(
+    discharge_m3_s: ArrayFloat32,
+    width_m: ArrayFloat32,
+    slope_m_per_m: ArrayFloat32,
+    manning_n: ArrayFloat32,
+    shape_exponent: np.float32,
+    min_depth_m: np.float32,
+) -> ArrayFloat32:
+    """Centre depth of a channel that carries a discharge in uniform flow.
+
+    The channel is sized below a known water level (the bank top for the bankfull
+    discharge, the river surface for the median discharge), so the water-surface slope
+    is the slope of that level and the friction slope equals it: Manning for a wide
+    channel gives the mean depth h_mean = (n Q / (W sqrt(S)))^0.6. For a power-law
+    cross-section W(y) = W_bf (y / h)^r the centre depth is (r + 1) h_mean.
+
+    Args:
+        discharge_m3_s: Discharge the channel carries (m3/s).
+        width_m: Channel top width (m).
+        slope_m_per_m: Slope of the water surface (m/m), strictly positive.
+        manning_n: Manning roughness (s/m^(1/3)).
+        shape_exponent: Cross-section shape exponent r (0.5 for a parabola).
+        min_depth_m: Smallest channel depth (m).
+
+    Returns:
+        Channel centre depth (m).
+    """
+    mean_depth_m: ArrayFloat32 = (
+        manning_n
+        * np.maximum(discharge_m3_s, np.float32(0.0))
+        / (width_m * np.sqrt(slope_m_per_m))
+    ) ** np.float32(0.6)
+    return np.maximum(
+        (shape_exponent + np.float32(1.0)) * mean_depth_m, min_depth_m
+    ).astype(np.float32)
+
+
+def bankfull_mean_depth_for_roughness(
     slope_m_per_m: ArrayFloat32,
     discharge_m3_s: ArrayFloat32,
     river_width_m: ArrayFloat32,
 ) -> ArrayFloat32:
-    """Mean depth of a wide channel that carries a discharge with Jarrett's roughness.
+    """Mean depth of a channel that carries a discharge, from the roughness regression.
 
-    Manning for a wide channel, Q = W h^(5/3) sqrt(S) / n, with n = 0.323 S^0.38 h^-0.16
-    gives h = (0.323 Q / (W S^0.12))^(1 / (5/3 + 0.16)). For a wide channel the mean
-    depth is the hydraulic radius, so this is the radius that belongs to the roughness.
+    Solves the regression of Bjerklie et al. (2003) behind channel_mannings_n,
+    Q = 7.22 W^1.02 Y^1.74 S^0.35, for the mean depth:
+    Y = (Q / (7.22 W^1.02 S^0.35))^(1 / 1.74). The roughness of a channel follows from
+    this depth (channel_mannings_n); with that roughness Manning gives the same depth.
 
     Args:
-        slope_m_per_m: Channel bed slope (m/m).
-        discharge_m3_s: Discharge that fills the channel to the banks (m³/s).
-        river_width_m: Bankfull channel width (meters).
+        slope_m_per_m: Slope of the channel or its water surface (m/m), positive.
+        discharge_m3_s: Discharge that fills the channel to the banks (m3/s).
+        river_width_m: Bankfull channel width (m), positive.
 
     Returns:
-        Mean flow depth (meters).
+        Mean flow depth (m).
     """
     return (
         (
-            np.float32(0.323)
-            * np.maximum(discharge_m3_s, np.float32(0.0))
+            np.maximum(discharge_m3_s, np.float32(0.0))
             / (
-                np.maximum(river_width_m, np.float32(1e-3))
-                * np.maximum(slope_m_per_m, np.float32(1e-6)) ** np.float32(0.12)
+                np.float32(BJERKLIE_DISCHARGE_COEFFICIENT)
+                * river_width_m ** np.float32(BJERKLIE_WIDTH_EXPONENT)
+                * slope_m_per_m ** np.float32(BJERKLIE_SLOPE_EXPONENT)
             )
         )
-        ** np.float32(1.0 / (5.0 / 3.0 + 0.16))
+        ** np.float32(1.0 / BJERKLIE_DEPTH_EXPONENT)
     ).astype(np.float32)
 
 

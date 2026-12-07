@@ -263,7 +263,7 @@ class CMIP6(Adapter):
         combined = xr.Dataset()
         for variable, delta in deltas.items():
             combined[variable + "_delta"] = delta
-        combined["time"] = combined.indexes["time"].to_datetimeindex(time_unit="ns")  # ty:ignore[unresolved-attribute]
+        combined["time"] = combined.indexes["time"].to_datetimeindex(time_unit="ns")  # ty:ignore[missing-attribute]
         combined = combined.rename({"lon": "x", "lat": "y"}).to_array()
         # assert that there are no NaN values in the combined deltas, which would indicate a problem with the delta calculation
         if combined.isnull().any().compute().item():

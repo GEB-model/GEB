@@ -22,8 +22,8 @@ hazards:
     minimum_flood_depth: 0.05
     flood_map_output_interval_seconds: null
     grid_size_multiplier: 1
-    subgrid: false
-    subgrid_pixels: null
+    subgrid: true
+    subgrid_pixels: 30
     overwrite: auto
     flood_risk: false
     coastal_only: false
@@ -77,10 +77,9 @@ hydrology:
     interflow_structural_depth_m: 2.0
     max_snow_holding_capacity_m: 2.0
     slope_dependent_soil_depth_factor: 10.0
-    regolith_vertical_conductivity_divisor: 10.0
     grassland_root_depth_m: 0.8
     bare_soil_crust_factor: 0.2
-    crust_formation_rain_mm: 50.0
+    crust_formation_rain_mm: 20.0
     saturated_hydraulic_conductivity_multiplier: 1.0
     vertical_saturated_hydraulic_conductivity_multiplier: 1.0
     variable_runoff_shape_beta_multiplier: 1.0
@@ -90,9 +89,8 @@ hydrology:
     runoff_concentration_factor: 1.0
   karst:
     capture_fraction: 1.0
-    release_time_days: 1.0
-    vertical_conductivity_multiplier: 10.0
-    drainage_response_time_days: 0.3
+    conduit_spacing_m: 500.0
+    epikarst_release_time_days: 10.0
   routing:
     max_threads: null
     fix_river_geometry_after_spinup: true
@@ -113,7 +111,6 @@ hydrology:
     river_depth:
       min_depth_m: 0.1
       shape_exponent: 0.5
-      use_observed_width_as_bankfull: true
 
 evaluation:
   discharge:

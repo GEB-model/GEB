@@ -54,7 +54,33 @@ def calculate_snow_thermal_conductivity_from_density(
     return snow_thermal_conductivity
 
 
-@njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
+# Snow water equivalent at which half of the ground is snow covered (m), the critical
+# water equivalent W_crn = 10 mm of Douville et al. (1995, eq. 7).
+SNOW_COVER_HALF_SWE_M: np.float32 = np.float32(0.010)
+
+
+@njit(cache=NUMBA_CACHE, inline="always")
+def get_snow_cover_fraction(snow_water_equivalent_m: np.float32) -> np.float32:
+    """Fraction of the ground covered by snow (0-1).
+
+    Douville, H., Royer, J.-F., & Mahfouf, J.-F. (1995). A new snow parameterization
+    for the Météo-France climate model. Part I. Climate Dynamics, 12, 21-35, eq. 7:
+    SWE / (SWE + 10 mm). Thin snow covers the ground only in patches, and the soil
+    shows through it, so both the surface albedo and the exchange of vapour with the
+    air move gradually from soil to snow as the snow builds up.
+
+    Args:
+        snow_water_equivalent_m: Snow water equivalent of the snowpack (m).
+
+    Returns:
+        Snow covered fraction of the ground (-), 0 without snow.
+
+    """
+    snow_m: np.float32 = max(snow_water_equivalent_m, np.float32(0.0))
+    return snow_m / (snow_m + SNOW_COVER_HALF_SWE_M)
+
+
+@njit(cache=NUMBA_CACHE, inline="always")
 def calculate_snow_net_radiation_flux(
     shortwave_radiation_W_per_m2: np.float32,
     longwave_radiation_W_per_m2: np.float32,
@@ -82,19 +108,11 @@ def calculate_snow_net_radiation_flux(
             - Net radiation flux into snow (W/m2).
             - Derivative of the net radiation with respect to snow temperature (W/m2/K).
     """
-    SWE_ALBEDO_EXTINCTION_PER_MM: np.float32 = np.float32(0.01)
-
-    # As snow depth (SWE) increases, snow cover becomes optically thick and obscures
-    # the underlying soil, transitioning the effective surface albedo from soil_albedo
-    # to the albedo of the snow itself.
-    albedo: np.float32 = soil_albedo + (snow_albedo - soil_albedo) * (
-        np.float32(1.0)
-        - np.exp(
-            -SWE_ALBEDO_EXTINCTION_PER_MM
-            * min(total_snow_water_equivalent_m, np.float32(10.0))
-            * np.float32(1000.0)
-        )
-    )
+    # The surface albedo is the mean of snow and soil weighted by the snow covered
+    # fraction (Douville et al., 1995, eq. 8).
+    albedo: np.float32 = soil_albedo + (
+        snow_albedo - soil_albedo
+    ) * get_snow_cover_fraction(total_snow_water_equivalent_m)
 
     attenuation_factor: np.float32 = get_canopy_radiation_attenuation(leaf_area_index)
 
@@ -258,7 +276,7 @@ def calculate_thermal_conductivity_saturated_soil_johansen_watt_per_meter_kelvin
     return thermal_conductivity_saturated
 
 
-@njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
+@njit(cache=NUMBA_CACHE, inline="always")
 def calculate_soil_thermal_conductivity(
     thermal_conductivity_saturated_unfrozen: np.float32,
     thermal_conductivity_saturated_frozen: np.float32,
@@ -324,7 +342,7 @@ def calculate_soil_thermal_conductivity(
     )
 
 
-@njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
+@njit(cache=NUMBA_CACHE, inline="always")
 def calculate_net_radiation_flux(
     shortwave_radiation_W_per_m2: np.float32,
     longwave_radiation_W_per_m2: np.float32,
@@ -463,7 +481,7 @@ def calculate_aerodynamic_conductance_W_per_m2_K(
     ) / aerodynamic_resistance_s_per_m
 
 
-@njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
+@njit(cache=NUMBA_CACHE, inline="always")
 def calculate_sensible_heat_flux(
     soil_temperature_C: np.float32,
     air_temperature_K: np.float32,
@@ -673,7 +691,7 @@ def get_temperature_and_frozen_fraction_from_enthalpy_scalar(
     return temperature_C, frozen_fraction
 
 
-@njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
+@njit(cache=NUMBA_CACHE, inline="always")
 def get_phase_state(
     enthalpy_J_per_m2: np.float32,
     latent_heat_areal_J_per_m2: np.float32,
@@ -734,24 +752,22 @@ def get_phase_state(
     return temperature_C, np.float32(1.0), alpha, beta
 
 
-@njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
-def apply_evaporative_cooling(
-    soil_enthalpy_top_layer_J_per_m2: np.float32,
+@njit(cache=NUMBA_CACHE, inline="always")
+def get_evaporative_cooling_J_per_m2(
     evaporation_m: np.float32,
     frozen_fraction_top_layer: np.float32,
 ) -> np.float32:
-    """Apply evaporative cooling to the top soil layer enthalpy.
+    """Latent heat that evaporation from the top soil layer takes from it.
 
-    Sublimation and vaporization can only occur if there is water available.
-    However, we assume evaporation has already been checked against available water.
+    Liquid water takes the heat of vaporization, ice that of sublimation. The
+    evaporation is assumed to be limited to the available water already.
 
     Args:
-        soil_enthalpy_top_layer_J_per_m2: Top-layer enthalpy (J/m2).
         evaporation_m: Amount of evaporation (m).
         frozen_fraction_top_layer: Frozen fraction of the top-layer water mass [0-1].
 
     Returns:
-        Updated top-layer enthalpy (J/m2).
+        Heat taken from the top layer (J/m2).
     """
     fraction_unfrozen = np.float32(1.0) - np.minimum(
         np.maximum(frozen_fraction_top_layer, np.float32(0.0)), np.float32(1.0)
@@ -765,12 +781,10 @@ def apply_evaporative_cooling(
         + (np.float32(1.0) - fraction_unfrozen) * LATENT_HEAT_SUBLIMATION_J_PER_KG
     )
 
-    energy_loss_J_per_m2 = evaporation_m * RHO_WATER_KG_PER_M3 * latent_heat
-
-    return soil_enthalpy_top_layer_J_per_m2 - energy_loss_J_per_m2
+    return evaporation_m * RHO_WATER_KG_PER_M3 * latent_heat
 
 
-@njit(cache=NUMBA_CACHE, inline="always", fastmath=True)
+@njit(cache=NUMBA_CACHE, inline="always")
 def apply_rain_heat_advection(
     soil_enthalpy_top_layer_J_per_m2: np.float32,
     liquid_water_input_m: np.float32,
@@ -1137,7 +1151,6 @@ def solve_soil_enthalpy_column(
             thermal_conductances_between_layer_centers_W_per_m2_K[layer_idx]
         )
 
-        alpha_im1 = dT_dH_linearized[layer_idx - 1]
         beta_im1 = beta_linearized[layer_idx - 1]
         alpha_i = dT_dH_linearized[layer_idx]
         beta_i = beta_linearized[layer_idx]
@@ -1171,7 +1184,6 @@ def solve_soil_enthalpy_column(
 
     alpha_last = dT_dH_linearized[last_idx]
     beta_last = beta_linearized[last_idx]
-    alpha_above = dT_dH_linearized[last_idx - 1]
     beta_above = beta_linearized[last_idx - 1]
 
     init_enthalpy_last = soil_enthalpies_J_per_m2[N_SOIL_LAYERS - 1]
@@ -1287,7 +1299,7 @@ def get_soil_heat_flux_net_of_evaporation(
 
     The soil energy solver balances radiation and sensible heat at the soil surface;
     the latent heat of evaporation from the soil and ponded water is removed from the
-    top layer afterwards (``apply_evaporative_cooling``). The heat that actually enters
+    top layer afterwards (``get_evaporative_cooling_J_per_m2``). The heat that actually enters
     the soil, the G of the Penman-Monteith reference, is the solver flux minus that
     latent heat. The evaporation of the previous hour is used, as the evaporation of
     the current hour depends on the reference evapotranspiration itself.

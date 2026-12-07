@@ -34,6 +34,7 @@ from .forest_restoration import ForestRestorationPotential
 from .frankfurter_currencies import FRANKFURTER
 from .gadm import GADM, GADM28
 from .gebco import GEBCO
+from .glhymps import GLHYMPS
 from .global_data_lab import GlobalDataLabShapefile
 from .global_exposure_model import GlobalExposureModel
 from .global_ocean_mean_dynamic_topography import GlobalOceanMeanDynamicTopography
@@ -46,11 +47,11 @@ from .grow import GROW
 from .gtsm import GTSM, GTSM_timeseries
 from .hydrolakes import HydroLakes
 from .input4mips import INPUT4MIPS
+from .koppen_geiger import KoppenGeiger
 from .lisflood import LISFLOOD
 from .lowder import Lowder
 from .merit_basins import MeritBasinsCatchments, MeritBasinsRivers
 from .merit_hydro import MeritHydroDir, MeritHydroElv
-from .merit_sword import MeritSword
 from .mirca2000 import MIRCA2000
 from .mirca_os_admin_boundaries import MIRCAOSAdminBoundaries
 from .mirca_os_crop_calendar import MIRCAOSCropCalendar
@@ -682,21 +683,6 @@ data_catalog: dict[str, dict[str, Any]] = {
             "license": "CC BY 4.0",
         },
     },
-    "recession_coefficient_globgm": {
-        "adapter": GlobGM(
-            folder="recession_coefficient_globgm",
-            local_version=1,
-            filename="recession_coefficient_globgm.nc",
-            cache="global",
-        ),
-        "url": "https://geo.public.data.uu.nl/vault-globgm/research-globgm%5B1669042611%5D/original/input/version_1.0/recession_coefficient_30sec.nc",
-        "source": {
-            "url": "https://geo.public.data.uu.nl/vault-globgm/research-globgm%5B1669042611%5D/original/input/version_1.0/",
-            "author": "Verkaik et al. (2024)",
-            "paper_doi": "10.5194/gmd-17-275-2024",
-            "license": "CC BY 4.0",
-        },
-    },
     "thickness_confining_layer_globgm": {
         "adapter": GlobGM(
             folder="thickness_confining_layer_globgm",
@@ -1181,34 +1167,54 @@ data_catalog: dict[str, dict[str, Any]] = {
             "license": "CC BY-NC-SA 4.0",
         },
     },
-    "merit_sword": {
-        "adapter": MeritSword(
-            folder="merit_sword",
+    "glhymps": {
+        "adapter": GLHYMPS(
+            folder="glhymps",
             local_version=1,
-            filename="merit_sword.zarr",
+            filename="GLHYMPS.gdb",
             cache="global",
         ),
-        "url": "https://zenodo.org/records/14675925/files/ms_translate.zip",
+        "url": "https://borealisdata.ca/api/access/datafile/72026",
         "source": {
-            "name": "MERIT-SWORD",
-            "version": "v0.4",
-            "license": "CC BY-NC-SA 4.0",
-            "url": "doi.org/10.5281/zenodo.14675925",
+            "name": "GLHYMPS 1.0: GLobal HYdrogeology MaPS of permeability and porosity",
+            "author": "Gleeson et al. (2014)",
+            "version": "1.0",
+            "license": "CC BY 4.0",
+            "url": "https://doi.org/10.5683/SP2/DLGXYO",
+            "paper_doi": "10.1002/2014GL059856",
+        },
+    },
+    "koppen_geiger": {
+        "adapter": KoppenGeiger(
+            folder="koppen_geiger_beck2018",
+            local_version=1,
+            filename="Beck_KG_V1_present_0p0083.tif",
+            cache="global",
+        ),
+        "url": "https://ndownloader.figshare.com/files/12407516",
+        "source": {
+            "name": "Present and future Köppen-Geiger climate classification maps at 1-km resolution",
+            "author": "Beck et al. (2018)",
+            "version": "V1 (present day, 1980-2016)",
+            "license": "CC BY 4.0",
+            "url": "https://doi.org/10.6084/m9.figshare.6396959",
+            "paper_doi": "10.1038/sdata.2018.214",
         },
     },
     "sword": {
         "adapter": Sword(
-            folder="sword",
+            folder="sword_v17b",
             local_version=1,
             filename="sword.gpkg",
             cache="global",
+            version="v17b",
         ),
-        "url": "https://zenodo.org/records/10013982/files/SWORD_v16_gpkg.zip",
+        "url": "https://zenodo.org/records/15299138/files/SWORD_v17b_gpkg.zip",
         "source": {
             "name": "SWORD",
-            "version": "v16",
+            "version": "v17b",
             "license": "CC BY 4.0",
-            "url": "doi.org/10.5281/zenodo.14727521",
+            "url": "https://doi.org/10.5281/zenodo.15299138",
         },
     },
     "open_building_map": {

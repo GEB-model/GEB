@@ -136,6 +136,7 @@ def _make_local_inertial(
         levee_depth_m=bankfull_depth_m,
         floodplain_side_slope_m_per_m=floodplain_side_slope_m_per_m,
         floodplain_profile_widths_m=np.zeros((n_cells, 10), dtype=np.float32),
+        floodplain_dead_storage_areas_m2=np.zeros((n_cells, 10), dtype=np.float32),
         waterbody_lake_area=waterbody_lake_area,
         waterbody_lake_factor=waterbody_lake_factor,
         waterbody_outflow_height=waterbody_outflow_height,

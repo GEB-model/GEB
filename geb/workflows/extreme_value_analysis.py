@@ -383,13 +383,13 @@ class ReturnPeriodModel:
         series: pd.Series = series.fillna(0)
 
         n_data_points_per_week: int = math.ceil(
-            pd.Timedelta("7D").value / series.index.freq.nanos  # ty:ignore[unresolved-attribute]
+            pd.Timedelta("7D").value / series.index.freq.nanos  # ty:ignore[missing-attribute]
         )
 
         self.series = series
         # Resample to daily maxima to ensure independence of observations (de-clustering)
         self.years_non_nan = (
-            (self.n_non_nan * self.series.index.freq.nanos) / pd.Timedelta(days=1).value  # ty:ignore[unresolved-attribute]
+            (self.n_non_nan * self.series.index.freq.nanos) / pd.Timedelta(days=1).value  # ty:ignore[missing-attribute]
         ) / 365.2425
 
         # Check for all-zero (or non-positive) series

@@ -1275,7 +1275,7 @@ def create_cluster_visualization_map(
     ctx.add_basemap(
         ax,
         crs=cluster_outlines_mercator.crs,
-        source=ctx.providers.OpenStreetMap.Mapnik,  # ty:ignore[unresolved-attribute]
+        source=ctx.providers.OpenStreetMap.Mapnik,  # ty:ignore[missing-attribute]
         headers=TILE_REQUEST_HEADERS,
         alpha=0.5,
         zoom="auto",
@@ -1688,7 +1688,7 @@ def create_riverine_mask(
         ldd.values,
         ftype="d8",
         mask=riverine_mask.values,
-        transform=np.array(ldd.rio.transform(recalc=True)),
+        transform=ldd.rio.transform(recalc=True),
         latlon=True,  # hydrography is specified in latlon
     )
 
@@ -2033,7 +2033,7 @@ class GEBModel(
         ldd_network = pyflwdir.from_array(
             ldd.values,
             ftype="d8",
-            transform=np.array(ldd.rio.transform(recalc=True)),
+            transform=ldd.rio.transform(recalc=True),
             latlon=True,
         )
 
@@ -2059,8 +2059,8 @@ class GEBModel(
             ).tolist()
             subbasins_grid = ldd_network.basins(
                 xy=(
-                    [lon for lon, lat in outlet_lonlats],
-                    [lat for lon, lat in outlet_lonlats],
+                    np.array([lon for lon, lat in outlet_lonlats]),
+                    np.array([lat for lon, lat in outlet_lonlats]),
                 ),
                 ids=rivers_outlets_for_basins.index,
             ).astype(np.int32)
@@ -2207,7 +2207,7 @@ class GEBModel(
         flow_raster: pyflwdir.FlwdirRaster = pyflwdir.from_array(
             ldd.values,
             ftype="d8",
-            transform=np.array(ldd.rio.transform(recalc=True)),
+            transform=ldd.rio.transform(recalc=True),
             latlon=True,
         )
 
@@ -2376,7 +2376,7 @@ class GEBModel(
         flow_raster = pyflwdir.from_array(
             d8_original_data,
             ftype="d8",
-            transform=np.array(transform),
+            transform=transform,
             latlon=True,  # hydrography is specified in latlon
             mask=d8_original_data
             != d8_original.attrs["_FillValue"],  # this mask is True within study area

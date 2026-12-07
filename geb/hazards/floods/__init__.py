@@ -387,7 +387,7 @@ class Floods(Module):
         forcing_grid: xr.DataArray = forcing_grid.rio.write_crs(self.model.crs)
 
         if self.config["forcing_method"] == "headwater_points":
-            simulation.set_headwater_forcing_from_grid(  # ty:ignore[unresolved-attribute]
+            simulation.set_headwater_forcing_from_grid(  # ty:ignore[missing-attribute]
                 discharge_grid=forcing_grid,
             )
 
@@ -503,7 +503,7 @@ class Floods(Module):
                 # find all basins where the discharge exceeds bankfull discharge during the event
                 subbasins_where_bankful_is_exceeded = (
                     max_discharge_per_river_during_event.loc[active_rivers.index]
-                    > active_rivers["return_period_2_years_daily_m3_per_s"]
+                    > active_rivers["bankfull_daily_m3_per_s"]
                 )
 
                 # select those basins and their downstream basins for simulation
@@ -1016,7 +1016,7 @@ class Floods(Module):
                     zoomlevel=12,
                     figsize=(11, 7),  # ty: ignore[invalid-argument-type]
                 )
-                flood_depth_return_period.plot(  # ty: ignore[missing-argument]
+                flood_depth_return_period.plot(
                     x="x",
                     y="y",
                     ax=ax,

@@ -12,13 +12,13 @@ from .constants import (
     LATENT_HEAT_SUBLIMATION_J_PER_KG,
     LATENT_HEAT_VAPORIZATION_J_PER_KG,
     MAX_SNOW_DENSITY_KG_PER_M3,
-    MIN_ACTIVE_SNOW_SWE_M,
     RHO_WATER_KG_PER_M3,
     SPECIFIC_HEAT_CAPACITY_ICE_J_PER_KG_K,
     SPECIFIC_HEAT_CAPACITY_WATER_J_PER_KG_K,
 )
 from .energy import (
     calculate_aerodynamic_conductance_W_per_m2_K,
+    get_snow_cover_fraction,
 )
 
 # Max top-layer SWE that can accumulate before excess flows to the bottom
@@ -32,6 +32,32 @@ GRAVITY_M_PER_S2: np.float32 = np.float32(9.81)
 
 # Floating point epsilon for mass balance checks.
 EPSILON_M: np.float64 = np.float64(1e-14)
+
+
+@njit(cache=NUMBA_CACHE, inline="always")
+def get_snow_depth_m(
+    snow_water_equivalent_top_m: np.float64,
+    snow_density_top_kg_per_m3: np.float32,
+    snow_water_equivalent_bottom_m: np.float64,
+    snow_density_bottom_kg_per_m3: np.float32,
+) -> np.float32:
+    """Depth of the two-layer snowpack (m).
+
+    Args:
+        snow_water_equivalent_top_m: Snow water equivalent of the top layer (m).
+        snow_density_top_kg_per_m3: Density of the top layer (kg/m3).
+        snow_water_equivalent_bottom_m: Snow water equivalent of the bottom layer (m).
+        snow_density_bottom_kg_per_m3: Density of the bottom layer (kg/m3).
+
+    Returns:
+        Snow depth (m).
+    """
+    return np.float32(
+        snow_water_equivalent_top_m * RHO_WATER_KG_PER_M3 / snow_density_top_kg_per_m3
+        + snow_water_equivalent_bottom_m
+        * RHO_WATER_KG_PER_M3
+        / snow_density_bottom_kg_per_m3
+    )
 
 
 @njit(cache=NUMBA_CACHE, inline="always")
@@ -187,9 +213,8 @@ def compact_snow_density(
     return min(compacted_density_kg_per_m3, MAX_SNOW_DENSITY_KG_PER_M3)
 
 
-# Bivariate logistic regression of the snowfall probability on air temperature (degC)
-# and relative humidity (%), fitted to 17.8 million precipitation observations in the
-# Northern Hemisphere (Jennings et al., 2018, Nature Communications 9: 1148).
+# Logistic regression of snowfall probability on air temperature (degC) and relative
+# humidity (%): Jennings et al. (2018, Nat. Commun. 9: 1148, eq. 3, Suppl. Table 2).
 SNOW_FRACTION_LOGISTIC_INTERCEPT: np.float32 = np.float32(-10.04)
 SNOW_FRACTION_LOGISTIC_TEMPERATURE_PER_C: np.float32 = np.float32(1.41)
 SNOW_FRACTION_LOGISTIC_HUMIDITY_PER_PERCENT: np.float32 = np.float32(0.09)
@@ -203,11 +228,10 @@ def discriminate_precipitation(
 ) -> tuple[np.float32, np.float32]:
     """Split precipitation into snowfall and rainfall.
 
-    The snowfall fraction follows the bivariate logistic regression on air temperature
-    and relative humidity of Jennings et al. (2018). Precipitation falls as a mix of
-    rain and snow between about -1 and +3 degC; in saturated air half of it is snow at
-    about 0.7 degC, and in drier air snow persists to higher temperatures because
-    evaporative cooling keeps the falling hydrometeors frozen.
+    The snowfall probability of Jennings et al. (2018), a logistic function of air
+    temperature and relative humidity, is used as the snow fraction. In saturated air
+    it is 50 % at about 0.7 degC; drier air keeps snow up to higher temperatures
+    (evaporative cooling).
 
     Args:
         precipitation_m_per_hour: Precipitation rate (m/hour).
@@ -248,11 +272,11 @@ def update_snow_albedo(
 ) -> np.float32:
     """Update the albedo of the snowpack as snow ages and fresh snow falls.
 
-    Follows Douville et al. (1995), as used in ISBA: dry snow darkens linearly by
-    0.008 per day, melting (wet) snow decays exponentially towards 0.5 with a rate
-    of 0.24 per day, and snowfall restores the albedo towards that of fresh snow
-    (0.85) in proportion to the new snow, with full refresh for 10 mm of water
-    equivalent. Without snow the albedo is reset to that of fresh snow.
+    Ageing follows Douville et al. (1995, eq. 18-19): dry snow darkens by 0.008 per
+    day, wet snow decays towards 0.5 at 0.24 per day, within 0.50-0.85. Snowfall
+    restores the albedo towards 0.85 in proportion to the new snow, fully at 10 mm
+    SWE (Douville et al. use a 10 mm threshold, too abrupt for hourly steps).
+    Without snow the albedo is reset to 0.85.
 
     Args:
         snow_albedo: Current snow albedo (-).
@@ -818,13 +842,10 @@ def update_snow_mass_and_phase(
             wind_10m_m_per_s,
         )
     )
-    # A trace of snow covers only part of the ground, and vapour is exchanged only over
-    # that part. The covered fraction rises linearly to full cover at the SWE from which
-    # the soil counts as snow covered (see limit_evaporation_under_snow). Without this,
-    # wet snow traces at a few degC in humid air condensed many times their own mass
-    # each hour.
-    snow_cover_fraction: np.float32 = np.float32(
-        min(np.float64(1.0), (swe_top_m + swe_bottom_m) / MIN_ACTIVE_SNOW_SWE_M)
+    # Vapour is exchanged only over the snow-covered part; otherwise thin wet snow in
+    # warm humid air condenses many times its own mass each hour.
+    snow_cover_fraction: np.float32 = get_snow_cover_fraction(
+        np.float32(swe_top_m + swe_bottom_m)
     )
     latent_heat_flux_W_per_m2 = latent_heat_flux_W_per_m2 * snow_cover_fraction
     sublimation_rate_m_per_hour = sublimation_rate_m_per_hour * snow_cover_fraction

@@ -5,7 +5,6 @@ from typing import Any
 import numba as nb
 import numpy as np
 
-from geb.geb_types import TwoDArrayUint32, TwoDArrayUint64
 from geb.numba_config import NUMBA_CACHE
 
 from . import geohash
@@ -53,7 +52,7 @@ def find_neighbors_numba(
     miny: float | int,
     maxy: float | int,
     grid: str,
-) -> TwoDArrayUint32 | TwoDArrayUint64:
+) -> np.ndarray[tuple[int, int], np.dtype[np.uint32 | np.uint64]]:
     """Find neighbors for agents using geohash-based spatial indexing.
 
     This is a numba-compiled function that efficiently finds neighboring agents
@@ -84,7 +83,7 @@ def find_neighbors_numba(
     # TODO: Fix the issue with set type inference in numba. This is only important for
     # n_neighbor > 20. The current implementation is not efficient for n_neighbor > 20.
     nanvalue = np.iinfo(dtype).max  # use the maximum value of uint as nanvalue
-    neighbors: TwoDArrayUint32 | TwoDArrayUint64 = np.full(
+    neighbors: np.ndarray[tuple[int, int], np.dtype[np.uint32 | np.uint64]] = np.full(
         (map_search_source_to_target.size, n_neighbor), nanvalue, dtype=dtype
     )
     n_unique_hashcodes = search_target_unique_hashcodes.size
@@ -171,7 +170,7 @@ def find_neighbors_numba(
                 #     selected_agents = set()
 
                 for i in range(n_neighbor):
-                    r = np.random.randint(0, J + 1)
+                    r = int(np.random.randint(0, J + 1))
                     if (
                         r >= search_target_agent_index
                     ):  # ensure we do not pick the agent itself and include the last agent

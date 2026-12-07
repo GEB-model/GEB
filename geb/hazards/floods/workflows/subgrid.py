@@ -54,6 +54,8 @@ from rasterio.features import geometry_mask
 from rasterio.windows import Window
 from scipy.interpolate import griddata
 
+from geb.numba_config import NUMBA_CACHE
+
 if TYPE_CHECKING:
     from hydromt_sfincs import SfincsModel
 
@@ -61,7 +63,7 @@ if TYPE_CHECKING:
 HUTHRESH: float = 0.01
 
 
-@njit(nogil=True, cache=True)
+@njit(cache=NUMBA_CACHE)
 def _conveyance_table(
     elevation: np.ndarray, manning: np.ndarray, nr_levels: int, huthresh: float
 ) -> tuple[float, float, np.ndarray, np.ndarray, np.ndarray, float, float]:
@@ -189,7 +191,7 @@ def _conveyance_table(
     return zmin, zmax, havg, nrep, pwet, ffit, navg
 
 
-@njit(nogil=True, cache=True)
+@njit(cache=NUMBA_CACHE)
 def _process_block_tables(
     mask: np.ndarray,
     elevation: np.ndarray,
@@ -399,7 +401,7 @@ def sfincs_uv_indices(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndar
     return index_nm, index_mu1, index_nu1
 
 
-def _column_major_to_grid(values: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+def _column_major_to_grid(values: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
     """Reshapes a column-major flattened array back to a (rows, cols) grid.
 
     Args:
@@ -451,7 +453,7 @@ _PROJECTION_LATTICE_PIXELS: int = 32
 _SEGMENT_INDEX_CELL_SIZE: float = 200.0
 
 
-@njit(nogil=True, cache=True)
+@njit(cache=NUMBA_CACHE)
 def _build_segment_index(
     x0: np.ndarray,
     y0: np.ndarray,
@@ -505,7 +507,7 @@ def _build_segment_index(
     return starts, segments
 
 
-@njit(nogil=True, cache=True)
+@njit(cache=NUMBA_CACHE)
 def _locate_on_nearest_segment(
     px: np.ndarray,
     py: np.ndarray,
@@ -521,7 +523,7 @@ def _locate_on_nearest_segment(
     cell_size: float,
     n_cells_x: int,
     n_cells_y: int,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Nearest segment of each point and the position of the point projected on it.
 
     Exact nearest-segment search: the index cells are searched in rings of growing
@@ -893,10 +895,8 @@ def bank_referenced_river_bed_points(
         (position // segment_length[river]).astype(np.int64), n_segments[river] - 1
     )
     segment_id: np.ndarray = (np.cumsum(n_segments) - n_segments)[river] + segment
-    samples = pd.DataFrame(
-        {"segment": np.tile(segment_id, 2), "elevation": bank_elevation}
-    ).dropna()
-    median_bank: pd.Series = samples.groupby("segment")["elevation"].median()
+    samples = pd.Series(bank_elevation, index=np.tile(segment_id, 2)).dropna()
+    median_bank: pd.Series = samples.groupby(level=0).median()
 
     segment_river: np.ndarray = np.repeat(np.arange(len(lines)), n_segments)
     segment_number: np.ndarray = np.arange(segment_river.size) - np.repeat(
@@ -1915,11 +1915,17 @@ def build_subgrid(
                     dep_tif.write(
                         result.elevation,
                         1,
-                        window=Window(
-                            result.block.col_start * refi,
-                            result.block.row_start * refi,
-                            result.elevation.shape[1],
-                            result.elevation.shape[0],
+                        window=Window.from_slices(
+                            (
+                                result.block.row_start * refi,
+                                result.block.row_start * refi
+                                + result.elevation.shape[0],
+                            ),
+                            (
+                                result.block.col_start * refi,
+                                result.block.col_start * refi
+                                + result.elevation.shape[1],
+                            ),
                         ),
                     )
                     main_seconds["writing GeoTIFF"] += time.perf_counter() - main_start

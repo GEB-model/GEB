@@ -161,7 +161,7 @@ def pixels_to_coords(
         raise ValueError("Cannot convert rotated maps")
 
 
-@njit(parallel=False)
+@njit(parallel=False, cache=NUMBA_CACHE)
 def sample_from_map(
     array: np.ndarray,
     coords: np.ndarray,
@@ -345,7 +345,7 @@ def coord_to_pixel(
         raise ValueError("Cannot convert rotated maps")
 
 
-@njit(parallel=True)
+@njit(parallel=True, cache=NUMBA_CACHE)
 def coords_to_pixels(
     coords: np.ndarray,
     gt: tuple[float, float, float, float, float, float],

@@ -17,8 +17,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import xarray as xr
-import xclim.indices as xci
-import xclim.indices.stats as xcistats
+import xclim.compute as xci
+import xclim.compute.stats as xcistats
 from dateutil.relativedelta import relativedelta
 from matplotlib import colormaps as mcolormaps
 from matplotlib.colors import ListedColormap
@@ -191,8 +191,8 @@ def plot_normal_forcing(
         transform=ccrs.PlateCarree(),
     )
     plt.colorbar(im, ax=ax, label=da.attrs.get("units", ""))
-    ax.coastlines()  # ty:ignore[unresolved-attribute]
-    ax.add_feature(cfeature.BORDERS, linestyle=":")  # ty:ignore[unresolved-attribute]
+    ax.coastlines()  # ty:ignore[missing-attribute]
+    ax.add_feature(cfeature.BORDERS, linestyle=":")  # ty:ignore[missing-attribute]
 
     # Add region shapefile boundary
     geom_mask.boundary.plot(
@@ -450,7 +450,7 @@ def create_gif_climate_data_over_time(
             da_plot = da_plot.cumsum(dim="time")  # convert to accumulated precipitation
             ylabel = "mm"  # set y-axis label
             name += "_accumulated"
-            viridis = cm.get_cmap("viridis")  # ty:ignore[unresolved-attribute]
+            viridis = cm.get_cmap("viridis")  # ty:ignore[missing-attribute]
             viridis_colors = viridis(
                 np.linspace(0, 1, 25)
             )  # The more colors, the smoother the gradient but more movement in cbar during animation
@@ -543,7 +543,7 @@ def create_gif_climate_data_over_time(
                 ctx.add_basemap(
                     ax,
                     crs="EPSG:4326",
-                    source=ctx.providers.OpenStreetMap.Mapnik,  # ty:ignore[unresolved-attribute]
+                    source=ctx.providers.OpenStreetMap.Mapnik,  # ty:ignore[missing-attribute]
                     headers=TILE_REQUEST_HEADERS,
                     zorder=0,
                 )

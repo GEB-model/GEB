@@ -1394,7 +1394,7 @@ def crop_profit_difference_total(
     return gains, new_farmer_id
 
 
-@njit
+@njit(cache=NUMBA_CACHE)
 def gev_ppf_scalar(u: float, c: float, loc: float, scale: float) -> float:
     """Scalar GEV inverse CDF.
 

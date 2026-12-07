@@ -6,7 +6,7 @@ import geopandas as gpd
 import numpy as np
 import xarray as xr
 from rasterio.features import rasterize
-from scipy.spatial import cKDTree  # ty: ignore[unresolved-import]
+from scipy.spatial import KDTree
 from shapely.ops import transform as shapely_transform
 
 
@@ -349,7 +349,7 @@ def _burn(
 
     for river in river_network:
         xs_m, ys_m = to_m(river["xs"], river["ys"])
-        tree = cKDTree(np.c_[xs_m, ys_m])
+        tree = KDTree(np.c_[xs_m, ys_m])
 
         effective_width_m = river["width"]
         poly = shapely_transform(

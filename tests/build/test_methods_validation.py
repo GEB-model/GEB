@@ -22,7 +22,7 @@ class MockLogger(logging.Logger):
         self.warnings: list[str] = []
         self.infos: list[str] = []
 
-    def warning(self, msg: str, *args: Any, **kwargs: Any) -> None:
+    def warning(self, msg: object, *args: Any, **kwargs: Any) -> None:
         """Capture warning message.
 
         Args:
@@ -30,9 +30,9 @@ class MockLogger(logging.Logger):
             args: Positional arguments.
             kwargs: Keyword arguments.
         """
-        self.warnings.append(msg)
+        self.warnings.append(str(msg))
 
-    def info(self, msg: str, *args: Any, **kwargs: Any) -> None:
+    def info(self, msg: object, *args: Any, **kwargs: Any) -> None:
         """Capture info message.
 
         Args:
@@ -40,7 +40,7 @@ class MockLogger(logging.Logger):
             args: Positional arguments.
             kwargs: Keyword arguments.
         """
-        self.infos.append(msg)
+        self.infos.append(str(msg))
 
 
 @pytest.fixture

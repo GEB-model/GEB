@@ -637,6 +637,7 @@ def test_model_checkpoint_helpers(tmp_path: Path) -> None:
     """Test GEBModel checkpoint path generation, listing, and resolution."""
     import datetime
     import json
+    from typing import cast
 
     from geb.model import GEBModel
 
@@ -674,7 +675,7 @@ def test_model_checkpoint_helpers(tmp_path: Path) -> None:
         get_latest_checkpoint = GEBModel.get_latest_checkpoint
         _resolve_checkpoint_to_load = GEBModel._resolve_checkpoint_to_load
 
-    m = MockModel()
+    m = cast(GEBModel, MockModel())
 
     # Test format_timestamp
     assert m.format_timestamp(datetime.datetime(1980, 1, 1)) == "1980-01-01"

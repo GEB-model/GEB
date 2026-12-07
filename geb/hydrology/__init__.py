@@ -27,7 +27,6 @@ import numba
 import numpy as np
 
 from geb.geb_types import (
-    ArrayFloat32,
     ArrayFloat64,
 )
 from geb.hydrology.HRUs import Data
@@ -180,7 +179,7 @@ class Hydrology(Data, Module):
         """Get the current water storage in the land surface components.
 
         Includes snow, liquid water in snow, interception, soil water content,
-        and topwater. Uses float64 for accuracy.
+        topwater and the water held in the macropores. Uses float64 for accuracy.
 
         Returns:
             Total land surface water storage (m3).
@@ -190,7 +189,7 @@ class Hydrology(Data, Module):
             self.HRU.var.liquid_water_in_snow_m,
             self.HRU.var.interception_storage_m,
             self.HRU.var.water_content_m,
-            self.HRU.var.topwater_m,
+            self.HRU.var.topwater_m + self.HRU.var.macropore_storage_m,
             self.HRU.var.cell_area,
         )
 
@@ -248,7 +247,10 @@ class Hydrology(Data, Module):
         Returns:
             Total karst water storage (m3), summed with float64 precision.
         """
-        return (self.karst.storage_m * self.grid.var.cell_area).sum(dtype=np.float64)
+        return (
+            (self.karst.storage_m + self.karst.epikarst_storage_m)
+            * self.grid.var.cell_area
+        ).sum(dtype=np.float64)
 
     def get_transmission_loss_storage_m3(self) -> np.float64:
         """Get the current pending riverbed transmission loss storage awaiting groundwater recharge.
@@ -312,27 +314,24 @@ class Hydrology(Data, Module):
         if __debug__:
             influx += pr_total_m3
 
-        karst_capture_m: ArrayFloat32
-        karst_soil_recharge_m: ArrayFloat32
-        karst_recharge_m: ArrayFloat64
-        karst_overflow_m: ArrayFloat64
+        karst_conduit_discharge_m: ArrayFloat64
+        karst_matrix_recharge_m: ArrayFloat64
         (
-            karst_recharge_m,
-            karst_capture_m,
-            karst_soil_recharge_m,
-            karst_overflow_m,
+            karst_conduit_discharge_m,
+            karst_matrix_recharge_m,
         ) = self.karst.step(overland_runoff_m, interflow_m, groundwater_recharge_m)
 
         interflow_m = self.to_grid(HRU_data=interflow_m)
         overland_runoff_m = self.to_grid(HRU_data=overland_runoff_m)
+        # the conduits discharge evenly over the day
         overland_runoff_m += (
-            karst_overflow_m[np.newaxis, :] / np.float32(24.0)
+            karst_conduit_discharge_m[np.newaxis, :] / np.float32(24.0)
         ).astype(np.float32)
         groundwater_recharge_m = self.to_grid(HRU_data=groundwater_recharge_m)
+        # epikarst leakage plus overflow recharge the rock matrix
+        groundwater_recharge_m += karst_matrix_recharge_m.astype(np.float32)
         capillar_rise_m = self.to_grid(HRU_data=capillar_rise_m)
         self.grid.var.capillar = capillar_rise_m
-
-        groundwater_recharge_m += karst_recharge_m.astype(np.float32)
 
         if __debug__:
             outflux_m3: np.float64 = (
