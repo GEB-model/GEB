@@ -3194,6 +3194,31 @@ class CropFarmers(AgentBaseClass):
                 dropped_worst_points = bool(drop_k and len(Xv) > drop_k + 1)
                 X_fit = Xv2 if dropped_worst_points else Xv
                 y_fit = np.exp(ln_y2) if dropped_worst_points else yv
+                if len(agent_idx) <= 10 and len(yv) >= 2 and np.all(yv == yv[0]):
+                    farmer_income = np.asarray(self.var.yearly_income[agent_idx, :])
+                    farmer_potential_income = np.asarray(
+                        self.var.yearly_potential_income[agent_idx, :]
+                    )
+                    farmer_yield_ratio = farmer_income / np.where(
+                        farmer_potential_income > 0,
+                        farmer_potential_income,
+                        np.nan,
+                    )
+                    print(
+                        "GROUP_RAW_INCOME",
+                        f"date={self.model.current_time}",
+                        f"run={self.model.run_name}",
+                        f"group={g}",
+                        f"agent_positions={agent_idx.tolist()}",
+                        f"valid_year_mask={valid.tolist()}",
+                        f"income_valid_years={farmer_income[:, valid].tolist()}",
+                        f"potential_income_valid_years={farmer_potential_income[:, valid].tolist()}",
+                        f"yield_ratio_valid_years={farmer_yield_ratio[:, valid].tolist()}",
+                        f"spei_probability_valid_years={np.asarray(self.var.yearly_SPEI_probability[agent_idx, :])[:, valid].tolist()}",
+                        f"crop_calendar={np.asarray(self.var.crop_calendar[agent_idx, :, :]).tolist()}",
+                        f"pr_classes={np.asarray(self.pr_class[agent_idx]).tolist()}",
+                        flush=True,
+                    )
                 adaptation_combinations, adaptation_counts = np.unique(
                     np.asarray(self.var.adaptations[agent_idx, :], dtype=np.int8),
                     axis=0,
@@ -3224,6 +3249,30 @@ class CropFarmers(AgentBaseClass):
                     f"adaptation_counts={adaptation_counts.tolist()}",
                     flush=True,
                 )
+
+            # A constant group-mean ratio has undefined R2 but a finite flat relation.
+            if (
+                np.isnan(r2)
+                and len(Xv) >= 2
+                and np.isfinite(Xv).all()
+                and np.isfinite(yv).all()
+                and np.all(yv == yv[0])
+            ):
+                a = float(yv[0])
+                b = 0.0
+                a_array[g] = a
+                b_array[g] = b
+                print(
+                    "GROUP_CONSTANT_Y_FALLBACK",
+                    f"date={self.model.current_time}",
+                    f"run={self.model.run_name}",
+                    f"group={g}",
+                    f"n_farmers={len(agent_idx)}",
+                    f"n_valid_years={len(Xv)}",
+                    f"constant_y={a}",
+                    flush=True,
+                )
+                continue
 
             if np.isnan(r2):
                 raise ValueError(f"Group {g} has insufficient valid data for fitting.")
