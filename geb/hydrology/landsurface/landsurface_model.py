@@ -50,6 +50,7 @@ from geb.workflows import TimingModule
 from geb.workflows.dt import map_date_to_dekad
 from geb.workflows.numba_stack_array import stack_empty
 
+from ..karst import get_karst_presence
 from ..landcovers import (
     FOREST,
     GRASSLAND_LIKE,
@@ -109,6 +110,7 @@ from .potential_evapotranspiration import (
     get_daily_wind_and_minimum_relative_humidity,
     get_evergreen_leaf_area_index,
     get_forest_leaf_area_index_with_evergreen,
+    get_forest_woody_area_index,
     get_hourly_weather,
     get_potential_transpiration_and_soil_evaporation,
     get_reference_evapotranspiration,
@@ -117,6 +119,7 @@ from .potential_evapotranspiration import (
     update_crop_heat_units,
 )
 from .redistribution import (
+    FIELD_DRAIN_DEPTH_M,
     distribute_soil_water_ross,
 )
 from .run_on import get_run_on_m
@@ -209,6 +212,7 @@ def land_surface_model(
     macropore_infiltration_capacity_m_per_s: ArrayFloat32,
     karst_bypass_fraction: ArrayFloat32,
     structure_reaches_regolith: ArrayBool,
+    drain_spacing_m: ArrayFloat32,
     bare_soil_crust_factor: np.float32,
     crust_formation_rain_m: np.float32,
 ) -> tuple[
@@ -318,6 +322,7 @@ def land_surface_model(
         interflow_structural_depth_m: e-folding depth (m) of the structural lateral conductivity.
         macropore_infiltration_capacity_m_per_s: Macropore infiltration capacity per HRU (m/s).
         karst_bypass_fraction: Share of each HRU on karst (0-1), where macropore water passes the soil into the karst rock.
+        drain_spacing_m: Spacing of field drains per HRU (m); 0 where not drained.
         structure_reaches_regolith: True per HRU where the layer below the soil
             profile is unconsolidated sediment, into which the soil structure
             continues (the cell's dominant substrate).
@@ -919,6 +924,9 @@ def land_surface_model(
                 bare_soil_crust_factor,
                 crust_formation_rain_m,
             )
+            field_drain_depth_cell_m: np.float32 = np.float32(0.0)
+            if drain_spacing_m[i] > np.float32(0.0):
+                field_drain_depth_cell_m = FIELD_DRAIN_DEPTH_M
             (
                 topwater_m_cell,
                 direct_runoff_m,
@@ -955,6 +963,7 @@ def land_surface_model(
                 new_surface_water_input_m=new_surface_water_input_m,
                 rainfall_lookup_table=rainfall_lookup_table,
                 slope_m_per_m=slope_m_per_m[i],
+                field_drain_depth_m=field_drain_depth_cell_m,
                 dunne_effective_saturation=dunne_effective_saturation,
                 macropore_infiltration_capacity_m_per_s=macropore_infiltration_capacity_m_per_s[
                     i
@@ -1030,6 +1039,7 @@ def land_surface_model(
                 max_capillary_rise_m=remaining_capillary_rise_m,
                 interflow_structural_depth_m=interflow_structural_depth_m,
                 base_perched_fraction=base_perched_fraction,
+                drain_spacing_m=drain_spacing_m[i],
                 structural_vertical_conductivity_m_per_s=structural_vertical_conductivity_cell_m_per_s,
                 structure_reaches_regolith=structure_reaches_regolith[i],
             )
@@ -1097,6 +1107,12 @@ def land_surface_model(
                 wfc_m=field_capacity_m,
                 wwp_m=wilting_point_m,
                 soil_layer_height_m=soil_layer_height_cell,
+                ws_top_m=saturated_water_content_m[0],
+                bubbling_pressure_top_m_positive=bubbling_pressure_cell[0],
+                lambda_top=lambda_pore_size_cell[0],
+                wind_10m_m_per_s=wind_10m_m_per_s,
+                tas_K=tas_2m_K_this_hour,
+                leaf_area_index=leaf_area_index[i],
             )
             bare_soil_evaporation[i] += bare_soil_evaporation_m_cell_hour
             soil_surface_evaporation_previous_hour_m = (
@@ -1272,6 +1288,7 @@ class LandSurfaceInputs(NamedTuple):
     macropore_infiltration_capacity_m_per_s: ArrayFloat32
     karst_bypass_fraction: ArrayFloat32
     structure_reaches_regolith: ArrayBool
+    drain_spacing_m: ArrayFloat32
     bare_soil_crust_factor: np.float32
     crust_formation_rain_m: np.float32
     deep_soil_temperature_C: ArrayFloat32
@@ -1458,6 +1475,7 @@ class LandSurface(LandSurfaceSoilProperties, LandSurfaceBalanceChecks, Module):
             macropore_infiltration_capacity_m_per_s=macropore_infiltration_capacity_m_per_s,
             karst_bypass_fraction=self.karst_bypass_fraction,
             structure_reaches_regolith=self.structure_reaches_regolith,
+            drain_spacing_m=self.get_drain_spacing_m(),
             bare_soil_crust_factor=np.float32(
                 self.model.config["hydrology"]["landsurface"]["bare_soil_crust_factor"]
             ),
@@ -1691,6 +1709,16 @@ class LandSurface(LandSurfaceSoilProperties, LandSurfaceBalanceChecks, Module):
                     ),
                 )
             )
+            self._leaf_area_index_forest_woody: ArrayFloat32 = (
+                get_forest_woody_area_index(
+                    self.hydrology.grid.load3d(
+                        self.model.files["other"]["vegetation/leaf_area_index_forest"]
+                    ),
+                    self.hydrology.grid.load2d(
+                        self.model.files["grid"]["vegetation/forest_evergreen_fraction"]
+                    ),
+                )
+            )
             self._snow_holding_capacity_m: ArrayFloat32 = get_snow_holding_capacity_m(
                 self.HRU.var.slope_m_per_m,
                 self.model.config["hydrology"]["landsurface"][
@@ -1910,6 +1938,9 @@ class LandSurface(LandSurfaceSoilProperties, LandSurfaceBalanceChecks, Module):
                 dekad
             ],
             leaf_area_index_forest_evergreen=self._leaf_area_index_forest_evergreen[
+                self.HRU.var.HRU_to_grid
+            ],
+            leaf_area_index_forest_woody=self._leaf_area_index_forest_woody[
                 self.HRU.var.HRU_to_grid
             ],
             evergreen_activity=evergreen_activity[self.HRU.var.HRU_to_grid],
@@ -2180,6 +2211,55 @@ class LandSurface(LandSurfaceSoilProperties, LandSurfaceBalanceChecks, Module):
         transpiration_m = transpiration_m + groundwater_transpiration_m
         # taken from groundwater with the capillary rise
         capillar_rise_m = capillar_rise_m + groundwater_transpiration_m
+
+        # Transpiration from the epikarst: roots in the rock fissures below the soil
+        # take up the water held there. Plants whose roots reach
+        # below the soil take the demand that soil and groundwater did not meet, up to
+        # the epikarst store of the karst part of the cell.
+        karst = self.hydrology.karst
+        roots_reach_rock = root_depth_m >= self.HRU.var.soil_layer_height_m[
+            :, :REGOLITH_LAYER_INDEX
+        ].sum(axis=1)
+        epikarst_demand_m: ArrayFloat32 = np.where(
+            plants_are_active & roots_reach_rock,
+            np.maximum(potential_transpiration_m - transpiration_m, 0.0)
+            * get_karst_presence(
+                self.hydrology.to_HRU(data=karst.karst_fraction),
+                self.HRU.var.land_use_type,
+            ),
+            0.0,
+        ).astype(np.float32)
+        n_grid_cells: int = self.grid.var.cell_area.size
+        epikarst_demand_m3: ArrayFloat64 = np.bincount(
+            self.HRU.var.HRU_to_grid,
+            weights=epikarst_demand_m.astype(np.float64) * self.HRU.var.cell_area,
+            minlength=n_grid_cells,
+        )
+        epikarst_available_m3: ArrayFloat64 = (
+            karst.epikarst_storage_m * self.grid.var.cell_area
+        )
+        epikarst_supplied_share: ArrayFloat64 = np.divide(
+            np.minimum(epikarst_available_m3, epikarst_demand_m3),
+            epikarst_demand_m3,
+            out=np.zeros(n_grid_cells, dtype=np.float64),
+            where=epikarst_demand_m3 > 0.0,
+        )
+        epikarst_transpiration_m: ArrayFloat32 = (
+            epikarst_demand_m * epikarst_supplied_share[self.HRU.var.HRU_to_grid]
+        ).astype(np.float32)
+        epikarst_storage_m: ArrayFloat64 = karst.epikarst_storage_m  # updated in place
+        epikarst_storage_m -= (
+            np.bincount(
+                self.HRU.var.HRU_to_grid,
+                weights=epikarst_transpiration_m.astype(np.float64)
+                * self.HRU.var.cell_area,
+                minlength=n_grid_cells,
+            )
+            / self.grid.var.cell_area
+        )
+        # the uptake is at most the store; this only removes rounding below zero
+        np.maximum(epikarst_storage_m, 0.0, out=epikarst_storage_m)
+        transpiration_m = transpiration_m + epikarst_transpiration_m
 
         # evaporated irrigation losses (e.g. sprinkler drift) never reach the crop,
         # so they do not count towards the crop evapotranspiration used for yield

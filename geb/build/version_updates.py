@@ -20,6 +20,7 @@ VERSION_UPDATES: dict[str, list[str]] = {
         "[update-method;setup_floodplains]",
         "[update-method;setup_river_surface]",
         "[update-method;setup_bankfull_return_period]",
+        "[update-method;setup_poorly_drained_soil]",
         "[update-method;setup_weathered_rock]",
     ],
     "1.0.0b39": [

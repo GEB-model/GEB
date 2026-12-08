@@ -52,6 +52,11 @@ from .model import ModFlowSimulation
 # Wetted perimeter of the streams that drain the aquifer (m), for the radial flow
 # resistance near the stream. The resistance depends on it only logarithmically.
 STREAM_WETTED_PERIMETER_M: float = 3.0
+# Thinnest saturated aquifer that carries river seepage away (m). Where the head lies
+# at or below the bottom of the top layer, the water that seeps from the river still
+# enters the layer and spreads in a thin saturated zone on its bottom; without a
+# minimum thickness a dry layer would take no water at all.
+MIN_SEEPAGE_SATURATED_THICKNESS_M: float = 0.1
 
 # Shortest distance from the divide to the active drainage network (m): the saturated
 # fraction comes from subgrid pixels of 1.5 arc-seconds (about 45 m), so the edge of the
@@ -157,7 +162,10 @@ def get_water_table_depth_per_zone(
     under the divide; the cell head is its mean (pi/4 of the maximum), so at a
     position x along the hillslope (0 at the stream, 1 at the divide) the water table
     lies (4 / pi) sqrt(1 - (1 - x)^2) times the head above the stream. A head below the
-    stream gives a flat water table at the stream level.
+    stream gives a flat water table at the head: the stream then loses water to the
+    aquifer (riverbed seepage in routing), but does not hold the water table up under
+    the land, so the soil of the valley bottom is not fed from an aquifer that lies far
+    below it.
 
     Args:
         head_above_stream_m: Height of the cell head above the stream level of the cell (m).
@@ -170,8 +178,10 @@ def get_water_table_depth_per_zone(
     shape = np.float32(4.0 / np.pi) * np.sqrt(
         np.clip(np.float32(1.0) - (np.float32(1.0) - zone_position) ** 2, 0.0, 1.0)
     )
-    water_table_above_stream_m = (
-        np.maximum(head_above_stream_m, np.float32(0.0)) * shape
+    water_table_above_stream_m = np.where(
+        head_above_stream_m > np.float32(0.0),
+        head_above_stream_m * shape,
+        head_above_stream_m,
     )
     return np.maximum(
         zone_height_above_stream_m - water_table_above_stream_m, np.float32(0.0)
@@ -339,7 +349,7 @@ def get_aquifer_drain_conductance(
     height_above_stream_m: ArrayFloat32,
     hillslope_length_m: ArrayFloat32,
     cell_area_m2: ArrayFloat32,
-    stream_wetted_perimeter_m: float = STREAM_WETTED_PERIMETER_M,
+    stream_wetted_perimeter_m: ArrayFloat32 | float = STREAM_WETTED_PERIMETER_M,
 ) -> ArrayFloat32:
     """Drain conductance of an aquifer that drains to parallel streams.
 
@@ -714,6 +724,56 @@ class GroundWater(Module):
             matrix_conductance_m2_per_day
             + self.hydrology.karst.karst_fraction * conduit_conductance_m2_per_day
         ).astype(np.float32)
+
+    def get_river_seepage_conductance(
+        self,
+        head_m: ArrayFloat64,
+        river_length_m: ArrayFloat32,
+        river_width_m: ArrayFloat32,
+    ) -> ArrayFloat64:
+        """Get the conductance of the aquifer for river water that seeps into it.
+
+        River water that seeps through the bed of the routed river of a cell must flow
+        sideways through the aquifer to the rest of the cell, where the mean head of the
+        cell is. This is one river in the cell, not the parallel streams of the drain
+        conductance: the cell is a strip on both sides of the river, with half the cell
+        width across the river (cell area / (2 river length)) as the flow length
+        (``get_aquifer_drain_conductance``), the bankfull width of the river as its wetted
+        perimeter and the saturated aquifer below the river as the thickness that carries
+        the water away (the head can be far below the river). The karst conduits are left
+        out: they drain the matrix at the stream level and do not take river water.
+
+        Args:
+            head_m: Mean groundwater head of the top layer per cell (m).
+            river_length_m: Length of the routed river in the cell (m).
+            river_width_m: Bankfull width of the river (m).
+
+        Returns:
+            Conductance per cell (m2/day).
+        """
+        flow_length_m: ArrayFloat32 = (
+            self.grid.var.cell_area / (2.0 * river_length_m)
+        ).astype(np.float32)
+        saturated_thickness_m: ArrayFloat32 = np.minimum(
+            self._drain_thickness_below_stream_m,
+            np.maximum(
+                head_m - self.grid.var.layer_boundary_elevation[1],
+                MIN_SEEPAGE_SATURATED_THICKNESS_M,
+            ).astype(np.float32),
+        )
+        # lake and reservoir cells have no river width (NaN): they take the minimum
+        # wetted perimeter
+        conductance_m2_per_day = get_aquifer_drain_conductance(
+            hydraulic_conductivity_m_per_day=self.hydraulic_conductivity_m_per_day[0],
+            thickness_below_stream_m=saturated_thickness_m,
+            height_above_stream_m=np.zeros_like(saturated_thickness_m),
+            hillslope_length_m=flow_length_m,
+            cell_area_m2=self.grid.var.cell_area,
+            stream_wetted_perimeter_m=np.maximum(
+                np.nan_to_num(river_width_m, nan=0.0), STREAM_WETTED_PERIMETER_M
+            ).astype(np.float32),
+        ).astype(np.float64)
+        return conductance_m2_per_day
 
     def update_drain_conductance(self, head_m: ArrayFloat64) -> None:
         """Update the hourly drain conductance used in routing from the current head.

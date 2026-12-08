@@ -12,7 +12,7 @@ from .test_water import field_capacity_m
 
 def test_calculate_effective_wetting_front_suction_values() -> None:
     """Test effective wetting front suction against analytical solutions for standard soils."""
-    # Sand: psi_b = 0.0726 m, lambda = 0.694 (Rawls et al., 1983)
+    # Sand: psi_b = 0.0726 m, lambda = 0.694 (Rawls et al., 1982)
     psi_b_sand: np.float32 = np.float32(0.0726)
     lambda_sand: np.float32 = np.float32(0.694)
 
@@ -22,7 +22,7 @@ def test_calculate_effective_wetting_front_suction_values() -> None:
     # Expected: (0.0726 / 2) * (2 + 3*0.694) / (1 + 3*0.694) ~ 0.0481 m
     assert 0.045 < psi_f_sand_dry < 0.052
 
-    # Loam: psi_b = 0.1115 m, lambda = 0.252 (Rawls et al., 1983)
+    # Loam: psi_b = 0.1115 m, lambda = 0.252 (Rawls et al., 1982)
     psi_b_loam: np.float32 = np.float32(0.1115)
     lambda_loam: np.float32 = np.float32(0.252)
 
@@ -32,7 +32,7 @@ def test_calculate_effective_wetting_front_suction_values() -> None:
     # Expected: (0.1115 / 2) * (2 + 3*0.252) / (1 + 3*0.252) ~ 0.0875 m
     assert 0.080 < psi_f_loam_dry < 0.095
 
-    # Clay: psi_b = 0.3730 m, lambda = 0.131 (Rawls et al., 1983)
+    # Clay: psi_b = 0.3730 m, lambda = 0.131 (Rawls et al., 1982)
     psi_b_clay: np.float32 = np.float32(0.3730)
     lambda_clay: np.float32 = np.float32(0.131)
 

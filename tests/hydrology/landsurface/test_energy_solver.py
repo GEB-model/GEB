@@ -30,7 +30,8 @@ def test_solve_soil_enthalpy_column_energy_balance() -> None:
     conductivity_solid_factor = thermal_conductivity_solid_W_per_m_K ** (
         np.float32(1.0) - porosity
     )
-    # Johansen (1975) empirical dry-soil formula
+    # Simple dry-soil conductivity from the solid conductivity (test input only;
+    # the model uses the Johansen (1975) dry-density formula)
     thermal_conductivity_dry_soil_W_per_m_K = (
         np.float32(0.053) * thermal_conductivity_solid_W_per_m_K + np.float32(0.0051)
     ) / (np.float32(1.0) - np.float32(0.947) * porosity)
@@ -227,7 +228,8 @@ def test_solve_soil_enthalpy_column_tiny_snow_stays_stable() -> None:
     conductivity_solid_factor = thermal_conductivity_solid_W_per_m_K ** (
         np.float32(1.0) - porosity
     )
-    # Johansen (1975) empirical dry-soil formula
+    # Simple dry-soil conductivity from the solid conductivity (test input only;
+    # the model uses the Johansen (1975) dry-density formula)
     thermal_conductivity_dry_soil_W_per_m_K = (
         np.float32(0.053) * thermal_conductivity_solid_W_per_m_K + np.float32(0.0051)
     ) / (np.float32(1.0) - np.float32(0.947) * porosity)

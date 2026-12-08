@@ -160,6 +160,43 @@ def test_calculate_transpiration_root_weighted_distribution() -> None:
     assert topwater_m == 0.0
 
 
+def test_calculate_transpiration_never_negative_below_residual_water() -> None:
+    """A layer whose water content rounded just below the residual gives no water.
+
+    It does not transpire a negative amount (which would add water to it).
+    """
+    from geb.hydrology.landcovers import NON_PADDY_IRRIGATED
+
+    wwp_m = np.full(6, 0.15, dtype=np.float32)
+    wfc_m = np.full(6, 0.30, dtype=np.float32)
+    wres_m = np.full(6, 0.05, dtype=np.float32)
+    soil_layer_height_m = np.full(6, 1.0, dtype=np.float32)
+    w_m = np.full(6, 0.30, dtype=np.float32)
+    w_m[0] = np.float32(0.05) - np.float32(1e-4)
+
+    transpiration_m, _ = calculate_transpiration(
+        soil_is_frozen=False,
+        wwp_m=wwp_m,
+        wfc_m=wfc_m,
+        wres_m=wres_m,
+        soil_layer_height_m=soil_layer_height_m,
+        land_use_type=np.int32(NON_PADDY_IRRIGATED),
+        root_depth_m=np.float32(2.5),
+        crop_group_number=np.float32(5.0),
+        potential_transpiration_m=np.float32(0.1),
+        daily_reference_evapotranspiration_grass_m=np.float32(0.0),
+        w_m=w_m,
+        topwater_m=np.float32(0.0),
+        minimum_effective_root_depth_m=np.float32(0.1),
+    )
+
+    # the dry top layer gives nothing (not a negative amount): all transpired water
+    # comes from the wetter layers below it
+    assert np.isclose(
+        transpiration_m, (np.float32(0.30) - w_m[1:]).sum(), rtol=0.0, atol=1e-6
+    )
+
+
 def test_calculate_transpiration_water_stress_distribution() -> None:
     """Test that integrated transpiration preserves stressed-layer uptake weights."""
     from geb.hydrology.landcovers import NON_PADDY_IRRIGATED
@@ -368,6 +405,12 @@ def test_calculate_bare_soil_evaporation() -> None:
         wfc_m=wfc_cell,
         wwp_m=wwp_cell,
         soil_layer_height_m=SOIL_LAYER_HEIGHT_M,
+        ws_top_m=np.float32(0.0225),
+        bubbling_pressure_top_m_positive=np.float32(0.2),
+        lambda_top=np.float32(0.25),
+        wind_10m_m_per_s=np.float32(3.0),
+        tas_K=np.float32(288.0),
+        leaf_area_index=np.float32(0.0),
     )
 
     # Basic checks
@@ -387,6 +430,12 @@ def test_calculate_bare_soil_evaporation() -> None:
         wfc_m=wfc_cell,
         wwp_m=wwp_cell,
         soil_layer_height_m=SOIL_LAYER_HEIGHT_M,
+        ws_top_m=np.float32(0.0225),
+        bubbling_pressure_top_m_positive=np.float32(0.2),
+        lambda_top=np.float32(0.25),
+        wind_10m_m_per_s=np.float32(3.0),
+        tas_K=np.float32(288.0),
+        leaf_area_index=np.float32(0.0),
     )
     assert evaporation_frozen == 0.0
 
@@ -466,11 +515,35 @@ def test_bare_soil_evaporation_exposed_soil_limit_after_drying() -> None:
                 wfc_m=wfc,
                 wwp_m=wwp,
                 soil_layer_height_m=SOIL_LAYER_HEIGHT_M,
+                ws_top_m=np.float32(0.0225),
+                bubbling_pressure_top_m_positive=np.float32(0.2),
+                lambda_top=np.float32(0.25),
+                wind_10m_m_per_s=np.float32(3.0),
+                tas_K=np.float32(288.0),
+                leaf_area_index=np.float32(0.0),
             )
         )
 
-    assert evaporate(1.0) == pytest.approx(0.0001, rel=1e-2)
-    assert evaporate(3.0) == pytest.approx(0.0002)
+    # in stage 2 the dry surface layer takes the place of Kr in eq. 71
+    from geb.hydrology.landsurface.evapotranspiration import (
+        get_dry_surface_layer_factor,
+    )
+
+    factor = float(
+        get_dry_surface_layer_factor(
+            stage_two_fraction=np.float32(0.5),
+            ws_top_m=np.float32(0.0225),
+            wres_top_m=wres[0],
+            layer_height_m=np.float32(SOIL_LAYER_HEIGHT_M[0]),
+            bubbling_pressure_m_positive=np.float32(0.2),
+            lambda_pore_size_distribution=np.float32(0.25),
+            wind_10m_m_per_s=np.float32(3.0),
+            tas_K=np.float32(288.0),
+            leaf_area_index=np.float32(0.0),
+        )
+    )
+    assert evaporate(1.0) == pytest.approx(factor * 0.0002, rel=2e-2)
+    assert evaporate(3.0) == pytest.approx(min(3.0 * factor, 1.0) * 0.0002, rel=2e-2)
 
 
 def test_bare_soil_evaporation_wet_soil_at_full_rate() -> None:
@@ -489,6 +562,12 @@ def test_bare_soil_evaporation_wet_soil_at_full_rate() -> None:
         wfc_m=np.full(7, 0.3, dtype=np.float32),
         wwp_m=np.full(7, 0.1, dtype=np.float32),
         soil_layer_height_m=SOIL_LAYER_HEIGHT_M,
+        ws_top_m=np.float32(0.0225),
+        bubbling_pressure_top_m_positive=np.float32(0.2),
+        lambda_top=np.float32(0.25),
+        wind_10m_m_per_s=np.float32(3.0),
+        tas_K=np.float32(288.0),
+        leaf_area_index=np.float32(0.0),
     )
     assert evaporation == pytest.approx(0.0002)
     assert w[0] == pytest.approx(0.3 - 0.0002)
@@ -633,6 +712,12 @@ def test_calculate_bare_soil_evaporation_paddy() -> None:
         wfc_m=ws * 0.75,
         wwp_m=wres * 2.0,
         soil_layer_height_m=SOIL_LAYER_HEIGHT_M,
+        ws_top_m=np.float32(0.0225),
+        bubbling_pressure_top_m_positive=np.float32(0.2),
+        lambda_top=np.float32(0.25),
+        wind_10m_m_per_s=np.float32(3.0),
+        tas_K=np.float32(288.0),
+        leaf_area_index=np.float32(0.0),
     )
 
     # Should be 0 for paddy irrigation
@@ -660,6 +745,12 @@ def test_calculate_bare_soil_evaporation_open_water() -> None:
         wfc_m=ws * 0.75,
         wwp_m=wres * 2.0,
         soil_layer_height_m=SOIL_LAYER_HEIGHT_M,
+        ws_top_m=ws[0],  # above the residual content of the top layer
+        bubbling_pressure_top_m_positive=np.float32(0.2),
+        lambda_top=np.float32(0.25),
+        wind_10m_m_per_s=np.float32(3.0),
+        tas_K=np.float32(288.0),
+        leaf_area_index=np.float32(0.0),
     )
 
     evaporation_no_open_water = calculate_bare_soil_evaporation(
@@ -673,6 +764,12 @@ def test_calculate_bare_soil_evaporation_open_water() -> None:
         wfc_m=ws * 0.75,
         wwp_m=wres * 2.0,
         soil_layer_height_m=SOIL_LAYER_HEIGHT_M,
+        ws_top_m=ws[0],  # above the residual content of the top layer
+        bubbling_pressure_top_m_positive=np.float32(0.2),
+        lambda_top=np.float32(0.25),
+        wind_10m_m_per_s=np.float32(3.0),
+        tas_K=np.float32(288.0),
+        leaf_area_index=np.float32(0.0),
     )
 
     # Should be less with open water evaporation
@@ -701,7 +798,7 @@ def test_get_transpiration_factor_edge_cases() -> None:
 
 
 def test_bare_soil_evaporation_uses_fao_surface_layer() -> None:
-    """Stage 2 is set by the 0-15 cm surface layer; a dry top 5 cm alone does not stop it."""
+    """Stage 2 is set by the 0-15 cm surface layer; the dry layer limits but does not stop it."""
     from geb.hydrology.landcovers import GRASSLAND_LIKE
 
     wres = np.full(7, 0.002, dtype=np.float32)
@@ -720,8 +817,47 @@ def test_bare_soil_evaporation_uses_fao_surface_layer() -> None:
         wfc_m=wfc,
         wwp_m=wwp,
         soil_layer_height_m=SOIL_LAYER_HEIGHT_M,
+        ws_top_m=np.float32(0.0225),
+        bubbling_pressure_top_m_positive=np.float32(0.2),
+        lambda_top=np.float32(0.25),
+        wind_10m_m_per_s=np.float32(3.0),
+        tas_K=np.float32(288.0),
+        leaf_area_index=np.float32(0.0),
     )
     # the 10 cm below is at field capacity: still evaporating, partly from layer 2
-    assert evaporation > np.float32(0.0001)
+    # stage 2 of the 0-15 cm layer: limited by the dry surface layer, but it still
+    # draws on the moist layer below the dry top
+    assert np.float32(0.0) < evaporation < np.float32(0.0002)
     assert w[1] < wfc[1]
     assert w[0] >= np.float32(0.5) * wwp[0] - 1e-7
+
+
+def test_dry_surface_layer_factor() -> None:
+    """No reduction in stage 1; a thicker dry layer reduces more; a canopy less."""
+    from geb.hydrology.landsurface.evapotranspiration import (
+        get_dry_surface_layer_factor,
+    )
+
+    h = np.float32(0.05)
+
+    def factor(stage_two: float, wind: float = 3.0, lai: float = 0.0) -> float:
+        return float(
+            get_dry_surface_layer_factor(
+                stage_two_fraction=np.float32(stage_two),
+                ws_top_m=np.float32(0.45) * h,
+                wres_top_m=np.float32(0.03) * h,
+                layer_height_m=h,
+                bubbling_pressure_m_positive=np.float32(0.15),
+                lambda_pore_size_distribution=np.float32(0.25),
+                wind_10m_m_per_s=np.float32(wind),
+                tas_K=np.float32(288.0),
+                leaf_area_index=np.float32(lai),
+            )
+        )
+
+    assert factor(0.0) == 1.0
+    values = [factor(x) for x in (0.1, 0.3, 0.6, 1.0)]
+    assert all(0.0 < v < 1.0 for v in values)
+    assert all(b < a for a, b in zip(values, values[1:]))
+    assert factor(0.3, wind=8.0) < factor(0.3, wind=2.0)
+    assert factor(0.3, lai=4.0) > factor(0.3, lai=0.0)

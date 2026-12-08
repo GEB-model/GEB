@@ -19,6 +19,7 @@ from ..landcovers import (
     NON_PADDY_IRRIGATED,
     PADDY_IRRIGATED,
     SEALED,
+    SEALED_PAVED_FRACTION,
 )
 from .constants import (
     MACROPOROSITY,
@@ -29,10 +30,66 @@ from .constants import (
     SOILGRIDS_PROFILE_DEPTH_M,
 )
 from .water import (
+    GLHYMPS_REFERENCE_DEPTH_M,
+    get_crack_open_fraction,
     get_macropore_conductivity_jarvis,
     get_regolith_vertical_conductivity,
     get_weathered_rock_conductivity_m_per_s,
 )
+
+# Field drains (get_field_drain_spacing_m): cropland where at least half the soil
+# is poorly or very poorly drained (HWSD v2) and the slope is at most 8 %:
+# of 16000 points in fields with visible tile drains (aerial imagery, ten US
+# states, mostly fallow fields; a sample, not the full distribution), 99 % lie on
+# slopes up to 8.76 % (30 m SRTM; Valayamkunnath et al., 2020, Sci. Data 7, 257).
+# Spacing 20 m.
+DRAINED_LAND_MINIMUM_POORLY_DRAINED_SHARE: float = 0.5
+DRAINED_LAND_MAXIMUM_SLOPE_M_PER_M: float = 0.08
+FIELD_DRAIN_SPACING_M: float = 20.0
+
+# GLHYMPS 1.0 (Gleeson et al., 2014, Table 1) gives fine-grained siliciclastic
+# sedimentary rock (clay, mudstone, shale) log10 k = -16.5 (k in m2); the next classes
+# are siliciclastic sedimentary rock not divided by grain size (-15.2) and
+# crystalline rock (-14.1). Rock at or below this value counts as fine grained.
+FINE_GRAINED_ROCK_MAXIMUM_LOG10_PERMEABILITY_M2: float = -16.0
+
+
+def get_field_drain_spacing_m(
+    is_cropland: ArrayBool,
+    poorly_drained_share: ArrayFloat32,
+    slope_m_per_m: ArrayFloat32,
+) -> ArrayFloat32:
+    """Spacing of field drains (m); 0 where the land is not drained.
+
+    Farmers drain cropland whose soil is waterlogged for much of the year and that is
+    too flat to shed the water sideways: in England and Wales most drainage is on
+    arable land with clay subsoils (Robinson and Armstrong, 1988), in the US on poorly
+    drained flat cropland (Valayamkunnath et al., 2020). Without a map of drained
+    land, cropland where most of the soil is poorly or very poorly drained
+    (DRAINED_LAND_MINIMUM_POORLY_DRAINED_SHARE) and the slope is at most
+    DRAINED_LAND_MAXIMUM_SLOPE_M_PER_M (above which hardly any land is drained) is
+    taken as drained, with FIELD_DRAIN_SPACING_M between the drains.
+
+    Args:
+        is_cropland: Whether the land is farmed.
+        poorly_drained_share: Share of poorly or very poorly drained soil (-, 0-1).
+        slope_m_per_m: Slope of the land (m/m).
+
+    Returns:
+        Drain spacing (m).
+    """
+    is_drained = (
+        is_cropland
+        & (
+            poorly_drained_share
+            >= np.float32(DRAINED_LAND_MINIMUM_POORLY_DRAINED_SHARE)
+        )
+        & (slope_m_per_m <= np.float32(DRAINED_LAND_MAXIMUM_SLOPE_M_PER_M))
+    )
+    return np.where(
+        is_drained, np.float32(FIELD_DRAIN_SPACING_M), np.float32(0.0)
+    ).astype(np.float32)
+
 
 if TYPE_CHECKING:
     from geb.hydrology.HRUs import Grid, HRUs
@@ -124,7 +181,7 @@ class LandSurfaceSubsurface:
         number and size; see constants)
         declines with depth as the structure does, exp(-z / d), integrated over the
         soil column: MACROPOROSITY d (1 - exp(-D / d)). HRUs without macropores have
-        none.
+        none; on sealed land only the unpaved part has them.
 
         Args:
             macropore_infiltration_capacity_m_per_s: Macropore infiltration capacity
@@ -145,6 +202,11 @@ class LandSurfaceSubsurface:
             * structural_depth_m
             * (np.float32(1.0) - np.exp(-column_depth_m / structural_depth_m))
         ).astype(np.float32)
+        capacity_m = np.where(
+            self.HRU.var.land_use_type == SEALED,
+            capacity_m * np.float32(1.0 - SEALED_PAVED_FRACTION),
+            capacity_m,
+        )
         return np.where(
             macropore_infiltration_capacity_m_per_s > np.float32(0.0),
             capacity_m,
@@ -159,7 +221,10 @@ class LandSurfaceSubsurface:
         get_macropore_conductivity_jarvis), with the thickness-weighted mean clay
         content and bulk density of the top 30 cm. Tillage breaks the macropores of
         arable land, which is recognised by its owner (a farmer), also outside the
-        growing season. Sealed land, paddy fields and open water have none.
+        growing season. The shrinkage cracks of clay close as the topsoil wets up
+        (see get_crack_open_fraction). On sealed land the unpaved part (gardens,
+        verges, parks) has the macropores of grassland, so the capacity per unit HRU
+        area is scaled by its share. Paddy fields and open water have none.
 
         Returns:
             Macropore infiltration capacity (m/s), per HRU.
@@ -176,15 +241,35 @@ class LandSurfaceSubsurface:
         # Every farmer-owned land unit counts as arable (LUT2 in Jarvis et al., 2013).
         # Perennial crops (orchards, vineyards) are LUT1 there, without the tillage
         # reduction; this may need to change once perennial crops are distinguished.
+        # Shrinkage cracks open as the topsoil dries (start of the day).
+        crack_open_fraction = get_crack_open_fraction(
+            water_content_m=self.HRU.var.water_content_m[:, :3].sum(axis=1),
+            water_content_field_capacity_m=self.HRU.var.water_content_field_capacity_m[
+                :, :3
+            ].sum(axis=1),
+            water_content_wilting_point_m=self.HRU.var.water_content_wilting_point_m[
+                :, :3
+            ].sum(axis=1),
+        )
         capacity = get_macropore_conductivity_jarvis(
             clay_percentage=topsoil_clay_percentage,
             bulk_density_kg_per_dm3=topsoil_bulk_density_kg_per_dm3,
             is_arable=is_cropland,
+            crack_open_fraction=crack_open_fraction,
         )
+        # Sealed land: the soil of its unpaved part (gardens, verges, parks) has the
+        # macropores of grassland; rain on the paved part runs off before it reaches
+        # them.
         has_macropores = (
             (land_use_type == FOREST)
             | (land_use_type == GRASSLAND_LIKE)
+            | (land_use_type == SEALED)
             | ((land_use_type == NON_PADDY_IRRIGATED) & is_cropland)
+        )
+        capacity = np.where(
+            land_use_type == SEALED,
+            capacity * np.float32(1.0 - SEALED_PAVED_FRACTION),
+            capacity,
         )
         return np.where(has_macropores, capacity, np.float32(0.0)).astype(np.float32)
 
@@ -269,6 +354,53 @@ class LandSurfaceSubsurface:
         )
         return is_hard_rock, weathered_rock_m_per_s
 
+    def get_rock_conductivity_below_soil_m_per_s(
+        self, depth_m: ArrayFloat32
+    ) -> ArrayFloat32:
+        """Conductivity of the rock just below the soil at a depth, per HRU (m/s).
+
+        Hard rock: the weathered rock of its lithology. Elsewhere the aquifer, except
+        where the soil lies on consolidated rock (a shale over the aquifer passes far
+        less water than the aquifer). That share of the cell takes the weathered rock
+        of its GLHYMPS class, at most the aquifer; the sediment share takes the
+        aquifer. The two lie side by side: area-weighted mean.
+
+        Args:
+            depth_m: Depth below the surface per HRU (m).
+
+        Returns:
+            Saturated conductivity per HRU (m/s).
+        """
+        aquifer_m_per_s: ArrayFloat32 = self.get_aquifer_conductivity_hru_m_per_s()
+        # Conductivity of rock should fall with depth
+        is_hard_rock, weathered_rock_m_per_s = (
+            self.get_hard_rock_weathered_conductivity_m_per_s(depth_m=depth_m)
+        )
+        class_rock_m_per_s: ArrayFloat32 = get_weathered_rock_conductivity_m_per_s(
+            log10_permeability_m2=self.rock_log10_permeability_m2,
+            depth_m=np.full_like(depth_m, GLHYMPS_REFERENCE_DEPTH_M),
+        )
+        is_fine_grained: ArrayBool = self.rock_log10_permeability_m2 <= np.float32(
+            FINE_GRAINED_ROCK_MAXIMUM_LOG10_PERMEABILITY_M2
+        )
+        rock_m_per_s: ArrayFloat32 = np.where(
+            is_fine_grained, class_rock_m_per_s, weathered_rock_m_per_s
+        ).astype(np.float32)
+        # cells without GLHYMPS data (no rock permeability) take the aquifer
+        consolidated_m_per_s: ArrayFloat32 = np.where(
+            np.isfinite(rock_m_per_s),
+            np.minimum(rock_m_per_s, aquifer_m_per_s),
+            aquifer_m_per_s,
+        ).astype(np.float32)
+        sediment_share: ArrayFloat32 = self.regolith_sediment_fraction
+        sedimentary_m_per_s: ArrayFloat32 = (
+            sediment_share * aquifer_m_per_s
+            + (np.float32(1.0) - sediment_share) * consolidated_m_per_s
+        ).astype(np.float32)
+        return np.where(
+            is_hard_rock, weathered_rock_m_per_s, sedimentary_m_per_s
+        ).astype(np.float32)
+
     @cached_property
     def is_hard_rock(self) -> ArrayBool:
         """Whether the HRU lies in hard rock (the aquifer ends at the weathering front).
@@ -303,24 +435,19 @@ class LandSurfaceSubsurface:
     def rock_intake_factor(self) -> ArrayFloat32:
         """Conductivity of the rock below the soil column relative to the aquifer, per HRU.
 
-        In hard rock the weathered-rock conductivity at the depth of the column base,
-        divided by the aquifer conductivity, at most 1; elsewhere 1. Computed once, at
-        the first step of a run (after the soil profile is loaded from the store).
+        The conductivity of the rock below the column base (see
+        get_rock_conductivity_below_soil_m_per_s) divided by the aquifer conductivity,
+        at most 1. Computed once, at the first step of a run (after the soil profile is
+        loaded from the store).
 
         Returns:
             Factor per HRU (0-1).
         """
-        is_hard_rock, weathered_rock_m_per_s = (
-            self.get_hard_rock_weathered_conductivity_m_per_s(
-                depth_m=self.HRU.var.soil_layer_height_m.sum(axis=1).astype(np.float32)
-            )
+        rock_m_per_s: ArrayFloat32 = self.get_rock_conductivity_below_soil_m_per_s(
+            depth_m=self.HRU.var.soil_layer_height_m.sum(axis=1).astype(np.float32)
         )
-        return np.where(
-            is_hard_rock,
-            np.minimum(
-                weathered_rock_m_per_s / self.get_aquifer_conductivity_hru_m_per_s(),
-                np.float32(1.0),
-            ),
+        return np.minimum(
+            rock_m_per_s / self.get_aquifer_conductivity_hru_m_per_s(),
             np.float32(1.0),
         ).astype(np.float32)
 
@@ -389,6 +516,34 @@ class LandSurfaceSubsurface:
         return sediment_fraction.astype(np.float32)
 
     @cached_property
+    def poorly_drained_share(self) -> ArrayFloat32:
+        """Share of poorly or very poorly drained soil per HRU (-, 0-1).
+
+        Returns:
+            The mean over the subgrid cells of each HRU.
+        """
+        return self.HRU.convert_subgrid_to_HRU(
+            read_grid(
+                self.model.files["subgrid"]["soil/poorly_drained_share"], ndim=2
+            ).astype(np.float32),
+            method="mean",
+        ).astype(np.float32)
+
+    def get_drain_spacing_m(self) -> ArrayFloat32:
+        """Spacing of field drains per HRU (m); 0 where the land is not drained.
+
+        Evaluated each step, because land can stop being farmed during a run.
+
+        Returns:
+            Drain spacing per HRU (m).
+        """
+        return get_field_drain_spacing_m(
+            is_cropland=self.HRU.var.land_owners != -1,
+            poorly_drained_share=self.poorly_drained_share,
+            slope_m_per_m=self.HRU.var.slope_m_per_m,
+        )
+
+    @cached_property
     def structure_reaches_regolith(self) -> ArrayBool:
         """Whether the soil structure continues into the layer below the soil, per HRU.
 
@@ -417,9 +572,11 @@ class LandSurfaceSubsurface:
         weathered rock of the local lithology at the middle of the layer (see
         get_hard_rock_weathered_conductivity_m_per_s; slate and shale give about 1e-8
         m/s at 3 m, as measured for weathered slate; sandstone, volcanic rock and
-        carbonate do not limit the soil), otherwise the top layer of the groundwater
-        model. Sealed areas and open water have no karst drainage. Called at the first
-        step of every run (spinup and run), as it depends on the groundwater model.
+        carbonate do not limit the soil); over a sedimentary aquifer the consolidated
+        rock the soil lies on, at most the top layer of the groundwater model (see
+        get_rock_conductivity_below_soil_m_per_s). Sealed areas and open water have no
+        karst drainage. Called at the first step of every run (spinup and run), as it
+        depends on the groundwater model.
         """
         karst_presence_hru: ArrayFloat32 = get_karst_presence(
             self.karst_fraction_hru, self.HRU.var.land_use_type
@@ -432,18 +589,11 @@ class LandSurfaceSubsurface:
             + np.float32(0.5)
             * self.HRU.var.soil_layer_height_m[:, REGOLITH_LAYER_INDEX]
         ).astype(np.float32)
-        is_hard_rock_hru, weathered_rock_conductivity_m_per_s = (
-            self.get_hard_rock_weathered_conductivity_m_per_s(
-                depth_m=regolith_mid_depth_m
-            )
-        )
         # The weathered rock replaces the aquifer conductivity, which describes the
-        # fissured rock below.
-        rock_conductivity_hru: ArrayFloat32 = np.where(
-            is_hard_rock_hru,
-            weathered_rock_conductivity_m_per_s,
-            aquifer_conductivity_hru,
-        ).astype(np.float32)
+        # fissured rock or the aquifer below.
+        rock_conductivity_hru: ArrayFloat32 = (
+            self.get_rock_conductivity_below_soil_m_per_s(depth_m=regolith_mid_depth_m)
+        )
         self.HRU.var.packed_soil_properties[
             :,
             SOIL_PROP_VERTICAL_SATURATED_HYDRAULIC_CONDUCTIVITY_M_PER_S,
