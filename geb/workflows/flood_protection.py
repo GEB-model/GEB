@@ -3,12 +3,65 @@
 from pathlib import Path
 from typing import Any
 
+import geopandas as gpd
 import pandas as pd
 
 # Natural reaches (rural valleys, headwaters) have no levees: they hold the bankfull
 # discharge, whose return period is 1.0-3.2 years depending on the climate; 2 years
 # stands for that.
 NATURAL_PROTECTION_STANDARD_YEARS: float = 2.0
+
+
+def get_flopros_standards_per_reach(
+    rivers: gpd.GeoDataFrame,
+    subbasins: gpd.GeoDataFrame,
+    flopros: gpd.GeoDataFrame,
+) -> pd.Series:
+    """FLOPROS protection standard of every river reach, in whole years.
+
+    A reach gets the highest standard of the FLOPROS regions that its subbasin
+    intersects. Some reaches have no subbasin polygon: when two reaches drain to the
+    same outlet cell of the flow direction grid (e.g. small coastal catchments), the
+    subbasin of one of them covers the whole area. Those reaches get the highest
+    standard of the FLOPROS regions that the river line itself intersects.
+
+    Args:
+        rivers: River reaches with line geometries, indexed by COMID.
+        subbasins: Subbasin polygons, indexed by COMID. May lack some reaches.
+        flopros: FLOPROS regions with a ``flood_protection_standard`` column (years).
+
+    Returns:
+        FLOPROS standard per reach (years, rounded to whole years), named
+        ``flopros_standard`` and indexed like ``rivers``. Reaches that intersect no
+        FLOPROS region with a standard are NaN.
+
+    Raises:
+        ValueError: If a subbasin has no river reach.
+    """
+    if not subbasins.index.isin(rivers.index).all():
+        raise ValueError("Every subbasin must belong to a river reach.")
+    if flopros.crs != rivers.crs:
+        flopros = flopros.to_crs(rivers.crs)
+    flopros = flopros[["flood_protection_standard", "geometry"]]
+
+    reaches_without_subbasin: pd.Index = rivers.index.difference(subbasins.index)
+    reach_geometries: gpd.GeoDataFrame = pd.concat(
+        [
+            subbasins[["geometry"]].to_crs(rivers.crs),
+            rivers.loc[reaches_without_subbasin, ["geometry"]],
+        ]
+    )
+    reach_geometries.index.name = "COMID"
+
+    # Take the highest standard if a reach intersects multiple FLOPROS regions
+    return (
+        gpd.sjoin(reach_geometries, flopros, how="left", predicate="intersects")
+        .groupby(level=0)["flood_protection_standard"]
+        .max()
+        .round()
+        .reindex(rivers.index)
+        .rename("flopros_standard")
+    )
 
 
 def get_protected_reaches(
