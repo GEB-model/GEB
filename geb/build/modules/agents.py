@@ -26,7 +26,10 @@ from geb.geb_types import (
     TwoDArrayBool,
     TwoDArrayInt32,
 )
-from geb.workflows.flood_protection import get_flopros_standards_per_reach
+from geb.workflows.flood_protection import (
+    NATURAL_PROTECTION_STANDARD_YEARS,
+    get_flopros_standards_per_reach,
+)
 from geb.workflows.io import get_window
 from geb.workflows.raster import (
     clip_with_grid,
@@ -2489,10 +2492,9 @@ class Agents(BuildModelBase):
         ``geb.workflows.flood_protection``).
 
         Every reach in ``routing/rivers`` is in the table, also reaches without a
-        subbasin polygon (see get_flopros_standards_per_reach).
-
-        Raises:
-            ValueError: If any river reach has no FLOPROS protection standard.
+        subbasin polygon (see get_flopros_standards_per_reach). Reaches that intersect
+        no FLOPROS region with a standard get the natural standard
+        (NATURAL_PROTECTION_STANDARD_YEARS), with a warning.
         """
         flopros: gpd.GeoDataFrame = self.data_catalog.fetch("flopros").read()
         rivers: gpd.GeoDataFrame = self.geom["routing/rivers"]
@@ -2505,10 +2507,15 @@ class Agents(BuildModelBase):
             protection_standards["flopros_standard"].isna()
         ]
         if len(missing_comids) > 0:
-            raise ValueError(
+            self.logger.warning(
                 f"{len(missing_comids)} river reaches do not intersect any FLOPROS "
                 f"polygon with a protection standard (e.g. COMIDs {list(missing_comids[:10])}). "
-                "FLOPROS data is unavailable for (part of) this region."
+                "FLOPROS data is unavailable for (part of) this region. Using the natural "
+                f"protection standard ({NATURAL_PROTECTION_STANDARD_YEARS:g} years) for "
+                "these reaches."
+            )
+            protection_standards.loc[missing_comids, "flopros_standard"] = (
+                NATURAL_PROTECTION_STANDARD_YEARS
             )
 
         flow_directions: xr.DataArray = self.other[
