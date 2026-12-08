@@ -4,6 +4,7 @@ import datetime
 import functools
 import inspect
 import json
+import multiprocessing
 import subprocess
 import sys
 from pathlib import Path
@@ -289,6 +290,7 @@ def run(**kwargs: Any) -> None:
     """
     run_model_with_method(method="run", **kwargs)
 
+
 @cli.command()
 @click_run_options()
 @click.option(
@@ -328,12 +330,38 @@ def run_yearly(multi: bool, n_runs: int | None, **kwargs: Any) -> None:
         return
 
     assert n_runs is not None
+    # old code
+    # for run_id in range(n_runs):
+    #     run_model_with_method(
+    #         method="run_yearly",
+    #         method_args={"model_name": f"run_{run_id}"},
+    #         **kwargs,
+    #     )
+
+    # new code
+    context = multiprocessing.get_context("spawn")
+
     for run_id in range(n_runs):
-        run_model_with_method(
-            method="run_yearly",
-            method_args={"model_name": f"run_{run_id}"},
-            **kwargs,
+        process = context.Process(
+            target=_run_yearly_child,
+            args=(run_id, kwargs),
         )
+        process.start()
+        process.join()
+
+        if process.exitcode != 0:
+            raise click.ClickException(
+                f"Yearly run {run_id} failed (exit code {process.exitcode})."
+            )
+
+
+# NEW CODE
+def _run_yearly_child(run_id: int, kwargs: dict[str, Any]) -> None:
+    run_model_with_method(
+        method="run_yearly",
+        method_args={"model_name": f"run_{run_id}"},
+        **kwargs,
+    )
 
 
 @cli.command()

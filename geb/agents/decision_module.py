@@ -720,9 +720,9 @@ class DecisionModule:
         NPV_summed = np.maximum(1, NPV_summed)
         if (NPV_summed == 1).any():
             n_negative = np.sum(NPV_summed == 1)
-            #print(
+            # print(
             #    f"[calcEU_adapt] Warning, {n_negative} negative NPVs encountered in {geom_id} ({np.round(n_negative / NPV_summed.size * 100, 2)}%)"
-            #)
+            # )
 
         # Calculate expected utility
         if sigma == 1:
@@ -916,10 +916,9 @@ class DecisionModule:
         perc_risk = np.maximum.accumulate(perc_risk, axis=0)
 
         p_all_windstorms[0, :] = 0.0
-        p_all_windstorms[1: -2, :] = perc_risk
+        p_all_windstorms[1:-2, :] = perc_risk
         p_all_windstorms[-2, :] = np.minimum(perc_risk[-1, :] + 0.001, 0.999)
         p_all_windstorms[-1, :] = 1.0
-
 
         # Prepare arrays
         max_T = np.int32(np.max(T))
@@ -944,9 +943,9 @@ class DecisionModule:
         cost_array = np.full((n_agents, years.size), -1, np.float32)
         # for i, year in enumerate(years):
         #     cost_array[:, i] = np.sum(discounts[: year + 1]) * adaptation_costs
-        #NEW
+        # NEW
         for i, year in enumerate(years):
-            cost_array[:, i] = np.sum(discounts[: year]) * adaptation_costs
+            cost_array[:, i] = np.sum(discounts[:year]) * adaptation_costs
 
         # right now we are considering no loan but this could be change/adapted in the future
         loan_left = (loan_duration - time_adapted).astype(np.int32)  # 0 for no loan
@@ -965,9 +964,9 @@ class DecisionModule:
         NPV_summed = np.maximum(epsilon, NPV_summed)
         if (NPV_summed == epsilon).any():
             n_negative = np.sum(NPV_summed == epsilon)
-            #print(
+            # print(
             #    f"[CalcEU_adapt_windsotrm] Warning, {n_negative} negative NPVs in {geom_id}"
-            #)
+            # )
 
         # Calculate expected utility
         if sigma == 1:
@@ -1039,9 +1038,7 @@ class DecisionModule:
         # p_all_events[0, :] = 0
 
         n_windstorms, n_agents = expected_damages.shape
-        p_all_events = np.full(
-            (p_windstorm.size + 3, n_agents), -1, dtype=np.float32
-        )
+        p_all_events = np.full((p_windstorm.size + 3, n_agents), -1, dtype=np.float32)
 
         perc_risk = p_windstorm.repeat(n_agents).reshape(p_windstorm.size, n_agents)
         perc_risk = perc_risk * risk_perception
@@ -1049,7 +1046,7 @@ class DecisionModule:
         perc_risk = np.maximum.accumulate(perc_risk, axis=0)
 
         p_all_events[0, :] = 0.0
-        p_all_events[1: -2, :] = perc_risk
+        p_all_events[1:-2, :] = perc_risk
         p_all_events[-2, :] = np.minimum(perc_risk[-1, :] + 0.001, 0.999)
         p_all_events[-1, :] = 1.0
 
@@ -1223,7 +1220,6 @@ class DecisionModule:
             EU_flood=EU_flood,
             EU_wind=EU_wind,
         )
-       
 
     def calcEU_insure_multirisk_residual(
         self,
@@ -1295,7 +1291,9 @@ class DecisionModule:
         if insurance_scheme != "catnat":
             if adapted_floodproofing is not None:
                 idx_flood = np.where(adapted_floodproofing == 1)[0]
-                damages_flood[:, idx_flood] = expected_damages_floodadapted[:, idx_flood]
+                damages_flood[:, idx_flood] = expected_damages_floodadapted[
+                    :, idx_flood
+                ]
             if adapted_windshutters is not None:
                 idx_wind = np.where(adapted_windshutters == 1)[0]
                 damages_wind[:, idx_wind] = expected_damages_windadapted[:, idx_wind]
@@ -1417,7 +1415,6 @@ class DecisionModule:
             # premium_public,
         )
 
-
     def premium_CATNAT(
         self,
         expected_damages_flood: np.ndarray,
@@ -1425,7 +1422,7 @@ class DecisionModule:
         expected_damages_wind: np.ndarray,
         p_wind: np.ndarray,
         operating_insurer: float = 0.3,
-        #catnat_surcharge: float = 0.20,
+        # catnat_surcharge: float = 0.20,
         reinsurance_share: float = 0.5,
         method: str = "household",
         **kwargs,
@@ -1447,7 +1444,6 @@ class DecisionModule:
         Returns:
             tuple[np.ndarray, np.ndarray, np.ndarray]: _description_
         """
-
         # def calc_EAD(
         #     damages: np.ndarray, probabilities: np.ndarray, method: str = "household"
         # ) -> np.ndarray:
@@ -1460,7 +1456,7 @@ class DecisionModule:
         #     return np.trapezoid(damages, x=probabilities, axis=0)
 
         EAD_flood = (
-           self.calc_EAD(expected_damages_flood, p_flood, method)
+            self.calc_EAD(expected_damages_flood, p_flood, method)
             if expected_damages_flood.size
             else np.zeros(expected_damages_wind.shape[1])
         )
@@ -1481,13 +1477,12 @@ class DecisionModule:
 
         premium_total = EAD_total * (1.0 + operating_insurer)
 
-
         # upstreaam split
         premium_reinsured = premium_total * reinsurance_share
         premium_retained = premium_total - premium_reinsured
 
         return premium_total, premium_reinsured, premium_retained
-    
+
     def premium_private_market(
         self,
         expected_damages_flood,
@@ -1497,8 +1492,7 @@ class DecisionModule:
         operating_insurer=0.3,
         **kwargs,
     ):
-        
-        
+
         EAD_flood = self.calc_EAD(expected_damages_flood, p_flood)
         EAD_wind = self.calc_EAD(expected_damages_wind, p_wind)
 
@@ -1510,7 +1504,7 @@ class DecisionModule:
         premium_private = premium
 
         return premium, premium_reinsured, premium_private
-    
+
     def premium_reform(
         self,
         expected_damages_flood: np.ndarray,
@@ -1519,8 +1513,8 @@ class DecisionModule:
         p_wind: np.ndarray,
         income: np.ndarray,
         operating_insurer: float = 0.3,
-        #solidarity_share: float = 0.4,
-        #catnat_surcharge: float = 0.15,
+        # solidarity_share: float = 0.4,
+        # catnat_surcharge: float = 0.15,
         reinsurance_share: float = 0.5,
         premium_cap_rate: float = 0.015,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1536,19 +1530,13 @@ class DecisionModule:
                 premium_reinsured
                 premium_private
         """
-        
         # EAD_flood = self.calc_EAD(expected_damages_flood, p_flood)
-        
 
-        
         # EAD_wind = self.calc_EAD(expected_damages_wind, p_wind)
-        
 
         # EAD_household = EAD_flood + EAD_wind
 
-   
         # premium_total = EAD_household * (1.0 + operating_insurer)
-
 
         # premium_reinsured = premium_total * reinsurance_share
 
@@ -1566,42 +1554,48 @@ class DecisionModule:
         raw_wind = ead_wind * (1.0 + operating_insurer)
         raw_premium = raw_flood + raw_wind
 
-        # Assumes income is annual household disposable income.
-        premium_cap = np.float32(premium_cap_rate * np.nanmedian(income))
+        # REFORM 2: INCOME-PREMIUM CAP
+        # Assumes income is annual household disposable income. (reform2)
+        # premium_cap = np.float32(premium_cap_rate * np.nanmedian(income))
 
-        #Premium initially paid after applying the affordability cap
-        premium_paid = np.minimum(raw_premium, premium_cap).astype(np.float32)
+        # #Premium initially paid after applying the affordability cap
+        # premium_paid = np.minimum(raw_premium, premium_cap).astype(np.float32)
 
-        #Revenue lost because high-risk households are capped
-        solidarity_needed = float(np.maximum(raw_premium - premium_cap, 0.0).sum())
+        # #Revenue lost because high-risk households are capped
+        # solidarity_needed = float(np.maximum(raw_premium - premium_cap, 0.0).sum())
 
-        #Lower-risk houeholds can contribute only up to their remaining room below the same cap
-        remaining_room = np.maximum(premium_cap - premium_paid, 0.0)
-        eligible = remaining_room > 0.0
+        # #Lower-risk houeholds can contribute only up to their remaining room below the same cap
+        # remaining_room = np.maximum(premium_cap - premium_paid, 0.0)
+        # eligible = remaining_room > 0.0
 
-        solidarity_levy = np.zeros_like(raw_premium, dtype=np.float32)
-        amount_left = solidarity_needed
+        # solidarity_levy = np.zeros_like(raw_premium, dtype=np.float32)
+        # amount_left = solidarity_needed
 
-        # Equal levy among eligible households, while perserving the cap
-        while amount_left > 1e-6 and eligible.any():
-            equal_share = amount_left / eligible.sum()
+        # # Equal levy among eligible households, while perserving the cap
+        # while amount_left > 1e-6 and eligible.any():
+        #     equal_share = amount_left / eligible.sum()
 
-            levy_now = np.minimum(
-                remaining_room[eligible],
-                np.float32(equal_share),
-            )
+        #     levy_now = np.minimum(
+        #         remaining_room[eligible],
+        #         np.float32(equal_share),
+        #     )
 
-            solidarity_levy[eligible] += levy_now
-            remaining_room[eligible] -= levy_now
-            amount_left -= float(levy_now.sum())
+        #     solidarity_levy[eligible] += levy_now
+        #     remaining_room[eligible] -= levy_now
+        #     amount_left -= float(levy_now.sum())
 
-            eligible = remaining_room > 1e-6
+        #     eligible = remaining_room > 1e-6
 
-        premium_total = premium_paid + solidarity_levy
+        # premium_total = premium_paid + solidarity_levy
 
-        # amount_left is any subsidy the solidarity pool cannot finance;
-        # account for it as public suppor in your results/reporting.
-        public_top_up = np.float32(max(amount_left, 0.0))
+        # # amount_left is any subsidy the solidarity pool cannot finance;
+        # # account for it as public suppor in your results/reporting.
+        # public_top_up = np.float32(max(amount_left, 0.0))
+
+        # END INCOME-PREMIUM CAP
+
+        # REFORM WITHOUT CAP
+        premium_total = raw_premium
 
         premium_reinsured = premium_total * reinsurance_share
         premium_private = premium_total - premium_reinsured
@@ -1611,8 +1605,10 @@ class DecisionModule:
             premium_reinsured.astype(np.float32),
             premium_private.astype(np.float32),
         )
-    
-    def calc_EAD(self,damages: np.ndarray, probabilities: np.ndarray, method="household"):
+
+    def calc_EAD(
+        self, damages: np.ndarray, probabilities: np.ndarray, method="household"
+    ):
         idx = np.argsort(probabilities)
         probabilities = probabilities[idx]
         damages = damages[idx, :]
@@ -1621,7 +1617,7 @@ class DecisionModule:
             damages = damages.sum(axis=1, keepdims=True)
 
         return np.trapezoid(damages, x=probabilities, axis=0)
-    
+
     def Insurance_premium(self, scheme: str, **kwargs):
 
         if scheme == "catnat":
@@ -1653,15 +1649,14 @@ class DecisionModule:
         operating_insurer: float = 0.3,
         public_reinsurer: float = 0.5,
     ) -> dict[str, np.ndarray]:
-        """ Quote risk-based premiums for four adaptation configurations.
-        Shows premium reductions relative to the household's physical protection. 
+        """Quote risk-based premiums for four adaptation configurations.
+        Shows premium reductions relative to the household's physical protection.
         """
-
         n_agents = damages_flood.shape[1]
         zeros = np.zeros(n_agents, dtype=np.float32)
 
         if insurance_scheme in {"catnat"}:
-            return { 
+            return {
                 "premium_current": zeros.copy(),
                 "premium_flood": zeros.copy(),
                 "premium_shutters": zeros.copy(),
@@ -1675,19 +1670,21 @@ class DecisionModule:
         current_flood = np.asarray(currently_floodproofed, dtype=bool)
         current_shutters = np.asarray(currently_shuttered, dtype=bool)
         if current_flood.shape != (n_agents,) or current_shutters.shape != (n_agents,):
-            raise ValueError("Adaptation-status arrays must have one entry per household")
+            raise ValueError(
+                "Adaptation-status arrays must have one entry per household"
+            )
 
         def quote(floodproofed: np.ndarray, shuttered: np.ndarray) -> np.ndarray:
-            #Start from unprotected losses, then replace losses only for the candidate measures in this quote
+            # Start from unprotected losses, then replace losses only for the candidate measures in this quote
             quote_flood = damages_flood.astype(np.float32, copy=True)
             quote_wind = damages_wind.astype(np.float32, copy=True)
-            
+
             quote_flood[:, floodproofed] = damages_flood_adapted[:, floodproofed]
             quote_wind[:, shuttered] = damages_wind_adapted[:, shuttered]
 
             premium_kwargs = {
                 "scheme": insurance_scheme,
-                "expected_damages_flood": quote_flood*np.float32(1.0 - deductible),
+                "expected_damages_flood": quote_flood * np.float32(1.0 - deductible),
                 "p_flood": p_flood,
                 "expected_damages_wind": quote_wind * np.float32(1.0 - deductible),
                 "p_wind": p_wind,
@@ -1697,7 +1694,7 @@ class DecisionModule:
             if insurance_scheme == "reform":
                 premium_kwargs["reinsurance_share"] = public_reinsurer
 
-            premium,_,_= self.Insurance_premium(**premium_kwargs)
+            premium, _, _ = self.Insurance_premium(**premium_kwargs)
             premium = np.asarray(premium, dtype=np.float32)
             if premium.ndim == 0:
                 premium = np.full(n_agents, premium.item(), dtype=np.float32)
@@ -1715,10 +1712,14 @@ class DecisionModule:
         saving_shutters = np.maximum(0.0, premium_current - premium_shutters)
         saving_both = np.maximum(0.0, premium_current - premium_both)
 
-        saving_flood_shapley = 0.5 * ((premium_current - premium_flood) + (premium_shutters-premium_both))
-        saving_shutters_shapley = 0.5 * ((premium_current - premium_shutters) + (premium_flood-premium_both))
+        saving_flood_shapley = 0.5 * (
+            (premium_current - premium_flood) + (premium_shutters - premium_both)
+        )
+        saving_shutters_shapley = 0.5 * (
+            (premium_current - premium_shutters) + (premium_flood - premium_both)
+        )
 
-        return{
+        return {
             "premium_current": premium_current.astype(np.float32),
             "premium_flood": premium_flood.astype(np.float32),
             "premium_shutters": premium_shutters.astype(np.float32),
@@ -1726,13 +1727,10 @@ class DecisionModule:
             "saving_flood": saving_flood.astype(np.float32),
             "saving_shutters": saving_shutters.astype(np.float32),
             "saving_both": saving_both.astype(np.float32),
-            "saving_flood_shapley": np.maximum(0.0, saving_flood_shapley).astype(np.float32),
-            "saving_shutters_shapley": np.maximum(0.0, saving_shutters_shapley).astype(np.float32),
+            "saving_flood_shapley": np.maximum(0.0, saving_flood_shapley).astype(
+                np.float32
+            ),
+            "saving_shutters_shapley": np.maximum(0.0, saving_shutters_shapley).astype(
+                np.float32
+            ),
         }
-
-
-
-        
-            
-
-

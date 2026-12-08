@@ -498,84 +498,33 @@ class WindRiskModule:
 
         return np.array(max_winds)
     
-    # def return_period_windstorm(self) -> np.ndarray:
-    #     """Simulate a windstorm event based on return periods and determine which households are affected.
-
-    #     Returns:
-    #         Array of indices of affected households.
-    #     """
-    #     #draw a single random number
-    #     p_random = np.random.random()
-    #     # Work with a locally sorted copy of return periods to ensure correct event selection
-    #     return_periods_arr = np.asarray(self.households.windstorm_return_periods, dtype=float)
-    #     sort_idx = np.argsort(return_periods_arr)  # ascending order
-    #     sorted_return_periods = return_periods_arr[sort_idx]
-    #     probabilities = 1.0 / sorted_return_periods
-
-    #     if p_random >= probabilities.max():
-    #         return np.array([], dtype=int)
-        
-    #     # find the event corresponding to the random draw
-    #     event_idx = np.searchsorted(probabilities[::-1], p_random)
-    #     event_idx = len(probabilities) - 1 - event_idx
-    #     event = sorted_return_periods[event_idx]
-    #     self.model.logger.info(
-    #         "Return period windstorm event: %s years (p=%.4f, random draw=%.4f)",
-    #         event,
-    #         probabilities[event_idx],
-    #         p_random,
-    #     )
-
-    #     windstorm_map: xr.DataArray = self.households.windstorm_maps[event]
-
-    #     # cache household coordinates in windstorm_map CRS (Nx2 numpy array)
-    #     if not hasattr(self, "_household_xy_wind"):
-    #         import pyproj
-
-    #         x, y = np.array(self.households.buildings.x), np.array(self.households.buildings.y)
-    #         transformer = pyproj.Transformer.from_crs(
-    #             "EPSG:4326", windstorm_map.rio.crs, always_xy=True
-    #         )
-    #         self._building_xy_wind = np.array(transformer.transform(x, y)).T
-
-    #     # sample windstorm map using clipped coordinates
-    #     sampled_values = sample_from_map(
-    #         array=windstorm_map.values,
-    #         coords=self._building_xy_wind,
-    #         gt=windstorm_map.rio.transform(recalc=True).to_gdal(),
-    #         out_of_bounds_value=np.nan,
-    #     )
-
-    #     # Use a wind speed threshold to determine affected households — must match
-    #     # the wind_threshold_ms used in wind_risk.py for damage prefiltering
-    #     minimum_wind_speed_ms = float(
-    #         self.model.config.get("hazards", {})
-    #         .get("windstorm", {})
-    #         .get("wind_threshold_ms", 20.0)
-    #     )
-    #     windstorm_building_indices = np.where(sampled_values > minimum_wind_speed_ms)[0]
-    #     #get building IDs of affected buildings
-    #     windstorm_building_ids = self.households.buildings.loc[
-    #         windstorm_building_indices, "id"
-    #     ].values.astype(int)
-
-    #     #get indices of households located in affected buildings
-    #     windstorm_household_indices = np.where(
-    #         np.isin(self.households.var.building_id_of_household.data, windstorm_building_ids)
-    #     )[0]
-
-    #     return windstorm_household_indices
-
     def return_period_windstorm(self) -> np.ndarray:
+        """Simulate a windstorm event based on return periods and determine which households are affected.
 
-        forced_date = pd.Timestamp("2022-01-01")
-        current_time = pd.Timestamp(self.model.current_time)
+        Returns:
+            Array of indices of affected households.
+        """
+        #draw a single random number
+        p_random = np.random.random()
+        # Work with a locally sorted copy of return periods to ensure correct event selection
+        return_periods_arr = np.asarray(self.households.windstorm_return_periods, dtype=float)
+        sort_idx = np.argsort(return_periods_arr)  # ascending order
+        sorted_return_periods = return_periods_arr[sort_idx]
+        probabilities = 1.0 / sorted_return_periods
 
-        if current_time != forced_date:
+        if p_random >= probabilities.max():
             return np.array([], dtype=int)
-
-        event = 50
-        self.model.logger.info("Forcing return period windstorm event: %s years", event)
+        
+        # find the event corresponding to the random draw
+        event_idx = np.searchsorted(probabilities[::-1], p_random)
+        event_idx = len(probabilities) - 1 - event_idx
+        event = sorted_return_periods[event_idx]
+        self.model.logger.info(
+            "Return period windstorm event: %s years (p=%.4f, random draw=%.4f)",
+            event,
+            probabilities[event_idx],
+            p_random,
+        )
 
         windstorm_map: xr.DataArray = self.households.windstorm_maps[event]
 
@@ -610,9 +559,60 @@ class WindRiskModule:
             windstorm_building_indices, "id"
         ].values.astype(int)
 
-    #     #get indices of households located in affected buildings
+        #get indices of households located in affected buildings
         windstorm_household_indices = np.where(
             np.isin(self.households.var.building_id_of_household.data, windstorm_building_ids)
         )[0]
 
         return windstorm_household_indices
+
+    # def return_period_windstorm(self) -> np.ndarray:
+
+    #     forced_date = pd.Timestamp("2022-01-01")
+    #     current_time = pd.Timestamp(self.model.current_time)
+
+    #     if current_time != forced_date:
+    #         return np.array([], dtype=int)
+
+    #     event = 50
+    #     self.model.logger.info("Forcing return period windstorm event: %s years", event)
+
+    #     windstorm_map: xr.DataArray = self.households.windstorm_maps[event]
+
+    #     # cache household coordinates in windstorm_map CRS (Nx2 numpy array)
+    #     if not hasattr(self, "_household_xy_wind"):
+    #         import pyproj
+
+    #         x, y = np.array(self.households.buildings.x), np.array(self.households.buildings.y)
+    #         transformer = pyproj.Transformer.from_crs(
+    #             "EPSG:4326", windstorm_map.rio.crs, always_xy=True
+    #         )
+    #         self._building_xy_wind = np.array(transformer.transform(x, y)).T
+
+    #     # sample windstorm map using clipped coordinates
+    #     sampled_values = sample_from_map(
+    #         array=windstorm_map.values,
+    #         coords=self._building_xy_wind,
+    #         gt=windstorm_map.rio.transform(recalc=True).to_gdal(),
+    #         out_of_bounds_value=np.nan,
+    #     )
+
+    #     # Use a wind speed threshold to determine affected households — must match
+    #     # the wind_threshold_ms used in wind_risk.py for damage prefiltering
+    #     minimum_wind_speed_ms = float(
+    #         self.model.config.get("hazards", {})
+    #         .get("windstorm", {})
+    #         .get("wind_threshold_ms", 20.0)
+    #     )
+    #     windstorm_building_indices = np.where(sampled_values > minimum_wind_speed_ms)[0]
+    #     #get building IDs of affected buildings
+    #     windstorm_building_ids = self.households.buildings.loc[
+    #         windstorm_building_indices, "id"
+    #     ].values.astype(int)
+
+    # #     #get indices of households located in affected buildings
+    #     windstorm_household_indices = np.where(
+    #         np.isin(self.households.var.building_id_of_household.data, windstorm_building_ids)
+    #     )[0]
+
+    #     return windstorm_household_indices

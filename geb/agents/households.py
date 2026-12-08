@@ -3482,6 +3482,41 @@ class Households(AgentBaseClass):
                 return np.full(n, float(a[0]), dtype=np.float32)
             return a[:n]
 
+        # df = pd.DataFrame(
+        #     {
+        #         "time": self.model.current_time.isoformat(),
+        #         "household_id": np.arange(n, dtype=np.int32),
+        #         "ever_flooded": np.asarray(
+        #             self.var.ever_flooded.data[:n], dtype=bool
+        #         ),
+        #         # risk perception
+        #         "risk_perception_flood": _1d(self.var.risk_perception.data[:n]),
+        #         "risk_perception_wind": _1d(
+        #             self.var.risk_perception_windstorm.data[:n]
+        #         ),
+        #         # uptake / adaptation
+        #         "flood_adaptation": (
+        #             np.asarray(self.var.adapted.data[:n]).reshape(-1) == 1
+        #         ),
+        #         "wind_adaptation": (
+        #             np.asarray(self.var.adapted_shutters.data[:n]).reshape(-1) == 1
+        #         ),
+        #         "insurance_uptake": (
+        #             np.asarray(self.var.adapted_insurance.data[:n]).reshape(-1) == 1
+        #         ),
+        #         # premiums
+        #         "premium": _1d(getattr(self.var, "premium", np.nan)),
+        #         "premium_private": _1d(getattr(self.var, "premium_private", np.nan)),
+        #         "premium_public": _1d(getattr(self.var, "premium_public", np.nan)),
+        #         # EAD
+        #         "ead_flood": np.asarray(self.var.ead_flood, dtype=np.float32).reshape(
+        #             -1
+        #         )[:n],
+        #         "ead_wind": np.asarray(self.var.ead_wind, dtype=np.float32).reshape(-1)[
+        #             :n
+        #         ],
+        #     }
+        # )
         df = pd.DataFrame(
             {
                 "time": self.model.current_time.isoformat(),
@@ -3489,12 +3524,8 @@ class Households(AgentBaseClass):
                 "ever_flooded": np.asarray(
                     self.var.ever_flooded.data[:n], dtype=bool
                 ),
-                # risk perception
-                "risk_perception_flood": _1d(self.var.risk_perception.data[:n]),
-                "risk_perception_wind": _1d(
-                    self.var.risk_perception_windstorm.data[:n]
-                ),
-                # uptake / adaptation
+
+                # Adaptation and insurance status
                 "flood_adaptation": (
                     np.asarray(self.var.adapted.data[:n]).reshape(-1) == 1
                 ),
@@ -3504,19 +3535,28 @@ class Households(AgentBaseClass):
                 "insurance_uptake": (
                     np.asarray(self.var.adapted_insurance.data[:n]).reshape(-1) == 1
                 ),
-                # premiums
+
+                # Budget diagnostics for this household at this snapshot
+                "budget": np.asarray(self.var.budget[:n], dtype=np.float32),
+                "budget_used": np.asarray(self.var.budget_used[:n], dtype=np.float32),
+                "over_budget_pre": np.asarray(self.var.over_budget_pre[:n], dtype=bool),
+                "over_budget_post": np.asarray(self.var.over_budget_post[:n], dtype=bool),
+                "dropped_flood": np.asarray(self.var.dropped_flood[:n], dtype=bool),
+                "dropped_shutters": np.asarray(self.var.dropped_shutters[:n], dtype=bool),
+
+                # Keep the other existing fields here
                 "premium": _1d(getattr(self.var, "premium", np.nan)),
                 "premium_private": _1d(getattr(self.var, "premium_private", np.nan)),
                 "premium_public": _1d(getattr(self.var, "premium_public", np.nan)),
-                # EAD
-                "ead_flood": np.asarray(self.var.ead_flood, dtype=np.float32).reshape(
-                    -1
-                )[:n],
-                "ead_wind": np.asarray(self.var.ead_wind, dtype=np.float32).reshape(-1)[
-                    :n
-                ],
+                "ead_flood": np.asarray(
+                    self.var.ead_flood, dtype=np.float32
+                ).reshape(-1)[:n],
+                "ead_wind": np.asarray(
+                    self.var.ead_wind, dtype=np.float32
+                ).reshape(-1)[:n],
             }
         )
+
 
         df.to_parquet(out_dir / f"household_data_{ts}.parquet", index=False)
 
