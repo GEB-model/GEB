@@ -1811,6 +1811,7 @@ class SFINCSRootModel:
                 fixed_scale=fixed_scale,
                 p_value_threshold=p_value_threshold,
                 selection_strategy=selection_strategy,
+                logger=self.logger,
             )
 
             if write_figures and output_directory:

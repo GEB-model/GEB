@@ -1,5 +1,6 @@
 """Functions for fitting GPD-POT models and assigning return periods to rivers."""
 
+import logging
 import math
 from typing import Any
 
@@ -11,6 +12,8 @@ from scipy.signal import find_peaks
 from scipy.stats import genpareto
 
 from geb.geb_types import ArrayFloat64
+
+_module_logger = logging.getLogger(__name__)
 
 
 def fit_gpd_lmoments(
@@ -278,6 +281,7 @@ class ReturnPeriodModel:
         fixed_threshold: float | None = None,
         p_value_threshold: float = 0.10,
         selection_strategy: str = "first_significant",
+        logger: logging.Logger | None = None,
     ) -> None:
         """Initialize and fit the Generalized Pareto Distribution Peaks-Over-Threshold (GPD-POT) model.
 
@@ -334,13 +338,17 @@ class ReturnPeriodModel:
             p_value_threshold: Anderson-Darling p-value threshold for early stopping in automated mode.
             selection_strategy: Strategy for selecting the best threshold in automated mode,
                 either 'first_significant' or 'best_fit'.
+            logger: Logger used for warnings (e.g. the model logger). Defaults to the
+                module logger.
 
         Raises:
             TypeError: If series index is not a DatetimeIndex.
             ValueError: If nboot is negative, series is non-monotonic, irregular,
                 has fewer non-NaN values than min_exceed, both fixed_quantile and fixed_threshold
                 are specified, fixed_quantile is outside [0, 1], both fixed_shape and fixed_scale
-                are specified, or no valid thresholds satisfy min_exceed.
+                are specified, or no valid thresholds satisfy min_exceed while the lowest
+                candidate threshold is positive. If the lowest candidate threshold is zero
+                (an ephemeral series), a warning is issued and zero return levels are set instead.
         """
         if return_periods is None:
             return_periods = np.array(
@@ -466,6 +474,18 @@ class ReturnPeriodModel:
 
                 if n_exc_cand < min_exceed:
                     if u_cand == u_candidates[-1]:
+                        if u_cand <= 0.0:
+                            # Ephemeral river: zero flow for at least (1 - quantile_start)
+                            # of the record and too few events to fit a GPD. A fit would
+                            # select u <= 0 anyway, which yields zero return levels.
+                            (logger or _module_logger).warning(
+                                f"Series is zero at quantile {quantile_start} and has only "
+                                f"{n_exc_cand} independent peaks above zero "
+                                f"(< min_exceed={min_exceed}); treating it as dry and "
+                                "setting return levels to zero."
+                            )
+                            self._set_zero_flow_return_levels()
+                            return
                         raise ValueError(
                             f"No valid thresholds found with at least {min_exceed} exceedances. "
                             f"Lowest candidate threshold {u_cand:.2f} has only {n_exc_cand} exceedances."

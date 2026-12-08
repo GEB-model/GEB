@@ -1,5 +1,7 @@
 """Tests for extreme value analysis workflow and ReturnPeriodModel."""
 
+import logging
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -324,3 +326,55 @@ def test_return_period_model_zero_threshold_fixed() -> None:
     )
     assert model_quant.u == 0.0
     assert (model_quant.rl_table["GPD_POT_RL"] == 0.0).all()
+
+
+def test_return_period_model_ephemeral_series_search(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test automated threshold search on a mostly-zero (ephemeral) series.
+
+    When every candidate threshold is zero and there are fewer than min_exceed
+    independent peaks, the model should warn and return zero return levels
+    instead of raising.
+
+    Args:
+        caplog: Pytest fixture capturing log records.
+    """
+    dates: pd.DatetimeIndex = pd.date_range("2020-01-01", periods=365 * 30, freq="D")
+    flow: np.ndarray = np.zeros(len(dates))
+    # 10 isolated small flow events in 30 years, well separated (> 1 week apart)
+    flow[np.arange(10) * 1000 + 50] = np.linspace(0.01, 0.45, 10)
+    ephemeral_series: pd.Series = pd.Series(flow, index=dates, name="discharge")
+
+    with caplog.at_level(logging.WARNING):
+        model: ReturnPeriodModel = ReturnPeriodModel(
+            series=ephemeral_series,
+            return_periods=[2, 10, 100],
+            min_exceed=20,
+            nboot=0,
+        )
+    assert "treating it as dry" in caplog.text
+
+    assert model.u == 0.0
+    assert model.n_exc == 0
+    assert (model.rl_table["GPD_POT_RL"] == 0.0).all()
+    assert np.all(model.water_level_for_return_periods == 0.0)
+
+
+def test_return_period_model_positive_threshold_too_few_peaks_raises() -> None:
+    """Test that the search still raises when the lowest threshold is positive.
+
+    A perennial series with too few independent peaks (short record) should
+    raise rather than silently returning zero return levels.
+    """
+    dates: pd.DatetimeIndex = pd.date_range("2020-01-01", periods=60, freq="D")
+    rng: np.random.Generator = np.random.default_rng(0)
+    flow: np.ndarray = 10.0 + rng.gamma(2.0, 1.0, len(dates))
+    short_series: pd.Series = pd.Series(flow, index=dates, name="discharge")
+
+    with pytest.raises(ValueError, match="No valid thresholds found"):
+        ReturnPeriodModel(
+            series=short_series,
+            min_exceed=20,
+            nboot=0,
+        )
