@@ -366,3 +366,41 @@ def test_calculate_ead_matches_numpy_trapezoid_for_unsorted_and_edge_return_peri
         update_gdl_ead=False,
     )
     assert ead_single == pytest.approx(np.zeros(2, dtype=np.float64))
+
+
+def test_calculate_dike_heights_clamps_negative_nodata_values() -> None:
+    """Verify _calculate_dike_heights clamps negative NoData sentinels (e.g. -9999) and NaNs to 0.0."""
+    return_periods = np.array([10, 50], dtype=np.int64)
+
+    grid_rp10 = np.full((5, 5), 1.5, dtype=np.float32)
+    grid_rp50 = np.full((5, 5), 2.5, dtype=np.float32)
+    grid_rp50[2, 2] = -9999.0  # Sentinel NoData value
+    grid_rp50[2, 3] = np.nan  # NaN value
+
+    flood_maps = {
+        10: _make_flood_map(grid_rp10),
+        50: _make_flood_map(grid_rp50),
+    }
+    harness = _DummyFloodRiskHarness(
+        return_periods=return_periods,
+        flood_maps=flood_maps,
+    )
+
+    dikes = gpd.GeoDataFrame(
+        {"geometry": [LineString([(0.0015, 0.0025), (0.0035, 0.0025)])]},
+        index=pd.Index([101], name="COMID"),
+        crs="EPSG:4326",
+    )
+
+    heights = harness._calculate_dike_heights(
+        dikes=dikes,
+        floodmap_template=flood_maps[10],
+    )
+
+    assert 101 in heights[10]
+    assert 101 in heights[50]
+    assert 101 in heights[10]
+    assert 101 in heights[50]
+    assert heights[50][101] == pytest.approx(
+        np.array([2.5, 0.0, 0.0], dtype=np.float32)
+    )
