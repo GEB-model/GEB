@@ -93,6 +93,7 @@ def read_flood_depth(
     logger: logging.Logger,
     mask: xr.DataArray | None = None,
     output_path: Path | None = None,
+    output_pixels_per_cell: int | None = None,
 ) -> xr.DataArray:
     """Read the maximum flood depth from the SFINCS model results.
 
@@ -121,6 +122,11 @@ def read_flood_depth(
         output_path: Zarr file to write the flood depth to. Defaults to None: the
             flood depth is then written to `flood_depth_{method}.zarr` in the
             simulation folder.
+        output_pixels_per_cell: Only for subgrid models: number of pixels per grid
+            cell along each axis of the flood depth map, e.g., grid_size_multiplier
+            for the resolution of the DEM. The flood depth at subgrid resolution is
+            then aggregated to this resolution (see `downscale_flood_depth`).
+            Defaults to None: the resolution of the subgrid.
 
     Returns:
         The flood depth (m), read lazily from the zarr file.
@@ -180,6 +186,7 @@ def read_flood_depth(
             minimum_flood_depth=minimum_flood_depth,
             output_path=flood_depth_path,
             logger=logger,
+            output_pixels_per_cell=output_pixels_per_cell,
         )
         flood_depth_m: xr.DataArray = read_zarr(flood_depth_path)
 

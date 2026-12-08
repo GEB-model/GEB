@@ -453,6 +453,20 @@ class Floods(Module):
 
         return simulation
 
+    @property
+    def flood_map_pixels_per_cell(self) -> int | None:
+        """Number of pixels per SFINCS grid cell along each axis of the flood maps.
+
+        Only applies to subgrid models; see `hazards.floods.flood_map_resolution`.
+
+        Returns:
+            grid_size_multiplier when the flood maps have the resolution of the DEM,
+            or None when they have the resolution of the subgrid.
+        """
+        if self.config["flood_map_resolution"] == "dem":
+            return self.config["grid_size_multiplier"]
+        return None
+
     def flood_map_path(self, event: Event) -> Path:
         """Path of the output flood map of an event.
 
@@ -640,12 +654,14 @@ class Floods(Module):
                     flood_depth: xr.DataArray = sfincs_simulation.read_max_flood_depth(
                         self.config["minimum_flood_depth"],
                         output_path=self.flood_map_path(event),
+                        output_pixels_per_cell=self.flood_map_pixels_per_cell,
                     )
                 elif event.export_final_intensity:
                     flood_depth: xr.DataArray = (
                         sfincs_simulation.read_final_flood_depth(
                             self.config["minimum_flood_depth"],
                             output_path=self.flood_map_path(event),
+                            output_pixels_per_cell=self.flood_map_pixels_per_cell,
                         )
                     )
                 else:
@@ -1126,6 +1142,7 @@ class Floods(Module):
             "coastal_forcing_locations": coastal_forcing_locations,
             "sea_level_rise": sea_level_rise,
             "minimum_flood_depth": self.config["minimum_flood_depth"],
+            "flood_map_resolution": self.config["flood_map_resolution"],
             "p_value_threshold": self.config["p_value_threshold"],
             "selection_strategy": self.config["selection_strategy"],
             "fixed_shape": self.config["fixed_shape"],
@@ -1344,6 +1361,7 @@ class Floods(Module):
                 simulation_name,
                 self.config["minimum_flood_depth"],
                 output_path=tile_path,
+                output_pixels_per_cell=self.flood_map_pixels_per_cell,
             )
         )
         # DataArrays with a cached .rio accessor form a reference cycle, so
@@ -1371,7 +1389,9 @@ class Floods(Module):
         """
         simulation.run(gpu=self.config["SFINCS"]["gpu"])
         max_flood_depth: xr.DataArray = simulation.read_max_flood_depth(
-            self.config["minimum_flood_depth"], output_path=tile_path
+            self.config["minimum_flood_depth"],
+            output_path=tile_path,
+            output_pixels_per_cell=self.flood_map_pixels_per_cell,
         )
         # DataArrays with a cached .rio accessor form a reference cycle, so
         # they are only freed by the cyclic garbage collector.

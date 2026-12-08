@@ -125,6 +125,10 @@ class FloodsConfig(BaseModel):
         multiple_of=2,
         description="Number of subgrid pixels per grid cell along each axis (even). null: the subgrid has the resolution of the DEM (grid_size_multiplier pixels per cell). A larger number gives a subgrid that is finer than the DEM: the elevation is interpolated (bilinear) to the subgrid, so that rivers narrower than a DEM pixel can be burned in. Only used when subgrid is true.",
     )
+    flood_map_resolution: Literal["subgrid", "dem"] = Field(
+        ...,
+        description="Resolution of the flood depth maps of subgrid models. 'subgrid': the resolution of the subgrid. 'dem': the resolution of the DEM (grid_size_multiplier pixels per grid cell); the flood depth is computed at subgrid resolution and then aggregated: a DEM pixel is flooded when at least half of its subgrid pixels are flooded, with the mean depth of those pixels. This gives much smaller maps when subgrid_pixels is larger than grid_size_multiplier, and requires subgrid_pixels to be a multiple of grid_size_multiplier. Changing it does not require the SFINCS models to be rebuilt. Not used without subgrid: the maps then have the resolution of the grid.",
+    )
     overwrite: bool | Literal["auto"] = Field(
         ...,
         description="Whether to overwrite existing flood model. True, False, 'auto'. If 'auto', it will check if a GPU is available using nvidia-smi. Also applies to the return period flood maps of estimate_return_periods: True regenerates all maps, False only generates missing maps, and 'auto' also regenerates existing maps when a SFINCS model was rebuilt or the inputs of the maps (e.g., discharge, hydrograph settings, representative_year) changed.",

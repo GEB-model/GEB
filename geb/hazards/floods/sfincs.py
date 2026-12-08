@@ -2235,6 +2235,7 @@ class SFINCSRootModel:
         simulation_name: str,
         minimum_flood_depth: float | int,
         output_path: Path | None = None,
+        output_pixels_per_cell: int | None = None,
     ) -> xr.DataArray:
         """Reads the maximum flood depth of an existing (finished) simulation.
 
@@ -2247,6 +2248,9 @@ class SFINCSRootModel:
                 threshold are set to zero.
             output_path: Zarr file to write the flood depth map to, or None (see
                 `read_flood_depth`).
+            output_pixels_per_cell: Number of pixels per grid cell along each axis of
+                the flood depth map of subgrid models, or None for the resolution of
+                the subgrid (see `read_flood_depth`).
 
         Returns:
             An xarray DataArray containing the maximum flood depth.
@@ -2260,6 +2264,7 @@ class SFINCSRootModel:
             logger=self.logger,
             mask=self.area_of_interest,
             output_path=output_path,
+            output_pixels_per_cell=output_pixels_per_cell,
         )
 
     def cleanup(self) -> None:
@@ -2321,13 +2326,19 @@ class MultipleSFINCSSimulations:
             simulation.run(gpu=gpu)
 
     def read_max_flood_depth(
-        self, minimum_flood_depth: float | int, output_path: Path
+        self,
+        minimum_flood_depth: float | int,
+        output_path: Path,
+        output_pixels_per_cell: int | None = None,
     ) -> xr.DataArray:
         """Reads the maximum flood depth map from the simulation output.
 
         Args:
             minimum_flood_depth: Minimum flood depth to consider in the output.
             output_path: Zarr file to write the (merged) maximum flood depth to.
+            output_pixels_per_cell: Number of pixels per grid cell along each axis of
+                the flood depth map of subgrid models, or None for the resolution of
+                the subgrid (see `read_flood_depth`).
 
         Returns:
             An xarray DataArray containing the maximum flood depth, read lazily
@@ -2341,7 +2352,9 @@ class MultipleSFINCSSimulations:
 
         if len(self.simulations) == 1:
             rp_map: xr.DataArray = self.simulations[0].read_max_flood_depth(
-                minimum_flood_depth, output_path=output_path
+                minimum_flood_depth,
+                output_path=output_path,
+                output_pixels_per_cell=output_pixels_per_cell,
             )
             assert rp_map.rio.crs is not None
             return rp_map
@@ -2357,7 +2370,9 @@ class MultipleSFINCSSimulations:
                 tile_path: Path = Path(tmp_dir) / f"{i}.zarr"
                 simulation_max_flood_depth: xr.DataArray = (
                     simulation.read_max_flood_depth(
-                        minimum_flood_depth, output_path=tile_path
+                        minimum_flood_depth,
+                        output_path=tile_path,
+                        output_pixels_per_cell=output_pixels_per_cell,
                     )
                 )
                 # DataArrays with a cached .rio accessor form a reference cycle, so
@@ -2970,7 +2985,10 @@ class SFINCSSimulation:
         )
 
     def read_max_flood_depth(
-        self, minimum_flood_depth: int | float, output_path: Path | None = None
+        self,
+        minimum_flood_depth: int | float,
+        output_path: Path | None = None,
+        output_pixels_per_cell: int | None = None,
     ) -> xr.DataArray:
         """Reads the maximum flood depth map from the simulation output.
 
@@ -2978,6 +2996,9 @@ class SFINCSSimulation:
             minimum_flood_depth: Minimum flood depth to consider [m]. Values below this threshold are set to zero.
             output_path: Zarr file to write the flood depth map to, or None (see
                 `read_flood_depth`).
+            output_pixels_per_cell: Number of pixels per grid cell along each axis of
+                the flood depth map of subgrid models, or None for the resolution of
+                the subgrid (see `read_flood_depth`).
 
         Returns:
             An xarray DataArray containing the maximum flood depth.
@@ -2991,6 +3012,7 @@ class SFINCSSimulation:
             logger=self.logger,
             mask=self.sfincs_root_model.area_of_interest,
             output_path=output_path,
+            output_pixels_per_cell=output_pixels_per_cell,
         )
         return flood_map
 
@@ -2999,6 +3021,7 @@ class SFINCSSimulation:
         minimum_flood_depth: float | int,
         area_of_interest: Literal[None, "all"] = None,
         output_path: Path | None = None,
+        output_pixels_per_cell: int | None = None,
     ) -> xr.DataArray:
         """Reads the final flood depth map from the simulation output.
 
@@ -3009,6 +3032,9 @@ class SFINCSSimulation:
                 If "all", the full flood depth map will be returned without masking.
             output_path: Zarr file to write the flood depth map to, or None (see
                 `read_flood_depth`).
+            output_pixels_per_cell: Number of pixels per grid cell along each axis of
+                the flood depth map of subgrid models, or None for the resolution of
+                the subgrid (see `read_flood_depth`).
 
         Returns:
             An xarray DataArray containing the final flood depth.
@@ -3024,6 +3050,7 @@ class SFINCSSimulation:
             if area_of_interest is None
             else None,
             output_path=output_path,
+            output_pixels_per_cell=output_pixels_per_cell,
         )
         return flood_map
 

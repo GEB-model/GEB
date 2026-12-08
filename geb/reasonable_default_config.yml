@@ -24,6 +24,7 @@ hazards:
     grid_size_multiplier: 1
     subgrid: true
     subgrid_pixels: 30
+    flood_map_resolution: subgrid
     overwrite: auto
     reuse_floodmaps: true
     coastal_only: false
