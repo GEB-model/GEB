@@ -303,3 +303,44 @@ def test_cost_benefit_adaptation_tracks_undiscounted_and_discounted_subbasin_cos
     assert gov._dike_investment_costs_USD_subbasins_discounted[101] == pytest.approx(
         expected_discounted_101
     )
+
+
+def test_cost_benefit_adaptation_clamps_negative_height_differences() -> None:
+    """Ensure segments where altered_fps height < current_fps height do not produce negative costs."""
+    return_periods = np.array([10, 50], dtype=np.int64)
+
+    households = SimpleNamespace(
+        return_periods=return_periods,
+        comid_of_household=np.array([101], dtype=np.int64),
+        var=SimpleNamespace(adapted=SimpleNamespace(data=np.array([0]))),
+    )
+    damages_do_not_adapt = np.array([[50_000.0], [10_000.0]], dtype=np.float64)
+    damages_adapt = np.array([[50_000.0], [10_000.0]], dtype=np.float64)
+    fps_by_subbasin = {101: 10}
+
+    # Segment 0 increases by +1.0 m (cost = 20,000 USD), Segment 1 decreases by -5.0 m (must clamp to 0.0, NOT -100,000 USD)
+    riverine_heights = {
+        10: {101: np.array([1.0, 6.0])},
+        50: {101: np.array([2.0, 1.0])},
+    }
+    coastal_heights = {
+        10: {101: np.array([2.0])},
+        50: {101: np.array([0.5])},  # Must clamp to 0.0
+    }
+
+    frm = _DummyFloodRiskModule(
+        households=households,
+        damages_do_not_adapt=damages_do_not_adapt,
+        damages_adapt=damages_adapt,
+        fps_by_subbasin=fps_by_subbasin,
+        riverine_heights=riverine_heights,
+        coastal_heights=coastal_heights,
+    )
+    gov = _DummyGovernment(flood_risk_module=frm, households=households)
+
+    gov._cost_benefit_adaptation()
+
+    # Only Segment 0 (+1.0 m * 100 m * 100 USD/m * 2 sides = 20,000 USD) should be charged
+    assert fps_by_subbasin[101] == 50
+    assert gov._dike_investment_costs_USD == pytest.approx(20_000.0)
+    assert gov._dike_investment_costs_USD_subbasins[101] == pytest.approx(20_000.0)

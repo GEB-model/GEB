@@ -638,11 +638,13 @@ class Government(AgentBaseClass):
             damage_reduction *= indirect_damages
 
             # get total length and height difference of the dikes that need to be raised
-            riverine_height_difference = (
-                riverine_dike_heights_altered_fps - riverine_dike_heights_current_fps
+            riverine_height_difference = np.maximum(
+                riverine_dike_heights_altered_fps - riverine_dike_heights_current_fps,
+                0.0,
             )
-            coastal_height_difference = (
-                coastal_dike_heights_altered_fps - coastal_dike_heights_current_fps
+            coastal_height_difference = np.maximum(
+                coastal_dike_heights_altered_fps - coastal_dike_heights_current_fps,
+                0.0,
             )
             if (
                 riverine_height_difference.sum() == 0

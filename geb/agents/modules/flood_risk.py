@@ -1310,7 +1310,13 @@ class FloodRiskModule:
             flood_arrays[rp] = flood_map.values
             flood_transforms[rp] = flood_map.rio.transform().to_gdal()
 
-        template_box = box(*floodmap_template.rio.bounds())
+        left, bottom, right, top = floodmap_template.rio.bounds()
+        template_box = box(
+            min(left, right),
+            min(bottom, top),
+            max(left, right),
+            max(bottom, top),
+        )
 
         for coastal_dike in dikes.itertuples():
             coastal_geom = coastal_dike.geometry
@@ -1336,7 +1342,8 @@ class FloodRiskModule:
                         gt=flood_transforms[rp],
                     )
                 depths = flood_map_array[(idx_river_points[1], idx_river_points[0])]
-                depths = np.nan_to_num(depths, nan=0.0)
+                depths = np.nan_to_num(depths, nan=0.0, neginf=0.0, posinf=0.0)
+                depths = np.maximum(depths, 0.0)
                 dike_heights[rp][coastal_dike[0]] = depths
 
         return dike_heights
