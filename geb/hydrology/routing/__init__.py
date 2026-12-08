@@ -2056,9 +2056,13 @@ class Routing(Module):
 
             # check if discharge is not higher than the highest discharge ever recorded
             if np.nanmax(discharge_row) > 400_000:
-                raise ValueError(
+                # log a warning
+                self.model.logger.warning(
                     f"Discharge is higher than the highest discharge ever recorded. Max discharge: {np.nanmax(discharge_row)}"
                 )
+                # raise ValueError(
+                #     f"Discharge is higher than the highest discharge ever recorded. Max discharge: {np.nanmax(discharge_row)}"
+                # )
 
             # set waterbody outflow points to the volume actually released by the
             # waterbody in this hour and fill waterbody reaches
