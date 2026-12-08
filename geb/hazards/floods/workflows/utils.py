@@ -89,7 +89,7 @@ def read_flood_depth(
     simulation_root: Path,
     method: str,
     minimum_flood_depth: float,
-    end_time: datetime,
+    end_time: datetime | None,
     logger: logging.Logger,
     mask: xr.DataArray | None = None,
     output_path: Path | None = None,
@@ -114,7 +114,8 @@ def read_flood_depth(
         minimum_flood_depth: The minimum flood depth to apply during downscaling (in meters).
         method: The method to use for calculating flood depth. Options are 'max' for maximum flood depth
             and 'final' for flood depth at the final time step.
-        end_time: The end time of the simulation.
+        end_time: The end time of the simulation. Only used, and then required,
+            when method is 'final'.
         logger: Logger for progress messages.
         mask: Optional xarray DataArray mask to apply to the flood depth. Defaults to None.
         output_path: Zarr file to write the flood depth to. Defaults to None: the
@@ -125,9 +126,13 @@ def read_flood_depth(
         The flood depth (m), read lazily from the zarr file.
 
     Raises:
-        ValueError: If an unknown method is provided.
+        ValueError: If an unknown method is provided, or if end_time is None when
+            method is 'final'.
         KeyError: If the specified end_time is not in the results time dimension.
     """
+    if method == "final" and end_time is None:
+        raise ValueError("end_time is required when method is 'final'.")
+
     # Read SFINCS model, config and results
     model: SfincsModel = SfincsModel(
         str(simulation_root),

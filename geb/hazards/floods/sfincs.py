@@ -100,6 +100,20 @@ from .workflows.utils import (
 
 SFINCS_WATER_LEVEL_BOUNDARY = 2
 
+
+def get_return_period_simulation_name(return_period: int, coastal: bool) -> str:
+    """Gets the name of the SFINCS simulation (and its folder) for a return period.
+
+    Args:
+        return_period: The return period of the simulation (years).
+        coastal: Whether the simulation is a coastal simulation.
+
+    Returns:
+        The name of the simulation.
+    """
+    return f"rp_{return_period}_coastal" if coastal else f"rp_{return_period}"
+
+
 # Margin around the subbasins within which the DEMs are kept for SFINCS (m).
 DEM_CLIP_MARGIN_M: float = 10_000.0
 
@@ -2062,7 +2076,7 @@ class SFINCSRootModel:
 
         event = Event(
             kind="flood",
-            name=f"rp_{return_period}_coastal",
+            name=get_return_period_simulation_name(return_period, coastal=True),
             start_time=timeseries.index[0],
             end_time=timeseries.index[-1],
             create_max_intensity_map=True,
@@ -2172,6 +2186,81 @@ class SFINCSRootModel:
             value: A boolean indicating if the SFINCS model was built.
         """
         self._is_build_from_scratch = value
+
+    def get_simulation_path(self, simulation_name: str) -> Path:
+        """Gets the folder of a simulation of this root model.
+
+        Args:
+            simulation_name: The name of the simulation.
+
+        Returns:
+            The path of the simulation folder. The folder is not created.
+        """
+        return self.path / "simulations" / simulation_name
+
+    def has_completed_simulation(self, simulation_name: str) -> bool:
+        """Checks whether a simulation of this root model has finished successfully.
+
+        A simulation is considered finished when its `sfincs_map.nc` can be opened
+        and contains at least one maximum water level (`zsmax` for subgrid models,
+        `hmax` otherwise) output step. SFINCS only writes the maximum at the end of
+        the simulation (`dtmaxout` is set very large), so a simulation that was
+        interrupted has no maximum output step, or a file that cannot be opened.
+
+        The root model must be read (see `read`).
+
+        Args:
+            simulation_name: The name of the simulation.
+
+        Returns:
+            True if the simulation has finished, False otherwise.
+        """
+        map_path: Path = self.get_simulation_path(simulation_name) / "sfincs_map.nc"
+        if not map_path.is_file():
+            return False
+        variable: str = "zsmax" if self.is_subgrid else "hmax"
+        try:
+            with xr.open_dataset(map_path, decode_times=False) as ds:
+                return (
+                    variable in ds.variables
+                    and "timemax" in ds[variable].dims
+                    and ds.sizes["timemax"] > 0
+                )
+        except (OSError, ValueError, RuntimeError) as error:
+            self.logger.warning(f"Could not open {map_path}: {error}")
+            return False
+
+    def read_max_flood_depth_of_simulation(
+        self,
+        simulation_name: str,
+        minimum_flood_depth: float | int,
+        output_path: Path | None = None,
+    ) -> xr.DataArray:
+        """Reads the maximum flood depth of an existing (finished) simulation.
+
+        Unlike creating a `SFINCSSimulation`, this does not remove the simulation
+        folder, so the output of an earlier run can be reused.
+
+        Args:
+            simulation_name: The name of the simulation.
+            minimum_flood_depth: Minimum flood depth to consider [m]. Values below this
+                threshold are set to zero.
+            output_path: Zarr file to write the flood depth map to, or None (see
+                `read_flood_depth`).
+
+        Returns:
+            An xarray DataArray containing the maximum flood depth.
+        """
+        return read_flood_depth(
+            model_root=self.path,
+            simulation_root=self.get_simulation_path(simulation_name),
+            method="max",
+            minimum_flood_depth=minimum_flood_depth,
+            end_time=None,
+            logger=self.logger,
+            mask=self.area_of_interest,
+            output_path=output_path,
+        )
 
     def cleanup(self) -> None:
         """Cleans up the SFINCS model directory."""
@@ -3110,7 +3199,7 @@ class SFINCSSimulation:
     @property
     def path(self) -> Path:
         """Returns the root directory for the SFINCS simulation files."""
-        folder: Path = self.root_path / "simulations" / self.name
+        folder: Path = self.sfincs_root_model.get_simulation_path(self.name)
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 

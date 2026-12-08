@@ -25,6 +25,7 @@ hazards:
     subgrid: true
     subgrid_pixels: 30
     overwrite: auto
+    reuse_floodmaps: true
     coastal_only: false
     write_figures: false
     representative_year: null

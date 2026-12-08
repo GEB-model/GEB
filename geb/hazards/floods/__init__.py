@@ -49,6 +49,7 @@ from ...workflows.roughness import get_land_cover_mannings_roughness_table
 from .sfincs import (
     SFINCSRootModel,
     SFINCSSimulation,
+    get_return_period_simulation_name,
 )
 
 if TYPE_CHECKING:
@@ -701,6 +702,11 @@ class Floods(Module):
         and representative year. The hash is only written when all root models have a
         hash, i.e., when they were built with overwrite='auto'.
 
+        If `reuse_floodmaps` is set in the config, SFINCS simulations that already
+        finished (e.g., in an earlier, interrupted run) are not run again; their
+        maximum flood depth is read from their `sfincs_map.nc`. As the inputs of such
+        simulations cannot be verified, no hash is written for maps that use them.
+
         Args:
             run_name: The name of the run to use for estimating return periods (e.g., "spinup").
             overwrite_flood_maps: Whether to overwrite existing flood maps for the specified
@@ -922,12 +928,23 @@ class Floods(Module):
             tiles_by_return_period: dict[int, list[ZarrRaster]] = {
                 return_period: [] for return_period in return_periods_to_simulate
             }
+            # return periods for which at least one simulation was reused
+            reused_return_periods: set[int] = set()
 
             if coastal:
                 sfincs_coastal_root_model = SFINCSRootModel(
                     self.simulation_root, model_name, logger=self.model.logger
                 ).read()
                 for return_period in return_periods_to_simulate:
+                    if self._reuse_max_flood_depth(
+                        sfincs_coastal_root_model,
+                        get_return_period_simulation_name(return_period, coastal=True),
+                        tile_dir
+                        / f"{sfincs_coastal_root_model.name}_rp{return_period}.zarr",
+                        tiles_by_return_period[return_period],
+                    ):
+                        reused_return_periods.add(return_period)
+                        continue
                     sfincs_coastal_simulation: SFINCSSimulation = sfincs_coastal_root_model.create_coastal_return_period_simulation(
                         self.model.output_folder,
                         return_period,
@@ -955,49 +972,65 @@ class Floods(Module):
                     self.simulation_root, inland_model_name, logger=self.model.logger
                 ).read()
 
-                sfincs_inland_root_model.estimate_discharge_for_return_periods(
-                    discharge_by_river=discharge_for_return_periods,
-                    return_periods=self.config["return_periods"],
-                    p_value_threshold=self.config["p_value_threshold"],
-                    selection_strategy=self.config["selection_strategy"],
-                    fixed_shape=self.config["fixed_shape"],
-                    write_figures=self.config["write_figures"],
-                    hydrograph_shape=self.config["hydrograph_shape"]["method"],
-                    shape_window_days=self.config["hydrograph_shape"]["window_days"],
-                    shape_tolerance=self.config["hydrograph_shape"]["tolerance"],
-                )
-
                 if figure_root_model_location is None:
                     figure_root_model_location = (
                         sfincs_inland_root_model.root,
                         sfincs_inland_root_model.name,
                     )
 
-                inflow_nodes: gpd.GeoDataFrame = (
-                    sfincs_inland_root_model.active_rivers.copy()
-                )
-                inflow_nodes["geometry"] = inflow_nodes["geometry"].apply(
-                    get_start_point
-                )
-
+                # Reuse finished simulations first, so that the (costly) estimation
+                # of the hydrographs is skipped when all simulations can be reused.
+                return_periods_to_run: list[int] = []
                 for return_period in return_periods_to_simulate:
-                    sfincs_inland_simulation: SFINCSSimulation = (
-                        self._create_inland_return_period_simulation(
+                    if self._reuse_max_flood_depth(
+                        sfincs_inland_root_model,
+                        get_return_period_simulation_name(return_period, coastal=False),
+                        tile_dir
+                        / f"{sfincs_inland_root_model.name}_rp{return_period}.zarr",
+                        tiles_by_return_period[return_period],
+                    ):
+                        reused_return_periods.add(return_period)
+                    else:
+                        return_periods_to_run.append(return_period)
+
+                if return_periods_to_run:
+                    sfincs_inland_root_model.estimate_discharge_for_return_periods(
+                        discharge_by_river=discharge_for_return_periods,
+                        return_periods=self.config["return_periods"],
+                        p_value_threshold=self.config["p_value_threshold"],
+                        selection_strategy=self.config["selection_strategy"],
+                        fixed_shape=self.config["fixed_shape"],
+                        write_figures=self.config["write_figures"],
+                        hydrograph_shape=self.config["hydrograph_shape"]["method"],
+                        shape_window_days=self.config["hydrograph_shape"][
+                            "window_days"
+                        ],
+                        shape_tolerance=self.config["hydrograph_shape"]["tolerance"],
+                    )
+
+                    inflow_nodes: gpd.GeoDataFrame = (
+                        sfincs_inland_root_model.active_rivers.copy()
+                    )
+                    inflow_nodes["geometry"] = inflow_nodes["geometry"].apply(
+                        get_start_point
+                    )
+
+                    for return_period in return_periods_to_run:
+                        sfincs_inland_simulation: SFINCSSimulation = self._create_inland_return_period_simulation(
                             sfincs_inland_root_model=sfincs_inland_root_model,
                             return_period=return_period,
                             inflow_nodes=inflow_nodes,
                             rivers=rivers,
                             discharge_for_return_periods=discharge_for_return_periods,
                         )
-                    )
-                    self._run_and_store_max_flood_depth(
-                        sfincs_inland_simulation,
-                        tile_dir
-                        / f"{sfincs_inland_root_model.name}_rp{return_period}.zarr",
-                        tiles_by_return_period[return_period],
-                    )
-                    del sfincs_inland_simulation
-                del inflow_nodes
+                        self._run_and_store_max_flood_depth(
+                            sfincs_inland_simulation,
+                            tile_dir
+                            / f"{sfincs_inland_root_model.name}_rp{return_period}.zarr",
+                            tiles_by_return_period[return_period],
+                        )
+                        del sfincs_inland_simulation
+                    del inflow_nodes
 
                 # release the root model (including its grid and subgrid data) before
                 # moving on to the next subbasin
@@ -1015,8 +1048,15 @@ class Floods(Module):
                     else None,
                     figure_root_model_location=figure_root_model_location,
                 )
-                # the hash is written only after the map is completely written
-                if flood_maps_hash is not None:
+                # the hash is written only after the map is completely written, and
+                # only when all simulations of the map were run with the current inputs
+                if return_period in reused_return_periods:
+                    self.model.logger.info(
+                        f"Flood map for return period {return_period} uses reused "
+                        "SFINCS simulations, whose inputs cannot be verified. "
+                        "Not writing a hash for this map."
+                    )
+                elif flood_maps_hash is not None:
                     write_hash(
                         self._return_period_map_hash_path(return_period),
                         flood_maps_hash,
@@ -1246,7 +1286,7 @@ class Floods(Module):
 
         event = Event(
             kind="flood",
-            name=f"rp_{return_period}",
+            name=get_return_period_simulation_name(return_period, coastal=False),
             start_time=Q_df.index[0].to_pydatetime(),
             end_time=Q_df.index[-1].to_pydatetime(),
             create_max_intensity_map=True,
@@ -1264,6 +1304,54 @@ class Floods(Module):
         )
         sfincs_inland_simulation.inflow_was_set = True
         return sfincs_inland_simulation
+
+    def _reuse_max_flood_depth(
+        self,
+        sfincs_root_model: SFINCSRootModel,
+        simulation_name: str,
+        tile_path: Path,
+        tiles: list[ZarrRaster],
+    ) -> bool:
+        """Reuses the maximum flood depth of an earlier, finished simulation, if allowed.
+
+        Only when `reuse_floodmaps` is set in the config and the simulation has
+        finished (see `SFINCSRootModel.has_completed_simulation`), its maximum flood
+        depth is read from its `sfincs_map.nc` and written to a zarr file.
+
+        Args:
+            sfincs_root_model: The (read) root model of the simulation.
+            simulation_name: The name of the simulation.
+            tile_path: Path of the zarr file to write the maximum flood depth to.
+            tiles: List to which the written maximum flood depth is appended.
+
+        Returns:
+            True if the simulation was reused, False if it must be run.
+        """
+        if not self.config["reuse_floodmaps"]:
+            return False
+        simulation_path: Path = sfincs_root_model.get_simulation_path(simulation_name)
+        if not sfincs_root_model.has_completed_simulation(simulation_name):
+            self.model.logger.info(
+                f"No finished SFINCS simulation found in {simulation_path}. Running it."
+            )
+            return False
+
+        self.model.logger.info(
+            f"Reusing finished SFINCS simulation in {simulation_path}."
+        )
+        max_flood_depth: xr.DataArray = (
+            sfincs_root_model.read_max_flood_depth_of_simulation(
+                simulation_name,
+                self.config["minimum_flood_depth"],
+                output_path=tile_path,
+            )
+        )
+        # DataArrays with a cached .rio accessor form a reference cycle, so
+        # they are only freed by the cyclic garbage collector.
+        del max_flood_depth
+        tiles.append(ZarrRaster(tile_path))
+        gc.collect()
+        return True
 
     def _run_and_store_max_flood_depth(
         self,

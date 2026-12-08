@@ -5,10 +5,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
+import xarray as xr
 
 from geb.hazards.floods import Floods
+from geb.hazards.floods.sfincs import SFINCSRootModel
 from geb.workflows.io import write_hash
 
 RETURN_PERIODS: list[int] = [2, 10, 100]
@@ -183,3 +186,59 @@ def test_return_period_maps_hash(tmp_path: Path) -> None:
 
     floods.config["hydrograph_shape"]["window_days"] = 5.0
     assert floods._get_return_period_maps_hash(**kwargs) != reference
+
+
+@pytest.mark.parametrize("subgrid", [True, False])
+def test_has_completed_simulation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subgrid: bool
+) -> None:
+    """Test that only simulations with a maximum water level output count as finished.
+
+    Args:
+        tmp_path: Temporary folder for the SFINCS root model.
+        monkeypatch: Pytest fixture to set whether the model uses subgrid.
+        subgrid: Whether the SFINCS model uses subgrid.
+    """
+    monkeypatch.setattr(SFINCSRootModel, "is_subgrid", property(lambda self: subgrid))
+    root_model: SFINCSRootModel = SFINCSRootModel(
+        tmp_path, "inland_subbasin_1", logger=logging.getLogger("test")
+    )
+    variable: str = "zsmax" if subgrid else "hmax"
+
+    def write_map_file(simulation_name: str, n_timemax: int, var: str) -> None:
+        folder: Path = root_model.get_simulation_path(simulation_name)
+        folder.mkdir(parents=True)
+        xr.Dataset(
+            {var: (("timemax", "n", "m"), np.ones((n_timemax, 2, 3)))}
+        ).to_netcdf(folder / "sfincs_map.nc", unlimited_dims=["timemax"])
+
+    write_map_file("finished", 1, variable)
+    write_map_file("interrupted", 0, variable)
+    write_map_file("other_variable", 1, "other")
+    corrupt_folder: Path = root_model.get_simulation_path("corrupt")
+    corrupt_folder.mkdir(parents=True)
+    (corrupt_folder / "sfincs_map.nc").write_bytes(b"not a netcdf file")
+
+    assert root_model.has_completed_simulation("finished")
+    assert not root_model.has_completed_simulation("interrupted")
+    assert not root_model.has_completed_simulation("other_variable")
+    assert not root_model.has_completed_simulation("corrupt")
+    assert not root_model.has_completed_simulation("missing")
+
+
+def test_reuse_disabled(tmp_path: Path) -> None:
+    """Test that simulations are never reused when reuse_floodmaps is false.
+
+    Args:
+        tmp_path: Temporary output folder.
+    """
+    floods: Floods = make_floods(tmp_path)
+    floods.config["reuse_floodmaps"] = False
+    tiles: list = []
+    assert not floods._reuse_max_flood_depth(
+        sfincs_root_model=None,  # ty: ignore[invalid-argument-type]
+        simulation_name="rp_2",
+        tile_path=tmp_path / "tile.zarr",
+        tiles=tiles,
+    )
+    assert tiles == []
