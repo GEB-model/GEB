@@ -93,6 +93,7 @@ dependencies = [
     "google-api-python-client>=2.198.0",
     "google-auth-httplib2>=0.4.1",
     "google-auth-oauthlib>=1.4.0",
+    "access-parser>=0.0.6",
 ]
 requires-python = ">=3.14.4, <3.15"
 readme = "README.md"

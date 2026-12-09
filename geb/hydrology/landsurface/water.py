@@ -499,8 +499,9 @@ def calculate_effective_wetting_front_suction(
     Notes:
         The capillary drive across the wetting front is defined by:
             H_c = integral_0^{psi_i} K_r(psi) dpsi
-        Under the assumption of rectangular piston flow, the effective wetting front
-        suction head psi_f is H_c / 2 (Rawls et al., 1983; Chow et al., 1988):
+        The effective wetting front suction head psi_f is H_c / 2; the factor 1/2
+        converts the air-entry (drainage) pressure to the water-entry (wetting)
+        pressure (Bouwer, 1966; Brakensiek, 1977; Rawls et al., 1983):
             psi_f = (psi_b / 2) * (2 + 3*lambda - S_e^((1 + 3*lambda) / lambda)) / (1 + 3*lambda)
         where psi_b is the bubbling pressure, lambda is the pore size distribution index,
         and S_e is the initial effective saturation ahead of the wetting front.
@@ -876,17 +877,31 @@ def recede_wetting_front(
         cos_alpha: np.float32 = np.float32(1.0) / np.sqrt(
             np.float32(1.0) + slope_m_per_m * slope_m_per_m
         )
+        # The layer that holds the front: the wetted zone drains through it.
+        front_layer: int = soil_layer_height_m.size - 1
+        layer_bottom_m: np.float32 = np.float32(0.0)
+        for layer in range(soil_layer_height_m.size):
+            layer_bottom_m += soil_layer_height_m[layer]
+            if wetting_front_depth_m <= layer_bottom_m:
+                front_layer = layer
+                break
         # Drainable porosity: the pore space between saturation and field capacity
-        # of the surface layer, the water that drains under gravity (specific
-        # yield), at least the minimum drainable share of the pore space (as in
+        # of that layer, the water that drains under gravity (specific yield), at
+        # least the minimum drainable share of the pore space (as in
         # get_field_capacity_saturation).
         delta_theta_drain: np.float32 = (
-            max(ws[0] - wfc[0], MIN_DRAINABLE_SATURATION * (ws[0] - wres[0]))
-            / soil_layer_height_m[0]
+            max(
+                ws[front_layer] - wfc[front_layer],
+                MIN_DRAINABLE_SATURATION * (ws[front_layer] - wres[front_layer]),
+            )
+            / soil_layer_height_m[front_layer]
         )
-        # Drainage recession depth over 1 hour (3600 seconds)
+        # Drainage recession depth over 1 hour (3600 seconds), at the conductivity
+        # of the layer that holds the front
         q_drain: np.float32 = (
-            saturated_hydraulic_conductivity_m_per_s[0] * cos_alpha * np.float32(3600.0)
+            saturated_hydraulic_conductivity_m_per_s[front_layer]
+            * cos_alpha
+            * np.float32(3600.0)
         )
         delta_L: np.float32 = q_drain / delta_theta_drain
         decayed_depth: np.float32 = max(
@@ -938,6 +953,54 @@ def recede_wetting_front(
 
 
 @njit(cache=NUMBA_CACHE, inline="always")
+def get_wetted_zone_conductivity_m_per_s(
+    wetting_front_depth_m: np.float32,
+    soil_layer_height_m: ArrayFloat32,
+    saturated_hydraulic_conductivity_m_per_s: ArrayFloat32,
+    surface_crust_factor: np.float32,
+) -> np.float32:
+    """Conductivity of the wetted zone above the wetting front (m/s).
+
+    The layers behind the front conduct in series, so the zone conducts at the
+    depth-weighted harmonic mean of their conductivities (Bouwer, 1969; Childs and
+    Bybordi, 1969), each at the fraction of the saturated conductivity that a soil
+    wetted from above reaches (WETTED_ZONE_CONDUCTIVITY_FRACTION, trapped air); the
+    surface layer has the crust factor. Without a front it is that of the surface layer.
+
+    Args:
+        wetting_front_depth_m: Depth of the wetting front (m).
+        soil_layer_height_m: Thickness per layer (m).
+        saturated_hydraulic_conductivity_m_per_s: Saturated conductivity per layer (m/s).
+        surface_crust_factor: Factor on the conductivity of the surface layer (-).
+
+    Returns:
+        Conductivity of the wetted zone (m/s).
+    """
+    surface_conductivity: np.float32 = (
+        WETTED_ZONE_CONDUCTIVITY_FRACTION
+        * saturated_hydraulic_conductivity_m_per_s[0]
+        * surface_crust_factor
+    )
+    if wetting_front_depth_m <= np.float32(0.0):
+        return surface_conductivity
+    resistance_s: np.float32 = np.float32(0.0)
+    remaining_m: np.float32 = wetting_front_depth_m
+    for layer_idx in range(soil_layer_height_m.size):
+        if remaining_m <= np.float32(0.0):
+            break
+        thickness_m: np.float32 = min(soil_layer_height_m[layer_idx], remaining_m)
+        conductivity: np.float32 = (
+            surface_conductivity
+            if layer_idx == 0
+            else WETTED_ZONE_CONDUCTIVITY_FRACTION
+            * saturated_hydraulic_conductivity_m_per_s[layer_idx]
+        )
+        resistance_s += thickness_m / conductivity
+        remaining_m -= thickness_m
+    return (wetting_front_depth_m - remaining_m) / resistance_s
+
+
+@njit(cache=NUMBA_CACHE, inline="always")
 def infiltration(
     seed: np.int64,
     ws: ArrayFloat32,
@@ -972,6 +1035,7 @@ def infiltration(
     structure_reaches_regolith: bool,
     distribute_rainfall_lognormally: bool = True,
     slope_m_per_m: np.float32 = np.float32(0.0),
+    field_drain_depth_m: np.float32 = np.float32(0.0),
 ) -> tuple[
     np.float32,
     np.float32,
@@ -1023,6 +1087,8 @@ def infiltration(
         rainfall_lookup_table: Precomputed lognormal weights lookup table of shape (table_size, 6).
         distribute_rainfall_lognormally: Whether to distribute rainfall across substeps using a log-normal distribution to simulate temporal variability. If False, rainfall is distributed evenly.
         slope_m_per_m: Hillslope slope for modulating depression storage capacity (m/m).
+        field_drain_depth_m: Depth of the field drains (m); 0 where the land is not
+            drained.
         dunne_effective_saturation: Filling of the hillslope store with perched water
             (-, 0 at field capacity, 1 at saturation), which sets the saturated area.
         surface_crust_factor: Factor on the saturated conductivity of the surface layer
@@ -1162,24 +1228,6 @@ def infiltration(
     # Total soil depth is invariant during infiltration; computing it here hoists the sum out of the substep loop.
     total_soil_depth: np.float32 = np.sum(soil_layer_height_m)
 
-    # Conductivity of the wetted zone: that of its most restrictive layer, at the
-    # fraction of the saturated conductivity that a soil wetted from above reaches
-    # (WETTED_ZONE_CONDUCTIVITY_FRACTION, trapped air). The surface layer also has the
-    # crust factor for raindrop impact and surface sealing.
-    # Initializing here and updating only when the wetting front crosses a layer boundary avoids redundant
-    # scanning loops over layers during each Green-Ampt temporal substep.
-    saturated_conductivity_of_most_restrictive_layer: np.float32 = (
-        WETTED_ZONE_CONDUCTIVITY_FRACTION
-        * saturated_hydraulic_conductivity_m_per_s[0]
-        * surface_crust_factor
-    )
-    for i in range(1, green_ampt_active_layer_idx + 1):
-        saturated_conductivity_of_most_restrictive_layer = min(
-            saturated_conductivity_of_most_restrictive_layer,
-            WETTED_ZONE_CONDUCTIVITY_FRACTION
-            * saturated_hydraulic_conductivity_m_per_s[i],
-        )
-
     # Steeper slopes hold less puddle storage before spilling over.
     # Sealed surfaces have lower storage (0.4 - 1.5 mm) than natural ground (0.8 - 2.5 mm).
     if land_use_type == PADDY_IRRIGATED:
@@ -1312,15 +1360,19 @@ def infiltration(
                 bubbling_pressure_m_positive,
                 lambda_pore_size_distribution,
             )
-            # Update limit and restrictive conductivity for the new layer
+            # Update the depth limit for the new layer
             current_layer_depth_limit = np.float32(0.0)
             for i in range(green_ampt_active_layer_idx + 1):
                 current_layer_depth_limit += soil_layer_height_m[i]
-            saturated_conductivity_of_most_restrictive_layer = min(
-                saturated_conductivity_of_most_restrictive_layer,
-                WETTED_ZONE_CONDUCTIVITY_FRACTION
-                * saturated_hydraulic_conductivity_m_per_s[green_ampt_active_layer_idx],
+        # conductivity of the wetted zone: the layers above the front in series
+        wetted_zone_conductivity_m_per_s: np.float32 = (
+            get_wetted_zone_conductivity_m_per_s(
+                wetting_front_depth_m,
+                soil_layer_height_m,
+                saturated_hydraulic_conductivity_m_per_s,
+                surface_crust_factor,
             )
+        )
 
         # Calculate current cumulative infiltration implied by the wetting front depth
         current_cumulative_infiltration: np.float32 = (
@@ -1332,7 +1384,7 @@ def infiltration(
         infiltration_capacity_m_step: np.float32 = (
             calculate_green_ampt_infiltration_increment(
                 current_cumulative_infiltration,
-                saturated_conductivity_of_most_restrictive_layer,
+                wetted_zone_conductivity_m_per_s,
                 wetting_front_suction_head_m,
                 wetting_front_moisture_deficit,
                 substep_time_s,
@@ -1394,7 +1446,7 @@ def infiltration(
         # Pre-existing ponded surface water can infiltrate if unsaturated soil has spare infiltration capacity
         # or can transmit through saturated surface soil via gravity into lower unsaturated layers.
         saturated_transmission_step: np.float32 = (
-            saturated_conductivity_of_most_restrictive_layer
+            wetted_zone_conductivity_m_per_s
             * substep_time_s
             * transmission_permeable_fraction
         )
@@ -1430,7 +1482,7 @@ def infiltration(
         if wetting_front_at_bottom:
             drainage_ksat_m_per_s: np.float32 = (
                 min(
-                    saturated_conductivity_of_most_restrictive_layer,
+                    wetted_zone_conductivity_m_per_s,
                     substrate_conductivity_m_per_s,
                 )
                 * transmission_permeable_fraction
@@ -1481,7 +1533,6 @@ def infiltration(
         # drains down the channels into the layers where they end.
         has_macropores: bool = bool(
             macropore_infiltration_capacity_m_per_s > np.float32(0.0)
-            and land_use_type != SEALED
             and land_use_type != PADDY_IRRIGATED
             and land_use_type != OPEN_WATER
         )
@@ -1535,6 +1586,41 @@ def infiltration(
                 if permeable_fractions[layer_idx] < np.float32(0.1):
                     n_unfrozen_layers = layer_idx
                     break
+            # Field drains. A share exp(-drain depth / d) of the channels reaches the
+            # drains. The drains only carry water when the soil around them is wetter
+            # than field capacity. drain_layer_free_water_fraction is how full the
+            # pores above field capacity are in the layer with the drains (0-1). That
+            # fraction of the channels reaching the drains empties into them; this
+            # water leaves the field as direct runoff.
+            drain_layer_free_water_fraction: np.float32 = np.float32(0.0)
+            if field_drain_depth_m > np.float32(0.0):
+                drain_layer_top_m: np.float32 = np.float32(0.0)
+                for drain_layer in range(len(w)):
+                    if (
+                        drain_layer_top_m + soil_layer_height_m[drain_layer]
+                        >= field_drain_depth_m
+                    ):
+                        free_capacity_m: np.float32 = ws[drain_layer] - wfc[drain_layer]
+                        if free_capacity_m > np.float32(0.0):
+                            drain_layer_free_water_fraction = min(
+                                max(
+                                    (w[drain_layer] - wfc[drain_layer])
+                                    / free_capacity_m,
+                                    np.float32(0.0),
+                                ),
+                                np.float32(1.0),
+                            )
+                        break
+                    drain_layer_top_m += soil_layer_height_m[drain_layer]
+                to_drains_m: np.float32 = min(
+                    macropore_water_m,
+                    macropore_infiltration_capacity_m_per_s
+                    * substep_time_s
+                    * np.exp(-field_drain_depth_m / structural_depth_m)
+                    * drain_layer_free_water_fraction,
+                )
+                macropore_water_m -= to_drains_m
+                total_direct_runoff += to_drains_m
             remaining_macropore_m: np.float32 = macropore_water_m
             # stored macropore water's heat is in the top layer: it moves down at the
             # temperature of that layer
@@ -1617,8 +1703,12 @@ def infiltration(
                     lambda_pore_size_distribution[layer_idx],
                     layer_effective_saturation,
                 )
+                # The sorptivity uses the conductivity that a soil wetted from above
+                # reaches (WETTED_ZONE_CONDUCTIVITY_FRACTION), as the Green-Ampt
+                # infiltration of the matrix does.
                 sorptivity_m_per_sqrt_s: np.float32 = np.sqrt(
                     np.float32(2.0)
+                    * WETTED_ZONE_CONDUCTIVITY_FRACTION
                     * saturated_hydraulic_conductivity_m_per_s[layer_idx]
                     * wall_suction_m
                     * layer_deficit
@@ -1633,30 +1723,51 @@ def infiltration(
                         - np.sqrt(macropore_contact_time_s[0])
                     )
                 )
-                # gravity drainage down the channels (as in MACRO; Jarvis et al., 2007):
-                # a layer takes the share of channels ending in it,
-                # exp(-z_top / d) - exp(-z_bottom / d); the deepest layer reached also
-                # takes those that continue below; the surface layer is bypassed
-                end_share: np.float32 = np.float32(0.0)
+                # Gravity drainage down the channels (as in MACRO; Jarvis et al., 2007).
+                # A share exp(-z / d) of the channels reaches depth z, so a layer from
+                # z_top to z_bottom holds the ends of exp(-z_top / d) - exp(-z_bottom / d)
+                # of them. The deepest layer reached also takes the channels that would
+                # go deeper. The surface layer gets none: the channels start below it.
+                fraction_of_channels_ending_here: np.float32 = np.float32(0.0)
                 if 0 < layer_idx <= deepest_end_layer:
-                    end_share = np.exp(-layer_top_m / structural_depth_m)
+                    fraction_of_channels_ending_here = np.exp(
+                        -layer_top_m / structural_depth_m
+                    )
                     if layer_idx < deepest_end_layer:
-                        end_share -= np.exp(
+                        fraction_of_channels_ending_here -= np.exp(
                             -(layer_top_m + soil_layer_height_m[layer_idx])
                             / structural_depth_m
                         )
-                end_drainage_m: np.float32 = (
+                    # Field drains: no channel continues below the drains. The layer
+                    # with the drains (or the deepest layer reached, if higher) takes
+                    # the channels ending above the drains, plus the channels reaching
+                    # the drains that do not empty into them
+                    # (1 - drain_layer_free_water_fraction).
+                    if field_drain_depth_m > np.float32(0.0):
+                        if layer_top_m >= field_drain_depth_m:
+                            fraction_of_channels_ending_here = np.float32(0.0)
+                        elif (
+                            layer_idx == deepest_end_layer
+                            or layer_top_m + soil_layer_height_m[layer_idx]
+                            > field_drain_depth_m
+                        ):
+                            fraction_of_channels_ending_here = np.exp(
+                                -layer_top_m / structural_depth_m
+                            ) - drain_layer_free_water_fraction * np.exp(
+                                -field_drain_depth_m / structural_depth_m
+                            )
+                channel_end_drainage_m: np.float32 = (
                     min(
                         macropore_water_m,
                         macropore_infiltration_capacity_m_per_s * substep_time_s,
                     )
-                    * end_share
+                    * fraction_of_channels_ending_here
                     * permeable_fractions[layer_idx]
                 )
                 to_layer_m: np.float32 = min(
                     remaining_macropore_m,
                     free_space_m,
-                    uptake_capacity_m + end_drainage_m,
+                    uptake_capacity_m + channel_end_drainage_m,
                 )
                 w[layer_idx] += to_layer_m
                 remaining_macropore_m -= to_layer_m
@@ -2201,41 +2312,70 @@ def get_macropore_conductivity_jarvis(
     clay_percentage: ArrayFloat32,
     bulk_density_kg_per_dm3: ArrayFloat32,
     is_arable: npt.NDArray[np.bool_],
+    crack_open_fraction: ArrayFloat32,
 ) -> ArrayFloat32:
     """Saturated conductivity of the macropores of the topsoil (m/s).
 
-    Jarvis, N., Koestel, J., Messing, I., Moeys, J., & Lindahl, A. (2013). Influence
-    of soil, land use and climatic factors on the hydraulic conductivity of soil.
-    Hydrology and Earth System Sciences, 17, 5185-5195,
-    doi:10.5194/hess-17-5185-2013, Table 7:
+    Jarvis et al. (2013), doi:10.5194/hess-17-5185-2013, Table 7:
 
         log10 Ks(ma) = 3.206 + 1.736 f_clay - 1.100 BD - 0.372 LUT2    [mm/h]
 
-    Ks(ma) is the saturated conductivity minus the conductivity at 10 cm tension
-    (where the macropores no longer conduct), f_clay the clay content (kg/kg), BD
-    the bulk density (g/cm3) and LUT2 = 1 for arable or rotational land. Fitted on
-    220 tension-infiltrometer measurements in the field, in mineral topsoil
-    (< 0.3 m; organic soils were excluded) worldwide; validation R2 0.21. It is
-    applied here to organic soils as well. Tillage breaks the continuity of the macropores:
-    arable land has a 2-3 times lower conductivity than forest, natural vegetation
-    and perennial agriculture.
+    with f_clay the clay content (kg/kg), BD the bulk density (g/cm3) and LUT2 = 1
+    on arable land. The clay term stands for shrinkage cracks, so it is scaled by
+    the open fraction of the cracks; root and earthworm channels stay.
 
     Args:
         clay_percentage: Clay content of the topsoil (0-30 cm) (%).
         bulk_density_kg_per_dm3: Bulk density of the topsoil (0-30 cm) (kg/dm3).
         is_arable: Whether the land is arable (tilled).
+        crack_open_fraction: Open fraction of the shrinkage cracks (0-1; see
+            get_crack_open_fraction).
 
     Returns:
         Saturated conductivity of the macropores (m/s).
     """
-    log10_conductivity_mm_per_h = (
+    log10_channel_conductivity_mm_per_h = (
         np.float32(3.206)
-        + np.float32(1.736) * clay_percentage / np.float32(100.0)
         - np.float32(1.100) * bulk_density_kg_per_dm3
         - np.float32(0.372) * is_arable
     )
+    crack_factor = np.float32(10.0) ** (
+        np.float32(1.736) * clay_percentage / np.float32(100.0)
+    ) - np.float32(1.0)
     return (
-        np.float32(10.0) ** log10_conductivity_mm_per_h / np.float32(1000.0 * 3600.0)
+        np.float32(10.0) ** log10_channel_conductivity_mm_per_h
+        * (np.float32(1.0) + crack_factor * crack_open_fraction)
+        / np.float32(1000.0 * 3600.0)
+    ).astype(np.float32)
+
+
+def get_crack_open_fraction(
+    water_content_m: ArrayFloat32,
+    water_content_field_capacity_m: ArrayFloat32,
+    water_content_wilting_point_m: ArrayFloat32,
+) -> ArrayFloat32:
+    """Open fraction of the shrinkage cracks of the topsoil (0-1).
+
+    In the normal shrinkage range a clay soil loses as much volume as water, and
+    the cracks take most of that volume (Bronswijk, 1988,
+    doi:10.1016/0022-1694(88)90115-1), so the crack volume grows linearly with the
+    water lost. The cracks are taken as closed at field capacity (the swollen
+    state of a drained soil) and fully open at the wilting point.
+
+    Args:
+        water_content_m: Water content of the topsoil (m), per HRU.
+        water_content_field_capacity_m: Its water content at field capacity (m).
+        water_content_wilting_point_m: Its water content at the wilting point (m).
+
+    Returns:
+        Open fraction of the cracks (0-1), per HRU.
+    """
+    range_m = water_content_field_capacity_m - water_content_wilting_point_m
+    assert (range_m > np.float32(0.0)).all()
+    return np.clip(
+        (water_content_field_capacity_m - water_content_m) / range_m,
+        np.float32(0.0),
+        np.float32(1.0),
     ).astype(np.float32)
 
 

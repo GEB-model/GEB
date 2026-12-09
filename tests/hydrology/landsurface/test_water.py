@@ -2267,6 +2267,7 @@ def test_get_macropore_conductivity_jarvis() -> None:
             clay_percentage=np.array([20.0, 20.0, 40.0], dtype=np.float32),
             bulk_density_kg_per_dm3=np.array([1.3, 1.3, 1.3], dtype=np.float32),
             is_arable=np.array([False, True, False]),
+            crack_open_fraction=np.ones(3, dtype=np.float32),
         )
         * 3.6e6
     )
@@ -2278,6 +2279,59 @@ def test_get_macropore_conductivity_jarvis() -> None:
     )
     # more clay: more of the conductivity is in the macropores
     assert conductivity_mm_per_h[2] > conductivity_mm_per_h[0]
+
+
+def test_macropore_cracks_of_clay_close_when_wet() -> None:
+    """Wet clay keeps only the channels of a soil without clay; dry clay its cracks."""
+    from geb.hydrology.landsurface.water import get_crack_open_fraction
+
+    def conductivity(clay: float, open_fraction: float) -> float:
+        return float(
+            get_macropore_conductivity_jarvis(
+                clay_percentage=np.array([clay], dtype=np.float32),
+                bulk_density_kg_per_dm3=np.array([1.3], dtype=np.float32),
+                is_arable=np.array([False]),
+                crack_open_fraction=np.array([open_fraction], dtype=np.float32),
+            )[0]
+        )
+
+    # closed cracks: clay makes no difference
+    assert conductivity(45.0, 0.0) == pytest.approx(conductivity(5.0, 0.0), rel=1e-5)
+    assert conductivity(45.0, 0.0) == pytest.approx(conductivity(0.0, 1.0), rel=1e-5)
+    # opening the cracks raises it, linearly with the open fraction
+    closed, half, full = (conductivity(45.0, f) for f in (0.0, 0.5, 1.0))
+    assert full > half > closed
+    assert half == pytest.approx((closed + full) / 2, rel=1e-5)
+
+    open_fraction = get_crack_open_fraction(
+        water_content_m=np.array([0.12, 0.09, 0.06, 0.03, 0.15], dtype=np.float32),
+        water_content_field_capacity_m=np.full(5, 0.12, dtype=np.float32),
+        water_content_wilting_point_m=np.full(5, 0.06, dtype=np.float32),
+    )
+    np.testing.assert_allclose(open_fraction, [0.0, 0.5, 1.0, 1.0, 0.0], atol=1e-6)
+
+
+def test_brakensiek_conductivity_falls_with_clay_beyond_its_range() -> None:
+    """With the porosity of the clipped texture, Ks does not rise again above 60 % clay."""
+    from geb.hydrology.landsurface.water import (
+        clip_brakensiek,
+        kv_brakensiek,
+        thetas_toth,
+    )
+
+    clay = np.array([50.0, 60.0, 70.0, 80.0], dtype=np.float32)
+    sand = np.full(4, 10.0, dtype=np.float32)
+    silt = (100.0 - clay - sand).astype(np.float32)
+    clipped_clay, clipped_sand = clip_brakensiek(clay, sand)
+    thetas = thetas_toth(
+        organic_carbon_percentage=np.ones(4, dtype=np.float32),
+        bulk_density_kg_per_dm3=np.full(4, 1.3, dtype=np.float32),
+        is_top_soil=np.zeros(4, dtype=bool),
+        clay=clipped_clay,
+        silt=silt + (clay - clipped_clay) + (sand - clipped_sand),
+    )
+    conductivity = kv_brakensiek(thetas=thetas, clay=clay, sand=sand)
+    assert np.all(np.diff(conductivity) <= 0.0)
 
 
 def test_get_base_perched_fraction_follows_the_substrate() -> None:
@@ -3015,3 +3069,29 @@ def test_surface_crust_factor_weights_cover_once() -> None:
         formation_rain_m,
     )
     assert forest == 1.0
+
+
+def test_wetted_zone_conductivity_is_harmonic_mean_of_wetted_layers() -> None:
+    """Layers behind the wetting front conduct in series (depth-weighted harmonic mean)."""
+    from geb.hydrology.landsurface.water import (
+        WETTED_ZONE_CONDUCTIVITY_FRACTION,
+        get_wetted_zone_conductivity_m_per_s,
+    )
+
+    heights = np.array([0.1, 0.2, 0.7], dtype=np.float32)
+    ks = np.array([1e-5, 1e-6, 1e-7], dtype=np.float32)
+    f = WETTED_ZONE_CONDUCTIVITY_FRACTION
+    # no front: surface layer with the crust factor
+    assert get_wetted_zone_conductivity_m_per_s(
+        np.float32(0.0), heights, ks, np.float32(0.5)
+    ) == pytest.approx(f * 1e-5 * 0.5, rel=1e-5)
+    # front 0.2 m deep: 0.1 m of layer 0 and 0.1 m of layer 1 in series
+    expected = 0.2 / (0.1 / (f * 1e-5) + 0.1 / (f * 1e-6))
+    assert get_wetted_zone_conductivity_m_per_s(
+        np.float32(0.2), heights, ks, np.float32(1.0)
+    ) == pytest.approx(expected, rel=1e-4)
+    # larger than the slowest layer it reaches, smaller than the fastest
+    k = get_wetted_zone_conductivity_m_per_s(
+        np.float32(0.5), heights, ks, np.float32(1.0)
+    )
+    assert f * 1e-7 < k < f * 1e-5

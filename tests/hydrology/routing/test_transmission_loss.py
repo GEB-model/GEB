@@ -173,6 +173,7 @@ def test_potential_transmission_loss_disconnected_unit_gradient() -> None:
         bed_elevation_m=bed_elev,
         water_stage_m=stage,
         groundwater_head_m=gw_head,
+        aquifer_conductance_m2_per_hour=np.array([1e12], dtype=np.float64),
         timestep_s=dt,
         potential_transmission_loss_m3=out,
     )
@@ -201,6 +202,7 @@ def test_potential_transmission_loss_gaining_stream_zero_loss() -> None:
         bed_elevation_m=bed_elev,
         water_stage_m=stage,
         groundwater_head_m=gw_head,
+        aquifer_conductance_m2_per_hour=np.array([1e12], dtype=np.float64),
         timestep_s=dt,
         potential_transmission_loss_m3=out,
     )
@@ -227,6 +229,7 @@ def test_potential_transmission_loss_partially_connected_gradient() -> None:
         bed_elevation_m=bed_elev,
         water_stage_m=stage,
         groundwater_head_m=gw_head,
+        aquifer_conductance_m2_per_hour=np.array([1e12], dtype=np.float64),
         timestep_s=dt,
         potential_transmission_loss_m3=out,
     )
@@ -252,6 +255,49 @@ def test_potential_transmission_loss_edge_cases(area: float, k_bed: float) -> No
         bed_elevation_m=np.array([100.0], dtype=np.float32),
         water_stage_m=np.array([101.0], dtype=np.float32),
         groundwater_head_m=np.array([90.0], dtype=np.float64),
+        aquifer_conductance_m2_per_hour=np.array([1e12], dtype=np.float64),
+        timestep_s=np.float32(3600.0),
+        potential_transmission_loss_m3=out,
+    )
+    assert out[0] == 0.0
+
+
+def test_potential_transmission_loss_limited_by_aquifer() -> None:
+    """Verify that the aquifer conductance in series with the riverbed limits the seepage.
+
+    The riverbed passes 1e-5 m/s over 1e6 m2 (10 m3/s at unit gradient), but the aquifer
+    carries only 100 m2/hour per metre head difference away from the river, so a mound forms
+    below the river and the aquifer sets the seepage.
+    """
+    out: np.ndarray = np.zeros(1, dtype=np.float32)
+    calculate_potential_river_transmission_loss(
+        wetted_channel_area_m2=np.array([1e6], dtype=np.float32),
+        riverbed_hydraulic_conductivity_m_s=np.array([1e-5], dtype=np.float32),
+        bed_elevation_m=np.array([100.0], dtype=np.float32),
+        water_stage_m=np.array([102.0], dtype=np.float32),
+        groundwater_head_m=np.array([95.0], dtype=np.float64),
+        aquifer_conductance_m2_per_hour=np.array([100.0], dtype=np.float64),
+        timestep_s=np.float32(3600.0),
+        potential_transmission_loss_m3=out,
+    )
+    riverbed_conductance: float = 1e-5 * 1e6 * 3600.0 / 2.0
+    series: float = riverbed_conductance * 100.0 / (riverbed_conductance + 100.0)
+    expected: float = min(series * 7.0, 1e-5 * 1e6 * 3600.0)
+    assert np.isclose(out[0], expected, rtol=1e-5)
+    # far less than the riverbed alone would pass with the water table below the bed
+    assert out[0] < 0.05 * 1e-5 * 1e6 * 3600.0
+
+
+def test_potential_transmission_loss_no_aquifer_conductance() -> None:
+    """Verify that no river water seeps where the aquifer cannot take it."""
+    out: np.ndarray = np.zeros(1, dtype=np.float32)
+    calculate_potential_river_transmission_loss(
+        wetted_channel_area_m2=np.array([10000.0], dtype=np.float32),
+        riverbed_hydraulic_conductivity_m_s=np.array([1e-5], dtype=np.float32),
+        bed_elevation_m=np.array([100.0], dtype=np.float32),
+        water_stage_m=np.array([102.0], dtype=np.float32),
+        groundwater_head_m=np.array([95.0], dtype=np.float64),
+        aquifer_conductance_m2_per_hour=np.array([0.0], dtype=np.float64),
         timestep_s=np.float32(3600.0),
         potential_transmission_loss_m3=out,
     )

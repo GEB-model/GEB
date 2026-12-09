@@ -230,6 +230,45 @@ def get_pressure_correction_factor(
     return (288.15 / (288.15 + lapse_rate * DEM)) ** (g * Mo / (8.3144621 * lapse_rate))
 
 
+# Gauge undercatch coefficients, see get_gauge_catch_efficiency.
+UNDERCATCH_A: float = 0.0281
+UNDERCATCH_B: float = 1.628
+UNDERCATCH_C: float = 0.837
+UNDERCATCH_MAX_WIND_10M_M_PER_S: float = 9.0
+
+
+def get_gauge_catch_efficiency(
+    wind_10m_m_per_s: npt.NDArray[np.float32],
+    air_temperature_C: npt.NDArray[np.float32],
+) -> npt.NDArray[np.float32]:
+    """Catch efficiency of a precipitation gauge for wind and temperature (0-1].
+
+    CE = exp(-a U (1 - arctan(b T) + c)), with U the 10 m wind speed (capped at 9 m/s,
+    the measured range) and T the air temperature; single-Alter shield (WMO-SPICE,
+    Kochendorfer et al., 2017, doi:10.5194/hess-21-3525-2017, eq. 3, Table 2).
+
+    Args:
+        wind_10m_m_per_s: Wind speed at 10 m (m/s).
+        air_temperature_C: Air temperature (C).
+
+    Returns:
+        Catch efficiency (-), at most 1.
+    """
+    wind: npt.NDArray[np.float32] = np.minimum(
+        wind_10m_m_per_s, np.float32(UNDERCATCH_MAX_WIND_10M_M_PER_S)
+    )
+    catch_efficiency = np.exp(
+        -np.float32(UNDERCATCH_A)
+        * wind
+        * (
+            np.float32(1.0)
+            - np.arctan(np.float32(UNDERCATCH_B) * air_temperature_C)
+            + np.float32(UNDERCATCH_C)
+        )
+    )
+    return np.minimum(catch_efficiency, np.float32(1.0)).astype(np.float32)
+
+
 class ForcingLoader(ABC):
     """Abstract base class for loading and validating forcing data."""
 
@@ -1060,7 +1099,50 @@ class Forcing(Module):
         """
         if dt is None:
             dt = self.model.current_time + timedelta(hours=1)
-        return self[name].load(dt)
+        data = self[name].load(dt)
+        if name == "pr_kg_per_m2_per_s" and self.corrects_gauge_undercatch:
+            data = self.correct_gauge_undercatch(data, dt)
+        return data
+
+    @property
+    def corrects_gauge_undercatch(self) -> bool:
+        """Whether the precipitation is corrected for gauge undercatch.
+
+        MSWEP merges gauge measurements that are not corrected for the wind-induced
+        undercatch of the gauges; ERA5-Land and other reanalyses are not gauge
+        measurements. Only MSWEP is corrected.
+
+        Returns:
+            True if the precipitation source is MSWEP.
+        """
+        loader = self._loaders["pr_kg_per_m2_per_s"]
+        assert isinstance(loader, ForcingLoader)
+        source = loader.source
+        return source is not None and source.upper().startswith("MSWEP")
+
+    def correct_gauge_undercatch(
+        self, precipitation: TwoDArrayFloat32, dt: datetime
+    ) -> TwoDArrayFloat32:
+        """Divide the precipitation by the catch efficiency of the gauges.
+
+        The catch efficiency follows from the wind speed and air temperature of the
+        same hours (see get_gauge_catch_efficiency).
+
+        Args:
+            precipitation: Precipitation (kg/m2/s), same shape as the other forcing.
+            dt: Datetime of the time step.
+
+        Returns:
+            Corrected precipitation (kg/m2/s).
+        """
+        wind_u = self["wind_u10m_m_per_s"].load(dt)
+        wind_v = self["wind_v10m_m_per_s"].load(dt)
+        air_temperature_C = self["tas_2m_K"].load(dt) - np.float32(273.15)
+        catch_efficiency = get_gauge_catch_efficiency(
+            np.sqrt(wind_u * wind_u + wind_v * wind_v).astype(np.float32),
+            air_temperature_C.astype(np.float32),
+        )
+        return (precipitation / catch_efficiency).astype(np.float32)
 
     @property
     def loaders(self) -> dict[str, CO2 | ForcingLoader]:

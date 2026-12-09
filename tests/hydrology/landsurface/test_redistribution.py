@@ -2329,9 +2329,15 @@ def test_hillslope_interflow_follows_kinematic_storage_model() -> None:
     """One conductivity: 2 K sin cos S D / L up to half filling, K sin cos D / L above it.
 
     Sloan and Moore (1984), eq. 9 and eq. 11-12. The soil fills from the base, so the
-    filled layers together hold the perched water.
+    filled layers together hold the perched water. The slope of the perched water
+    table itself adds 4 K h^2 / (2 L)^2 (Hooghoudt, streams at twice the hillslope
+    length).
     """
     height = np.array([0.05, 0.10, 0.15, 0.30, 0.40, 1.00, 1.00])
+
+    def water_table_term(saturated_height_m: float) -> float:
+        return 4.0 * 1e-5 * saturated_height_m**2 / (2.0 * 200.0) ** 2
+
     # empty soil: no outflow
     q, full, _ = _hillslope_interflow(np.zeros(N_SOIL_LAYERS, dtype=np.float32))
     assert q.sum() == 0.0
@@ -2340,19 +2346,23 @@ def test_hillslope_interflow_follows_kinematic_storage_model() -> None:
     filling = np.zeros(N_SOIL_LAYERS, dtype=np.float32)
     filling[6] = 1.0
     q, full, _ = _hillslope_interflow(filling)
-    np.testing.assert_allclose(q.sum(), 2.0 * (1.0 / 3.0) * full, rtol=1e-4)
+    np.testing.assert_allclose(
+        q.sum(), 2.0 * (1.0 / 3.0) * full + water_table_term(1.0), rtol=1e-4
+    )
     assert q[:6].sum() == 0.0  # the water comes from the layer that holds it
 
     # the two lowest layers full (two thirds): the wedge fills the soil at the foot
     filling[5] = 1.0
     q, full, _ = _hillslope_interflow(filling)
-    np.testing.assert_allclose(q.sum(), full, rtol=1e-4)
+    np.testing.assert_allclose(q.sum(), full + water_table_term(2.0), rtol=1e-4)
     # split over the two layers in proportion to their perched water
     np.testing.assert_allclose(q[5], q[6], rtol=1e-4)
 
     # saturated soil: the same outflow, it cannot grow further
     q, full, _ = _hillslope_interflow(np.ones(N_SOIL_LAYERS, dtype=np.float32))
-    np.testing.assert_allclose(q.sum(), full, rtol=1e-4)
+    np.testing.assert_allclose(
+        q.sum(), full + water_table_term(float(height.sum())), rtol=1e-4
+    )
     np.testing.assert_allclose(q / q.sum(), height / height.sum(), rtol=1e-3)
 
 
@@ -2474,3 +2484,90 @@ def test_distribute_soil_water_ross_structure_into_regolith() -> None:
     assert w_blocked[regolith] == pytest.approx(w_matrix[regolith], abs=1e-7)
     assert w_open[regolith] > w_blocked[regolith] + 1e-3
     np.testing.assert_allclose(w_blocked[:4], w_open[:4], atol=1e-6)
+
+
+def test_field_drains_take_perched_water_above_drain_depth() -> None:
+    """Hooghoudt above drain level: q = 4 K h^2 / L^2, only for water above the drains."""
+    height = np.array([0.05, 0.10, 0.15, 0.30, 0.40, 1.00, 1.00], dtype=np.float32)
+    field_capacity = (0.30 * height).astype(np.float32)
+    saturated = (0.40 * height).astype(np.float32)
+    residual = (0.05 * height).astype(np.float32)
+    conductivity = np.float32(1e-5)
+
+    def outflow(filling: np.ndarray, spacing: float) -> np.ndarray:
+        water = (field_capacity + filling * (saturated - field_capacity)).astype(
+            np.float32
+        )
+        q = np.zeros(N_SOIL_LAYERS, dtype=np.float32)
+        dq = np.zeros(N_SOIL_LAYERS, dtype=np.float32)
+        set_hillslope_interflow(
+            water,
+            field_capacity,
+            saturated,
+            residual,
+            height,
+            np.full(N_SOIL_LAYERS, conductivity, dtype=np.float32),
+            np.float32(0.0),
+            np.float32(2.0),
+            np.float32(0.01),
+            np.float32(200.0),
+            np.float32(100.0),
+            np.ones(N_SOIL_LAYERS, dtype=np.float32),
+            q,
+            dq,
+            base_perched_fraction=np.float32(1.0),
+            drain_spacing_m=np.float32(spacing),
+        )
+        assert (dq >= 0.0).all()
+        return q
+
+    # perched water only below the drains (layers 5-6): no drain flow
+    deep = np.zeros(N_SOIL_LAYERS, dtype=np.float32)
+    deep[5:] = 1.0
+    np.testing.assert_allclose(outflow(deep, 20.0), outflow(deep, 0.0))
+
+    # saturated from the base up to 30 cm: above the drains at 1 m lie the 30-60 cm
+    # and 60-100 cm layers, h = 0.7 m
+    perched = np.zeros(N_SOIL_LAYERS, dtype=np.float32)
+    perched[3:] = 1.0
+    extra = outflow(perched, 20.0).sum() - outflow(perched, 0.0).sum()
+    assert extra == pytest.approx(
+        4.0 * float(conductivity) * 0.7**2 / 20.0**2, rel=1e-3
+    )
+
+
+def test_hillslope_interflow_on_flat_land() -> None:
+    """Without slope the perched water still leaves through its own water-table slope."""
+    filling = np.zeros(N_SOIL_LAYERS, dtype=np.float32)
+    filling[5:] = 1.0
+    q, _, _ = _hillslope_interflow(filling, slope=0.0)
+    assert q.sum() == pytest.approx(4.0 * 1e-5 * 2.0**2 / 400.0**2, rel=1e-4)
+
+
+def test_field_drain_spacing_needs_cropland_poor_drainage_and_flat_land() -> None:
+    """Only flat cropland on mostly poorly drained soil gets drains."""
+    from geb.hydrology.landsurface.subsurface import (
+        DRAINED_LAND_MAXIMUM_SLOPE_M_PER_M,
+        FIELD_DRAIN_SPACING_M,
+        get_field_drain_spacing_m,
+    )
+
+    is_cropland = np.array([True, False, True, True, True])
+    poorly_drained_share = np.array([0.8, 0.8, 0.3, 0.8, 0.5], dtype=np.float32)
+    slope_m_per_m = np.array(
+        [0.005, 0.005, 0.005, 0.15, DRAINED_LAND_MAXIMUM_SLOPE_M_PER_M],
+        dtype=np.float32,
+    )
+    spacing = get_field_drain_spacing_m(
+        is_cropland=is_cropland,
+        poorly_drained_share=poorly_drained_share,
+        slope_m_per_m=slope_m_per_m,
+    )
+    assert spacing.dtype == np.float32
+    np.testing.assert_array_equal(
+        spacing,
+        np.array(
+            [FIELD_DRAIN_SPACING_M, 0.0, 0.0, 0.0, FIELD_DRAIN_SPACING_M],
+            dtype=np.float32,
+        ),
+    )

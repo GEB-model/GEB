@@ -1532,7 +1532,7 @@ def test_water_table_depth_follows_the_dupuit_ellipse() -> None:
 
 
 def test_water_table_depth_head_below_stream_and_land_below_water_table() -> None:
-    """A head below the stream gives the zone height; the depth is never negative."""
+    """A head below the stream gives a flat water table at the head; never negative."""
     from geb.hydrology.groundwater import get_water_table_depth_per_zone
 
     depth_m = get_water_table_depth_per_zone(
@@ -1540,7 +1540,7 @@ def test_water_table_depth_head_below_stream_and_land_below_water_table() -> Non
         zone_height_above_stream_m=np.array([3.0, 1.0], dtype=np.float32),
         zone_position=np.array([1.0, 1.0], dtype=np.float32),
     )
-    np.testing.assert_allclose(depth_m, [3.0, 0.0])
+    np.testing.assert_allclose(depth_m, [8.0, 0.0])
 
 
 def test_saturated_fraction_follows_the_head() -> None:

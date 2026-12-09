@@ -43,7 +43,7 @@ from ..workflows.crop_calendars import (
 from ..workflows.farmers import get_farm_locations
 from .base import BuildModelBase
 
-# CROP_DATA from Siebert et al. (2010)
+# CROP_DATA from Siebert and Döll (2010)
 # source doi: 10.1016/j.jhydrol.2009.07.031
 # license: Creative Commons Attribution 4.0 International
 # base_temperature_C: base temperature for crop development from heat units. It has

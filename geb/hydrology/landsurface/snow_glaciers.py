@@ -134,7 +134,8 @@ def calculate_snow_metamorphism_compaction_rate_per_s(
     # https://www.ecmwf.int/sites/default/files/elibrary/2016/17117-part-iv-physical-processes.pdf
     # a_ξ = 2.8 ×10−6 s−1
     # b_ξ = 4.2 ×10−2
-    # cξ = 460 m3
+    # cξ = 0.046 m3/kg (printed as 460 in the IFS document; 0.046 is the value of
+    #   Anderson (1976), as in SNTHERM and CLM)
     # ρξ = 150 kg/m3
     return np.float32(2.8e-6) * np.exp(
         -np.float32(0.042) * delta_T_K

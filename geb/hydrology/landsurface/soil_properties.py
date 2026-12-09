@@ -5,7 +5,6 @@ from pathlib import Path
 import numpy as np
 
 from geb.geb_types import (
-    ArrayBool,
     ArrayFloat32,
     ThreeDArrayFloat32,
     TwoDArrayBool,
@@ -16,7 +15,6 @@ from geb.workflows.io import read_grid
 from ..landcovers import (
     FOREST,
     OPEN_WATER,
-    SEALED,
 )
 from .constants import (
     MIN_DRAINABLE_SATURATION,
@@ -56,6 +54,7 @@ from .potential_evapotranspiration import (
 )
 from .subsurface import LandSurfaceSubsurface
 from .water import (
+    clip_brakensiek,
     get_bubbling_pressure_m_positive,
     get_bulk_density_with_organic_matter,
     get_coarse_fragment_factors,
@@ -69,6 +68,39 @@ from .water import (
     thetar_brakensiek,
     thetas_toth,
 )
+
+
+def get_soil_layer_height_above_bedrock_m(
+    soil_layer_height_m: TwoDArrayFloat32,
+    soilgrids_layer_height_m: TwoDArrayFloat32,
+    depth_to_bedrock_m: ArrayFloat32,
+) -> TwoDArrayFloat32:
+    """Soil layer thicknesses cut off at the depth to bedrock.
+
+    The layers are stacked from the surface; each keeps the part above the bedrock
+    (using the unthinned SoilGrids layer tops), but at least
+    REGOLITH_LAYER_MIN_THICKNESS_M so that all layers stay valid.
+
+    Args:
+        soil_layer_height_m: Thickness of the SoilGrids layers per HRU (HRU, layer),
+            possibly thinned on slopes (m).
+        soilgrids_layer_height_m: Unthinned SoilGrids layer thicknesses (HRU, layer),
+            whose tops are the depths of the layers (m).
+        depth_to_bedrock_m: Depth to bedrock per HRU (m).
+
+    Returns:
+        Layer thicknesses (HRU, layer) (m).
+    """
+    layer_top_m: TwoDArrayFloat32 = (
+        np.cumsum(soilgrids_layer_height_m, axis=1) - soilgrids_layer_height_m
+    ).astype(np.float32)
+    above_bedrock_m: TwoDArrayFloat32 = (
+        depth_to_bedrock_m[:, np.newaxis] - layer_top_m
+    ).astype(np.float32)
+    return np.maximum(
+        np.minimum(soil_layer_height_m, above_bedrock_m),
+        REGOLITH_LAYER_MIN_THICKNESS_M,
+    ).astype(np.float32)
 
 
 class LandSurfaceSoilProperties(LandSurfaceSubsurface):
@@ -135,11 +167,27 @@ class LandSurfaceSoilProperties(LandSurfaceSubsurface):
         self.HRU.var.soil_layer_height_m[:, REGOLITH_LAYER_INDEX] = (
             get_regolith_layer_thickness_m(self.depth_to_bedrock_m)
         )
+        soilgrids_layer_height_m: TwoDArrayFloat32 = self.HRU.var.soil_layer_height_m[
+            :, :N_SOILGRIDS_LAYERS
+        ].copy()
         # Thin the subsoil (layers 3 to 5) and the weathered rock below it on slopes,
         # before any quantities are derived from the layer heights: on steep slopes
         # erosion keeps both soil and weathered rock thin above the hard bedrock.
         self.HRU.var.soil_layer_height_m[:, 3:N_SOIL_LAYERS] *= (
             self.get_subsoil_depth_factor()[:, np.newaxis]
+        )
+        # Where the bedrock is shallower than the SoilGrids profile (2 m), the soil
+        # ends at the bedrock: the layers below it keep only a minimal thickness (as
+        # the weathered-rock layer, so all layers stay valid). Where the slope already
+        # thinned a layer more, the thinner one counts.
+        self.HRU.var.soil_layer_height_m[:, :N_SOILGRIDS_LAYERS] = (
+            get_soil_layer_height_above_bedrock_m(
+                soil_layer_height_m=self.HRU.var.soil_layer_height_m[
+                    :, :N_SOILGRIDS_LAYERS
+                ],
+                soilgrids_layer_height_m=soilgrids_layer_height_m,
+                depth_to_bedrock_m=self.depth_to_bedrock_m,
+            )
         )
         self.HRU.var.soil_layer_height_m[:, REGOLITH_LAYER_INDEX] = np.maximum(
             self.HRU.var.soil_layer_height_m[:, REGOLITH_LAYER_INDEX],
@@ -163,9 +211,6 @@ class LandSurfaceSoilProperties(LandSurfaceSubsurface):
             100 - self.HRU.var.silt_percentage - self.HRU.var.clay_percentage
         )
 
-        # Identify sealed land use
-        is_sealed: ArrayBool = self.HRU.var.land_use_type == SEALED
-
         # The mapped bulk density of the forest topsoil is too high for the mapped
         # organic matter: lower it to what the organic matter implies (Adams, 1973).
         self.HRU.var.bulk_density_kg_per_dm3 = get_bulk_density_with_organic_matter(
@@ -175,51 +220,66 @@ class LandSurfaceSoilProperties(LandSurfaceSubsurface):
             is_forest=self.HRU.var.land_use_type == FOREST,
         )
 
-        # Prepare soil properties for pedotransfer functions, accounting for compaction in sealed areas
-        # Top 30 cm is considered topsoil for unsealed areas (layers 0, 1, 2)
+        # Top 30 cm is topsoil (layers 0, 1, 2). On sealed land the soil is that of
+        # the unpaved part (gardens, verges, parks) and keeps the mapped properties:
+        # the paved part is counted separately (SEALED_PAVED_FRACTION, its rain runs
+        # off directly), so compacting the soil as well would count the sealing twice.
         is_top_soil: TwoDArrayBool = np.zeros_like(
             self.HRU.var.clay_percentage, dtype=bool
         )
         is_top_soil[:, 0:3] = True
-        # For sealed surfaces, top layer lacks topsoil organic/root structure
-        is_top_soil[is_sealed, :] = False
-
-        # Compacted top layer (layer 0, 0-5 cm) for sealed surfaces: increase bulk density directly on HRU.var
-        self.HRU.var.bulk_density_kg_per_dm3[is_sealed, 0] = np.minimum(
-            np.float32(1.85),
-            np.maximum(
-                np.float32(1.75),
-                self.HRU.var.bulk_density_kg_per_dm3[is_sealed, 0] * np.float32(1.3),
-            ),
-        )
-
-        organic_carbon_pedotransfer: TwoDArrayFloat32 = np.copy(
-            organic_carbon_percentage
-        )
-        # Construction/paving reduces top-layer organic matter
-        organic_carbon_pedotransfer[is_sealed, 0] = np.float32(0.1)
 
         thetas: TwoDArrayFloat32 = thetas_toth(
-            organic_carbon_percentage=organic_carbon_pedotransfer,
+            organic_carbon_percentage=organic_carbon_percentage,
             bulk_density_kg_per_dm3=self.HRU.var.bulk_density_kg_per_dm3,
             is_top_soil=is_top_soil,
             clay=self.HRU.var.clay_percentage,
             silt=self.HRU.var.silt_percentage,
         )
 
+        # The Rawls-Brakensiek functions hold the texture at the edge of their range
+        # (clay 5-60 %, sand 5-70 %); give them the porosity of that same texture
+        # (what the clip removes from clay or sand goes to silt), or the rising
+        # porosity of very heavy clays (> 60 %) would raise their conductivity again.
+        clipped_clay, clipped_sand = clip_brakensiek(
+            self.HRU.var.clay_percentage, self.HRU.var.sand_percentage
+        )
+        # The loose topsoil of farmland and grassland is soil structure, which the
+        # macropores already carry (Jarvis et al., 2013); through the porosity it would
+        # raise the matrix conductivity as well. The matrix of the top 30 cm therefore
+        # takes the porosity at the (denser) subsoil bulk density. Forest topsoil keeps
+        # its own, set by its organic matter (Adams, 1973). Storage uses the real porosity.
+        matrix_bulk_density_kg_per_dm3: TwoDArrayFloat32 = (
+            self.HRU.var.bulk_density_kg_per_dm3.copy()
+        )
+        not_forest = self.HRU.var.land_use_type != FOREST
+        matrix_bulk_density_kg_per_dm3[not_forest, 0:3] = np.maximum(
+            matrix_bulk_density_kg_per_dm3[not_forest, 0:3],
+            matrix_bulk_density_kg_per_dm3[not_forest, 3:4],
+        )
+        thetas_brakensiek: TwoDArrayFloat32 = thetas_toth(
+            organic_carbon_percentage=organic_carbon_percentage,
+            bulk_density_kg_per_dm3=matrix_bulk_density_kg_per_dm3,
+            is_top_soil=is_top_soil,
+            clay=clipped_clay,
+            silt=self.HRU.var.silt_percentage
+            + (self.HRU.var.clay_percentage - clipped_clay)
+            + (self.HRU.var.sand_percentage - clipped_sand),
+        )
+
         thetar: TwoDArrayFloat32 = thetar_brakensiek(
             sand=self.HRU.var.sand_percentage,
             clay=self.HRU.var.clay_percentage,
-            thetas=thetas,
+            thetas=thetas_brakensiek,
         )
         self.HRU.var.bubbling_pressure_m_positive = get_bubbling_pressure_m_positive(
             clay=self.HRU.var.clay_percentage,
             sand=self.HRU.var.sand_percentage,
-            thetas=thetas,
+            thetas=thetas_brakensiek,
         )
         self.HRU.var.lambda_pore_size_distribution = get_pore_size_index_brakensiek(
             sand=self.HRU.var.sand_percentage,
-            thetas=thetas,
+            thetas=thetas_brakensiek,
             clay=self.HRU.var.clay_percentage,
         )
 
@@ -259,13 +319,18 @@ class LandSurfaceSoilProperties(LandSurfaceSubsurface):
         # conductivity (Jarvis et al., 2013), not in the matrix.
         self.HRU.var.horizontal_saturated_hydraulic_conductivity_m_per_s = (
             kv_brakensiek(
-                thetas=thetas,
+                thetas=thetas_brakensiek,
                 clay=self.HRU.var.clay_percentage,
                 sand=self.HRU.var.sand_percentage,
             )
         )
         self.HRU.var.horizontal_saturated_hydraulic_conductivity_m_per_s *= (
             coarse_fragment_conductivity_factor
+        )
+        # Field capacity follows from the soil itself (the conductivity before the
+        # case-study multipliers below), so the multipliers do not shift it.
+        matrix_conductivity_m_per_s: TwoDArrayFloat32 = (
+            self.HRU.var.horizontal_saturated_hydraulic_conductivity_m_per_s.copy()
         )
 
         self.HRU.var.horizontal_saturated_hydraulic_conductivity_m_per_s *= (
@@ -286,7 +351,7 @@ class LandSurfaceSoilProperties(LandSurfaceSubsurface):
         # Field capacity: the water content at which the drainage flux has become
         # negligible (Twarakavi et al., 2009)
         thetafc: TwoDArrayFloat32 = thetar + get_field_capacity_saturation(
-            saturated_hydraulic_conductivity_m_per_s=self.HRU.var.vertical_saturated_hydraulic_conductivity_m_per_s,
+            saturated_hydraulic_conductivity_m_per_s=matrix_conductivity_m_per_s,
             lambda_=self.HRU.var.lambda_pore_size_distribution,
         ) * (thetas - thetar)
         thetafc = np.maximum(
@@ -438,8 +503,7 @@ class LandSurfaceSoilProperties(LandSurfaceSubsurface):
             THERMAL_CONDUCTIVITY_ICE_WATT_PER_MKELVIN,
         )
 
-        # soil water depletion fraction, Van Diepen et al., 1988: WOFOST 6.0, p.86, Doorenbos et. al 1978
-        # crop groups for formular in van Diepen et al, 1988
+        # soil water depletion fraction, WOFOST 6.0, p.86
         crop_group_forest: ArrayFloat32 = self.hydrology.grid.load2d(
             self.model.files["grid"]["vegetation/crop_group_number_forest"]
         )

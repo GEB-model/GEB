@@ -1,4 +1,4 @@
-"""Submodule that implements several functions for geohashing. Inspired by https://www.factual.com/blog/how-geohashes-work/."""
+"""Submodule that implements several functions for geohashing. Inspired by https://web.archive.org/web/20220620005549/https://www.factual.com/blog/how-geohashes-work/ (archived; the original page is gone)."""
 
 from math import cos, radians
 
