@@ -71,6 +71,8 @@ def test_init(clean_working_directory: bool) -> None:
             "working_directory": ".",
             "from_example": "geul",
         }
+        # an existing working directory may hold an update.yml of an earlier update test
+        had_update_file: bool = Path("update.yml").exists()
         init_fn(
             **args,
             overwrite=True,
@@ -79,7 +81,8 @@ def test_init(clean_working_directory: bool) -> None:
         assert Path("model.yml").exists()
         assert Path("build.yml").exists()
         assert Path("region.yml").exists()
-        assert not Path("update.yml").exists()
+        # init does not create an update file
+        assert Path("update.yml").exists() == had_update_file
 
         # should raise an error if the folder already exists
         with pytest.raises(FileExistsError):

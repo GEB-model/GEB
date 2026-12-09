@@ -847,7 +847,7 @@ def compute_cross_section_from_depth(
 
 # Bankfull width from the upstream area, W = a A^b (W in m, A in km2): the nationwide
 # regression for the United States, drainage areas of 0.2 to 155,000 km2 (Bieger et
-# al., 2015, Table 3).
+# al., 2015, doi:10.1111/jawr.12282).
 BANKFULL_WIDTH_FROM_AREA_COEFFICIENT: np.float32 = np.float32(2.70)
 BANKFULL_WIDTH_FROM_AREA_EXPONENT: np.float32 = np.float32(0.352)
 

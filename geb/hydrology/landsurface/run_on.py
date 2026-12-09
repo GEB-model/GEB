@@ -11,9 +11,11 @@ from geb.geb_types import (
 )
 
 # Run-on does not spread as a sheet over the land below: it flows in rills, tracks and
-# furrows that wet only part of it. Flow paths lie about 1 m apart (the rill spacing of
-# WEPP), and a path is w = 1.13 Q^0.303 wide (w in m, Q in m3/s; Gilley et al., 1990),
-# so the wetted share grows with the discharge, but more slowly than the discharge:
+# furrows that wet only part of it. Flow paths lie about 1 m apart, and a path is
+# w = 1.13 Q^0.303 wide (w in m, Q in m3/s), both from rills measured on 11 bare
+# cropland soils (Gilley et al., 1990: mean rill density 1.0 rills/m, Table 4; width
+# fit for all soils, Table 5, Q = 2e-5 to 1.8e-3 m3/s). The wetted share therefore
+# grows with the discharge, but more slowly than the discharge:
 # the run-on that can soak in (wetted share x infiltration capacity) is a smaller part
 # of large run-on volumes.
 RUN_ON_FLOW_PATH_SPACING_M: float = 1.0
@@ -30,8 +32,8 @@ def get_run_on_wetted_fraction(
 
     The run-on crosses the zone boundary along a contour of length A / L per cell (cell
     area over hillslope length, the length of the streams and of the zone boundaries
-    parallel to them). Per unit contour it carries q = V / (3600 A / L), and per flow
-    path, RUN_ON_FLOW_PATH_SPACING_M apart, Q = q x spacing. A path is
+    parallel to them). Per unit contour it carries q = V / (3600 A / L) (m2/s), and
+    per flow path, RUN_ON_FLOW_PATH_SPACING_M apart, Q = q x spacing (m3/s). A path is
     w = 1.13 Q^0.303 wide, so the wetted share is w / spacing, at most 1.
 
     Args:

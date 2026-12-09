@@ -639,56 +639,17 @@ def calculate_dem_floodplain_geometry(
     river_length_low_res: xr.DataArray,
     ldd_scale_factor: int,
 ) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
-    """Calculate 10-point floodplain width profiles and side-slope ratio for each river reach.
+    """Floodplain width and storage profiles per river cell, from the elevation model.
 
-    The profile is the flooded top width at each of FLOODPLAIN_PROFILE_DEPTHS (0.1 to
-    10 m) above the water surface. Two kinds of cells get a profile:
+    For each depth in FLOODPLAIN_PROFILE_DEPTHS (0.1 to 10 m above the water surface)
+    the profile gives the flooded top width and the storage per metre of river.
 
-    - River cells (``river_raster_low_res != -1``): the land a river floods when its
-      water rises, measured above the water surface of the elevation model in its
-      cell (``river_water_surface_low_res``). The terrain is the 1 arc-second DEM
-      averaged to the 3 arc-second grid of the flow directions. The river is the
-      3 arc-second pixels of each river cell that drain most of the cell's upstream
-      area. Every river segment floods on its own (``_shared_flood_from_rivers``): a
-      priority flood from its river pixels gives each pixel the lowest water height
-      above that segment's surface at which it connects to the segment, with the
-      highest terrain on the way counting, so a ridge keeps the flood out until the
-      water passes it. A pixel counts for every segment that floods it: a large river
-      keeps its floodplain where small side streams, whose surfaces lie at the level
-      of the plain, cross it. Limits: a segment floods only its own
-      land, the land that drains (D8 on the 3 arc-second flow directions) into it or
-      into the tributaries that join it, but not the plain of the river's own stem
-      above it (the main upstream segment, by upstream area, and all upstream of it):
-      that plain is the floodplain of the stem's own segments, and counting it in
-      both would hold the same water twice. Land of another basin or valley does not
-      fill from this river even where the elevation model connects them over a low
-      divide; land that drains to no segment of the model (outside the basin) is
-      open to all segments, because on a flat plain the basin divide does not stop
-      the water.
-      Land more than FLOODPLAIN_BELOW_RIVER_TOLERANCE_M below a segment's surface
-      drains to a lower river and is not its floodplain.
-      Each reached pixel counts with its 1 arc-second subpixels, so a valley floor
-      narrower than a pixel (and the river pixels themselves) counts only as far as it
-      lies below the water. The width profile counts a subpixel from the higher of
-      the pixel's flood height and its own height above the segment's surface, so a
-      depression behind a sill (backswamp) joins the water surface only once the
-      water tops the sill; it sets the top width and the flow section. The flooded
-      area per segment over the segment length gives the width; all cells of a river
-      segment share one profile. The storage table is the integral of the width
-      profile (trapezoid rule, from zero width at the surface) plus the dead storage:
-      the water that a pixel holds below its sill (above the river surface) once
-      the water tops the sill, added as a step at the sill level. Between the levels the routing interpolates the
-      dead storage linearly (the approximation of the table). Approximations: the
-      river surface is that at the cell's outflow pixel for the whole cell (as in
-      the routing); connectivity is judged on the averaged 3 arc-second terrain;
-      pixels without terrain are not flooded, except river pixels, which count as
-      flooded from the water surface.
-    - Other cells with a stream (small streams that are not routed rivers): Height
-      Above Nearest Drainage (HAND; Nobre et al., 2016) from the 1 arc-second DEM above
-      the flow path through the cell's own outflow pixel, over the land that drains to
-      that outflow pixel. Steep streams in narrow valleys thus get a narrow profile
-      (or none), streams on flat valley floors a wide one. Widths are per cell; the
-      storage table is the integral of the widths (no dead storage).
+    - River cells: each river segment floods from its own river pixels, over land
+      that drains to it. Ridges keep the water out until it rises above them;
+      depressions behind a sill (backswamps) fill once the water tops the sill. All
+      cells of a segment share one profile.
+    - Cells with only a small stream: Height Above Nearest Drainage (HAND; Rennó et
+      al., 2008; Nobre et al., 2011) over the land draining to the cell outflow.
 
     Args:
         flow_raster_high_res: High-resolution flow direction raster (typically 3 arc-seconds).
@@ -1275,7 +1236,8 @@ SWORD_MATCH_DRAINAGE_AREA_FACTOR: float = 2.0
 # SWORD lakeflag of canals (0 river, 1 lake or reservoir, 2 canal, 3 tidal river).
 SWORD_LAKEFLAG_CANAL: int = 2
 # Median return period of the observed bankfull discharge per Köppen-Geiger main
-# climate group, from peak-over-threshold fits of daily discharge (Liu et al., 2026).
+# climate group, from peak-over-threshold fits of daily discharge (Liu et al., 2026,
+# Nat. Commun. 17, 8179, doi:10.1038/s41467-026-76433-3).
 # Polar climates were not studied; they take the
 # value of cold climates. Classes as in Beck et al. (2018): 1-3 A, 4-7 B, 8-16 C,
 # 17-28 D, 29-30 E.

@@ -147,7 +147,7 @@ def _no_resolved_channels(routing: Any) -> None:
 def _bjerklie_mean_depth(
     discharge_m3_s: float, width_m: float, slope_m_per_m: float
 ) -> float:
-    """Mean depth of the discharge regression of Bjerklie et al. (2002).
+    """Mean depth of the discharge regression of Bjerklie et al. (2003).
 
     Q = 7.22 W^1.02 Y^1.74 S^0.35 solved for Y. With the channel roughness of this
     regression (channel_mannings_n), Manning's normal depth is this depth.
@@ -339,7 +339,7 @@ def test_free_overfall_slope_bounded_by_bed_slope() -> None:
 
 
 def test_channel_mannings_n() -> None:
-    """Manning's n of Bjerklie et al. (2002): rises with slope, slightly smoother for deeper flow, smooth everywhere."""
+    """Manning's n of Bjerklie et al. (2003): rises with slope, slightly smoother for deeper flow, smooth everywhere."""
     from geb.hydrology.routing.geometry import (
         bankfull_mean_depth_for_roughness,
         channel_mannings_n,
@@ -713,7 +713,7 @@ def test_routing_calculate_bankfull_depth_integration() -> None:
 
     # Cell 2 and Cell 3 both belong to river 1 (Q_bf = 200 m3/s).
     # Cell 2 is width 100 m, Cell 3 is width 200 m -> with the roughness of Bjerklie
-    # et al. (2002) the normal depth is the regression depth, h ~ W^(-1.02 / 1.74):
+    # et al. (2003) the normal depth is the regression depth, h ~ W^(-1.02 / 1.74):
     assert h_depth_simulated[2] > h_depth_simulated[3]
     assert np.isclose(
         h_depth_simulated[2] / h_depth_simulated[3], 2.0 ** (1.02 / 1.74), rtol=1e-3
@@ -970,7 +970,7 @@ def test_routing_unobserved_channel_width_depth_estimation() -> None:
     _no_closed_flood_years(routing)
     _no_resolved_channels(routing)
     # Flat lowland river surface (S = 1e-4); the roughness follows from the slope,
-    # width and depth (Bjerklie et al. 2002, channel_mannings_n)
+    # width and depth (Bjerklie et al. 2003, channel_mannings_n)
     routing.grid.var.river_slope_m_per_m = np.full(3, 1e-4, dtype=np.float32)
 
     q2_val: float = 100.0
@@ -1931,10 +1931,10 @@ def test_parabolic_channel_geometry_and_mean_depth_conversion() -> None:
     _no_closed_flood_years(routing)
     _no_resolved_channels(routing)
     # Flat lowland river surface (S = 1e-4); the roughness follows from the slope,
-    # width and depth (Bjerklie et al. 2002, channel_mannings_n)
+    # width and depth (Bjerklie et al. 2003, channel_mannings_n)
     routing.grid.var.river_slope_m_per_m = np.full(1, 1e-4, dtype=np.float32)
 
-    # Bankfull Q = 100 m3/s, pit slope = 1e-4, roughness of Bjerklie et al. (2002)
+    # Bankfull Q = 100 m3/s, pit slope = 1e-4, roughness of Bjerklie et al. (2003)
     q_bf: float = 100.0
     w_expected: float = 7.2 * (q_bf**0.5)
     mean_depth_expected: float = _bjerklie_mean_depth(q_bf, w_expected, 1e-4)
@@ -1978,7 +1978,7 @@ def test_routing_calculate_bankfull_depth_continuity_scaling_with_observed_width
 ):
     """Verify that calculate_bankfull_depth scales depth with observed width so each reach carries the bankfull discharge.
 
-    With the roughness of Bjerklie et al. (2002) the depth scales as W^(-1.02 / 1.74).
+    With the roughness of Bjerklie et al. (2003) the depth scales as W^(-1.02 / 1.74).
     """
     from geb.hydrology.routing import Routing, RoutingVariables
 
@@ -2040,7 +2040,7 @@ def test_routing_calculate_bankfull_depth_continuity_scaling_with_observed_width
     _no_closed_flood_years(routing)
     _no_resolved_channels(routing)
     # Flat lowland river surface (S = 1e-4); the roughness follows from the slope,
-    # width and depth (Bjerklie et al. 2002, channel_mannings_n)
+    # width and depth (Bjerklie et al. 2003, channel_mannings_n)
     routing.grid.var.river_slope_m_per_m = np.full(4, 1e-4, dtype=np.float32)
 
     depths: ArrayFloat32 = routing.channels.calculate_bankfull_depth(
@@ -2219,7 +2219,7 @@ def test_routing_unobserved_river_width_and_depth_uses_parameters() -> None:
     _no_closed_flood_years(routing)
     _no_resolved_channels(routing)
     # Flat lowland river surface (S = 1e-4); the roughness follows from the slope,
-    # width and depth (Bjerklie et al. 2002, channel_mannings_n)
+    # width and depth (Bjerklie et al. 2003, channel_mannings_n)
     routing.grid.var.river_slope_m_per_m = np.full(1, 1e-4, dtype=np.float32)
     routing.floodplain_profile_widths_m = np.full((1, 10), 1000.0, dtype=np.float32)
 
@@ -2243,7 +2243,7 @@ def test_routing_unobserved_river_width_and_depth_uses_parameters() -> None:
 
     # 2. When bankfull width is constrained below expected width (e.g. by narrow floodplain),
     # depth scales as (expected_w / constrained_w)^(1.02 / 1.74) so the channel still
-    # carries the bankfull discharge (regression of Bjerklie et al. 2002):
+    # carries the bankfull discharge (regression of Bjerklie et al. 2003):
     constrained_widths: ArrayFloat32 = np.array([10.0], dtype=np.float32)
     depths: ArrayFloat32 = routing.channels.calculate_bankfull_depth(
         bankfull_top_width_m=constrained_widths,
@@ -2339,7 +2339,7 @@ def test_bankfull_discharge_multiplier_scaling() -> None:
     assert np.isclose(w_high[0] / w_base[0], 2.0**width_exponent, rtol=1e-3)
     assert np.isclose(w_low[0] / w_base[0], 0.5**width_exponent, rtol=1e-3)
 
-    # The depth of the regression of Bjerklie et al. (2002) (the Manning normal depth
+    # The depth of the regression of Bjerklie et al. (2003) (the Manning normal depth
     # with its roughness) scales with Q^(1 / 1.74) W^(-1.02 / 1.74)
     # = Q_mult^((1 - 1.02 * 3/13) / 1.74)
     depth_exponent: float = (1.0 - 1.02 * width_exponent) / 1.74
@@ -2602,7 +2602,7 @@ def test_routing_calculate_bankfull_width_and_depth_not_limited_by_floodplain() 
     _no_closed_flood_years(routing)
     _no_resolved_channels(routing)
     # Flat lowland river surface (S = 1e-4); the roughness follows from the slope,
-    # width and depth (Bjerklie et al. 2002, channel_mannings_n)
+    # width and depth (Bjerklie et al. 2003, channel_mannings_n)
     routing.grid.var.river_slope_m_per_m = np.full(5, 1e-4, dtype=np.float32)
 
     # Floodplain profile width at level 0:
@@ -2714,7 +2714,7 @@ def test_routing_calculate_bankfull_depth_slope_scaling() -> None:
 
     Before any flood year is closed the slope is that of the river surface
     (grid.var.river_slope_m_per_m); afterwards it is the mean slope of the water
-    surface at the annual floods. The roughness is that of Bjerklie et al. (2002,
+    surface at the annual floods. The roughness is that of Bjerklie et al. (2003,
     channel_mannings_n), which is larger on steep slopes; with it the normal depth is
     the depth of the regression, which scales as S^(-0.35 / 1.74).
     """
@@ -2751,7 +2751,7 @@ def test_routing_calculate_bankfull_depth_slope_scaling() -> None:
     )
     mannings_n: ArrayFloat32 = routing.grid.var.river_mannings.copy()
 
-    # 1. Steep channels are rougher (Bjerklie et al. 2002): each cell has the roughness
+    # 1. Steep channels are rougher (Bjerklie et al. 2003): each cell has the roughness
     # of its slope, width and regression depth
     assert mannings_n[0] > mannings_n[2] > mannings_n[1]
     for i in range(3):
@@ -3689,7 +3689,7 @@ def test_small_streams_get_their_own_width_and_roughness() -> None:
         (n[2] * 40.0 ** (2 / 3) / np.sqrt(0.02)) ** 0.6,
         rtol=1e-4,
     )
-    # the smaller stream is shallower and narrower and so rougher (Bjerklie et al. 2002)
+    # the smaller stream is shallower and narrower and so rougher (Bjerklie et al. 2003)
     assert n[0] >= n[1]
     # a wider stream stores more water for the same flow than one of 0.5 m: slower
     old_alpha = (n[:2] * 0.5 ** (2 / 3) / np.sqrt(0.02)) ** 0.6
@@ -3709,7 +3709,7 @@ def test_small_streams_get_their_own_width_and_roughness() -> None:
 
 
 def test_bankfull_width_from_upstream_area() -> None:
-    """Bieger et al. (2015), Table 4: nationwide curve at 1, 10, 100 and 1,000 km2."""
+    """Bieger et al. (2015): nationwide curve at 1, 10, 100 and 1,000 km2."""
     width = bankfull_width_from_upstream_area(
         np.array([1.0, 10.0, 100.0, 1000.0], dtype=np.float32)
     )

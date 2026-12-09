@@ -689,7 +689,7 @@ class MSWEPPrecipitation(Adapter):
                 raise ValueError(
                     "MSWEP_URL environment variable is not set. "
                     "Due to data distribution terms, the MSWEP download URL cannot be published publicly. "
-                    "Please visit https://www.gloh2o.org/mswep/ to request access to the dataset. "
+                    "Please visit https://www.gloh2o.org/ to request access to the dataset. "
                     "Within the Google Drive, navigate to the 'MSWEP_V316_test/Past/Hourly' folder "
                     "and set the MSWEP_URL environment variable in your .env file or environment "
                     "(e.g. MSWEP_URL=https://drive.google.com/drive/folders/<folder_id>)."
