@@ -9,6 +9,7 @@ from typing import Any, Literal
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyflwdir
 import xarray as xr
 from dateutil.relativedelta import relativedelta
 from tqdm import tqdm
@@ -16,7 +17,15 @@ from tqdm import tqdm
 from geb.build.data_catalog.global_exposure_model import gem_country_name_aliases
 from geb.build.methods import build_method
 from geb.build.workflows.crop_calendars import donate_and_receive_crop_prices
-from geb.geb_types import TwoDArrayBool, TwoDArrayInt32
+from geb.geb_types import (
+    ArrayBool,
+    ArrayFloat32,
+    ArrayFloat64,
+    ArrayInt32,
+    ArrayInt64,
+    TwoDArrayBool,
+    TwoDArrayInt32,
+)
 from geb.workflows.io import get_window
 from geb.workflows.raster import (
     clip_with_grid,
@@ -29,7 +38,11 @@ from ..workflows.conversions import (
     TRADE_REGIONS,
     setup_donor_countries,
 )
-from ..workflows.farmers import create_farm_distributions, create_farms
+from ..workflows.farmers import (
+    create_farm_distributions,
+    create_farmers_table,
+    create_farms,
+)
 from .base import BuildModelBase
 
 
@@ -1319,6 +1332,14 @@ class Agents(BuildModelBase):
 
             all_agents.append(region_agents)
 
+        if not all_agents:
+            # no cultivated land in any region (e.g. a small dryland or mountain basin)
+            self.logger.warning(
+                "No cultivated land in the region; no farmers are created."
+            )
+            all_agents.append(
+                create_farmers_table(np.array([], dtype=np.int32), region_id=-1)
+            )
         farmers = pd.concat(all_agents, ignore_index=True)
         self.set_farmers_and_create_farms(farmers)
 
@@ -1748,10 +1769,10 @@ class Agents(BuildModelBase):
                 buildings["occupancy"].str.contains("RES|UNK", na=False)
             ]
             if residential_buildings_model_region.empty:
+                # continue with zero households, so the outputs keep their usual columns and dtypes
                 self.logger.info(
                     f"No residential buildings found for GDL code: {GDL_code}"
                 )
-                continue
 
             GLOPOP_S_region, GLOPOP_GRID_region = self.data_catalog.fetch(
                 "glopop-sg"
@@ -2005,7 +2026,10 @@ class Agents(BuildModelBase):
 
         self.logger.info(f"Processing {n_farmers} farmers in chunks of {chunk_size}")
 
-        for i in tqdm(range(0, n_farmers, chunk_size), desc="Processing farmer chunks"):
+        # at least one (possibly empty) chunk, so zero farmers still give the usual columns
+        for i in tqdm(
+            range(0, max(n_farmers, 1), chunk_size), desc="Processing farmer chunks"
+        ):
             chunk_locations = locations.iloc[i : i + chunk_size]
             chunk_result = gpd.sjoin_nearest(chunk_locations, GDL_regions, how="left")
             chunks.append(chunk_result)
@@ -2269,7 +2293,7 @@ class Agents(BuildModelBase):
         n_farmers = self.array["agents/farmers/region_id"].size
 
         preferences_global = self.create_behavioural_parameters()
-        preferences_global.rename(
+        preferences_global = preferences_global.rename(
             columns={
                 "country": "Country",
                 "isocode": "ISO3",
@@ -2279,8 +2303,7 @@ class Agents(BuildModelBase):
                 "discount_std": "Discount_std",
                 "risktaking_losses_std": "Losses_std",
                 "risktaking_gains_std": "Gains_std",
-            },
-            inplace=True,
+            }
         )
 
         ISO3_codes_region: set[str] = set(self.geom["regions"]["ISO3"].unique())
@@ -2340,7 +2363,7 @@ class Agents(BuildModelBase):
                     "Discount_std",
                 ]
             ]
-            region_risk_aversion_data.reset_index(drop=True, inplace=True)
+            region_risk_aversion_data = region_risk_aversion_data.reset_index(drop=True)
             # Store pivoted data in dictionary with region_id as key
             donor_data[ISO3] = region_risk_aversion_data
 
@@ -2352,14 +2375,7 @@ class Agents(BuildModelBase):
 
         unique_regions = self.geom["regions"]
 
-        data = donate_and_receive_crop_prices(
-            donor_data,
-            unique_regions,
-            TRADE_REGIONS,
-            self.data_catalog,
-            self.geom["global_countries"],
-            self.geom["regions"],
-        )
+        data = donate_and_receive_crop_prices(donor_data, unique_regions, TRADE_REGIONS)
 
         # Map to corresponding region
         data_reset = data.reset_index(level="region_id")
@@ -2377,8 +2393,14 @@ class Agents(BuildModelBase):
         education_levels = self.array["agents/farmers/education_level"]
         age = self.array["agents/farmers/age_household_head"]
 
+        # both helpers also accept empty arrays (regions without farmers)
         def normalize(array: np.ndarray) -> np.ndarray:
+            if array.size == 0:
+                return array.astype(np.float64)
             return (array - np.min(array)) / (np.max(array) - np.min(array))
+
+        def std(array: np.ndarray) -> float:
+            return float(np.std(array)) if array.size > 0 else 1.0
 
         combined_deviation_risk_aversion = ((2 / 6) * normalize(education_levels)) + (
             (4 / 6) * normalize(age)
@@ -2393,12 +2415,12 @@ class Agents(BuildModelBase):
         # Initial gains_variation proportional to risk aversion
         gains_variation = combined_deviation_risk_aversion * z
 
-        current_std = np.std(gains_variation)
+        current_std = std(gains_variation)
         gains_variation = gains_variation * (gains_std / current_std)
 
         # Similarly for losses_variation
         losses_variation = combined_deviation_risk_aversion * z
-        current_std_losses = np.std(losses_variation)
+        current_std_losses = std(losses_variation)
         losses_variation = losses_variation * (losses_std / current_std_losses)
 
         # Add the generated noise to the original gains and losses arrays
@@ -2435,7 +2457,7 @@ class Agents(BuildModelBase):
         discount_rate_variation = discount_rate_variation_factor * z * -1
 
         # Adjust the variations to have the desired overall standard deviation
-        current_std = np.std(discount_rate_variation)
+        current_std = std(discount_rate_variation)
         discount_rate_variation = discount_rate_variation * (discount_std / current_std)
 
         # Apply the variations to the original discount rates and clip the values
@@ -2452,35 +2474,164 @@ class Agents(BuildModelBase):
         )
         self.set_array(interest_rate_array, name="agents/farmers/interest_rate")
 
-    @build_method(depends_on=["setup_hydrography"], required=True)
+    @build_method(depends_on=["setup_hydrography", "setup_buildings"], required=True)
     def setup_flood_protection_standards(self) -> None:
-        """Set up flood protection standards for river subbasins using FLOPROS.
+        """Set up the data that sets the flood protection standard of each river reach.
 
-        Writes a parquet table mapping COMID -> flood protection standard (years).
+        Writes a table indexed by river reach (COMID) with the FLOPROS protection standard
+        of its region (``flopros_standard``, whole years, because routing designs levees
+        for the simulated discharge of that return period, which is fitted in whole
+        years), the building density in its floodplain (``building_density_per_km2``,
+        floodplains from GFPLAIN hydrogeomorphic scaling) and its upstream area
+        (``upstream_area_km2``). Which reaches are protected is decided at run time from
+        these data and the ``hydrology.routing.flood_protection`` configuration (see
+        ``geb.workflows.flood_protection``).
+
+        Raises:
+            ValueError: If any river subbasin has no FLOPROS protection standard.
         """
-        flopros_gdf = self.data_catalog.fetch("flopros").read()
+        flopros: gpd.GeoDataFrame = self.data_catalog.fetch("flopros").read()
+        subbasins: gpd.GeoDataFrame = self.geom["routing/subbasins"]
+        if flopros.crs != subbasins.crs:
+            flopros = flopros.to_crs(subbasins.crs)
 
-        # do a spatial join to get the FPS for each river subbasin
-        river_subbasins = self.geom["routing/subbasins"]
-
-        # check if the CRS of the FLOPROS data matches the CRS of the river subbasins, and reproject if necessary
-        if flopros_gdf.crs != river_subbasins.crs:
-            flopros_gdf = flopros_gdf.to_crs(river_subbasins.crs)
-
-        river_subbasins_with_fps = gpd.sjoin(
-            river_subbasins, flopros_gdf, how="left", predicate="intersects"
+        # Protection standard per subbasin; take the highest standard if a subbasin
+        # intersects multiple FLOPROS regions
+        subbasins_with_flopros: gpd.GeoDataFrame = gpd.sjoin(
+            subbasins, flopros, how="left", predicate="intersects"
         ).reset_index()
-        # Create a table of COMID -> FPS (aggregate if a subbasin intersects multiple FLOPROS features)
-        comid_to_fps = (
-            river_subbasins_with_fps[["COMID", "flood_protection_standard"]]
-            .groupby("COMID", as_index=True)["flood_protection_standard"]
+        protection_standards: pd.DataFrame = (
+            subbasins_with_flopros.groupby("COMID")["flood_protection_standard"]
             .max()
+            .round()
+            .rename("flopros_standard")
             .to_frame()
         )
+        missing_comids: pd.Index = protection_standards.index[
+            protection_standards["flopros_standard"].isna()
+        ]
+        if len(missing_comids) > 0:
+            raise ValueError(
+                f"{len(missing_comids)} river subbasins do not intersect any FLOPROS "
+                f"polygon with a protection standard (e.g. COMIDs {list(missing_comids[:10])}). "
+                "FLOPROS data is unavailable for (part of) this region."
+            )
 
-        # write to table
+        flow_directions: xr.DataArray = self.other[
+            "drainage/original_d8_flow_directions"
+        ]
+        elevation: xr.DataArray = self.other["drainage/original_d8_elevation"]
+        upstream_area_m2: xr.DataArray = self.other[
+            "drainage/original_d8_upstream_area_m2"
+        ]
+        river_ids: xr.DataArray = self.grid["routing/river_ids"]
+        outflow_indices: xr.DataArray = self.grid["idxs_outflow"]
+        cell_area: xr.DataArray = self.grid["cell_area"]
+
+        is_land: TwoDArrayBool = ~np.isnan(flow_directions.values) & (
+            flow_directions.values > 0
+        )
+        flow_raster: pyflwdir.FlwdirRaster = pyflwdir.from_array(
+            np.nan_to_num(flow_directions.values, nan=0.0).astype(np.uint8),
+            ftype="d8",
+            transform=flow_directions.rio.transform(recalc=True),
+            latlon=True,
+            mask=is_land,
+        )
+
+        # Derive floodplains with GFPLAIN hydrogeomorphic scaling
+        is_floodplain: TwoDArrayBool = (
+            flow_raster.floodplains(
+                elevtn=np.nan_to_num(elevation.values, nan=0.0).astype(np.float32),
+                uparea=np.nan_to_num(upstream_area_m2.values, nan=0.0).astype(
+                    np.float32
+                )
+                / 1e6,
+                upa_min=1.0,
+                b=0.3,
+            )
+            > 0
+        )
+
+        # Delineate the high-resolution catchment draining into each river cell
+        is_river_cell: TwoDArrayBool = (river_ids.values != -1) & ~np.isnan(
+            outflow_indices.values
+        )
+        river_cells: ArrayInt64 = np.flatnonzero(is_river_cell)
+        n_river_cells: int = river_cells.size
+        river_cell_catchments: TwoDArrayInt32 = flow_raster.basins(
+            idxs=outflow_indices.values.ravel()[river_cells].astype(np.int64),
+            ids=np.arange(1, n_river_cells + 1, dtype=np.uint32),
+        )
+
+        # Locate buildings on the high-resolution grid; buildings outside the
+        # drainage raster cannot lie in a modelled floodplain
+        buildings: gpd.GeoDataFrame = self.geom["assets/open_building_map"]
+        column_float, row_float = ~flow_directions.rio.transform(recalc=True) * (
+            buildings["x"].values,
+            buildings["y"].values,
+        )
+        columns: ArrayInt64 = np.floor(column_float).astype(np.int64)
+        rows: ArrayInt64 = np.floor(row_float).astype(np.int64)
+        in_raster: ArrayBool = (
+            (columns >= 0)
+            & (columns < flow_directions.shape[1])
+            & (rows >= 0)
+            & (rows < flow_directions.shape[0])
+        )
+        columns, rows = columns[in_raster], rows[in_raster]
+
+        # Count floodplain buildings and floodplain area per river cell catchment
+        building_catchments: ArrayInt32 = river_cell_catchments[rows, columns]
+        building_catchments = building_catchments[
+            is_floodplain[rows, columns] & (building_catchments > 0)
+        ]
+        floodplain_building_count: ArrayInt64 = np.bincount(
+            building_catchments, minlength=n_river_cells + 1
+        )[1:]
+
+        floodplain_pixel_count: ArrayInt64 = np.bincount(
+            river_cell_catchments[is_floodplain & (river_cell_catchments > 0)],
+            minlength=n_river_cells + 1,
+        )[1:]
+        pixel_area_m2: ArrayFloat32 = (
+            cell_area.values.ravel()[river_cells] / self.ldd_scale_factor**2
+        )
+        floodplain_area_km2: ArrayFloat64 = (
+            floodplain_pixel_count * pixel_area_m2 / 1e6
+        ).astype(np.float64)
+
+        # Aggregate river cells to river reaches
+        reach_floodplain: pd.DataFrame = (
+            pd.DataFrame(
+                {
+                    "COMID": river_ids.values.ravel()[river_cells],
+                    "building_count": floodplain_building_count,
+                    "floodplain_area_km2": floodplain_area_km2,
+                }
+            )
+            .groupby("COMID")
+            .sum()
+        )
+        reach_building_density_per_km2: pd.Series = reach_floodplain[
+            "building_count"
+        ] / np.maximum(reach_floodplain["floodplain_area_km2"], 1e-4)
+
+        # Subbasins without river cells in the routing grid have no derived floodplain
+        building_density_per_km2: pd.Series = reach_building_density_per_km2.reindex(
+            protection_standards.index
+        ).fillna(0.0)
+        upstream_area_km2: pd.Series = (
+            self.geom["routing/rivers"]["uparea_m2"].loc[protection_standards.index]
+            / 1e6
+        )
+
+        protection_standards["building_density_per_km2"] = building_density_per_km2
+        protection_standards["upstream_area_km2"] = upstream_area_km2
+
         self.set_table(
-            comid_to_fps, name="flood_protection_standards/flood_protection_standards"
+            protection_standards,
+            name="flood_protection_standards/flood_protection_standards",
         )
 
     @build_method(depends_on=[], required=True)

@@ -197,6 +197,47 @@ def test_setup_karst_spatial_coverage(
     assert saved.attrs["source"] == "Synthetic karst map"
 
 
+def test_hard_rock_excludes_unconsolidated_sediment() -> None:
+    """Hard rock: thin GLOBGM aquifer, no karst, mostly not sediment, known weathering."""
+    from geb.build.modules.groundwater import get_hard_rock_mask
+
+    # cell 0 hard rock; 1 outside the model; 2 thick aquifer; 3 mostly karst;
+    # 4 half sediment (at the cell threshold SEDIMENT_CELL_MINIMUM_SEDIMENT_FRACTION);
+    # 5 no regolith data; 6 no GLHYMPS data; 7 a little karst
+    is_hard_rock = get_hard_rock_mask(
+        is_model_cell=np.array([True, False, True, True, True, True, True, True]),
+        aquifer_thickness_m=np.array([50.0, 50.0, 200.0, 50.0, 50.0, 50.0, 50.0, 50.0]),
+        karst_fraction=np.array([0.0, 0.0, 0.0, 0.8, 0.0, 0.0, 0.0, 0.01]),
+        unconsolidated_sediment_fraction=np.array(
+            [0.49, 0.0, 0.0, 0.0, 0.5, 0.0, np.nan, 0.0]
+        ),
+        weathering_depth_m=np.array([5.0, 5.0, 5.0, 5.0, 5.0, np.nan, 5.0, 5.0]),
+        maximum_hard_rock_aquifer_thickness_m=50.5,
+    )
+    np.testing.assert_array_equal(
+        is_hard_rock, [True, False, False, False, False, False, False, False]
+    )
+
+
+def test_lowest_third_median_regolith_thickness() -> None:
+    """Median over the lowest third of the pixels by height; NaN only without any data."""
+    from geb.build.modules.groundwater import (
+        get_lowest_third_median_regolith_thickness_m,
+    )
+
+    # two cells of 6 pixels: the lowest two pixels by height count
+    height = np.array(
+        [[[5.0, 1.0, 3.0, 0.0, 9.0, np.nan], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]]]
+    )
+    regolith = np.array(
+        [[[50.0, 2.0, 30.0, 4.0, 90.0, 100.0], [np.nan, np.nan, 1.0, 1.0, 1.0, 1.0]]],
+        dtype=np.float32,
+    )
+    median_m = get_lowest_third_median_regolith_thickness_m(height, regolith)
+    np.testing.assert_allclose(median_m[0, 0], 3.0)
+    assert np.isnan(median_m[0, 1])
+
+
 @pytest.mark.parametrize("invalid_stage", ["source", "projected"])
 def test_setup_karst_repairs_invalid_geometry(
     monkeypatch: pytest.MonkeyPatch, invalid_stage: str

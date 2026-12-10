@@ -12,12 +12,14 @@ from typing import cast
 import netCDF4  # noqa: F401  # Needed to solve: https://github.com/pydata/xarray/issues/7259
 import numpy as np
 import numpy.typing as npt
+import pandas as pd
 import rioxarray  # noqa: F401  # needed for rioxarray to register itself as an xarray extension
 import xarray as xr
 from dotenv import load_dotenv
 from llvmlite import binding
 from numba import config, njit, prange, threading_layer
 
+from geb.numba_config import NUMBA_CACHE
 from geb.workflows.io import fetch_and_save
 
 # set environment variable for GEB package directory
@@ -28,12 +30,32 @@ os.environ["GEB_PACKAGE_DIR"] = str(files("geb"))
 load_dotenv()
 
 
+SFINCS_VERSION: str = "2.5.0"
+SFINCS_RELEASE_NAME: str = "Hautacam"
+
+# Headers for map tile requests: the OpenStreetMap tile usage policy requires a user agent
+# that identifies the application (the default of contextily is blocked).
+TILE_REQUEST_HEADERS: dict[str, str] = {
+    "User-Agent": "GEB (https://github.com/GEB-model/GEB)"
+}
+
 # Auto-detect whether we are on the Ada HPC cluster of the Vrije Universiteit Amsterdam. If so, set some environment variables accordingly.
 if Path("/research/BETA-IVM-HPC/GEB").exists():
     os.environ["GEB_DATA_ROOT"] = "/research/BETA-IVM-HPC/GEB/datacatalog/"
+    # make data written to the global cache readable by all users and writable by the group
+    os.environ["GEB_SHARE_GLOBAL_CACHE"] = os.getenv("GEB_SHARE_GLOBAL_CACHE", "true")
+    os.environ["SFINCS_BINARY"] = os.getenv(
+        "SFINCS_BINARY",
+        # optimised SFINCS 2.5.0 build (branch sfincs-optimisations; same results, faster)
+        "/research/BETA-IVM-HPC/GEB/sfincs/bin/sfincs-optimised",
+    )
+    os.environ["SFINCS_BINARY_GPU"] = os.getenv(
+        "SFINCS_BINARY_GPU",
+        "/research/BETA-IVM-HPC/GEB/sfincs/bin/sfincs-gpu-optimised",
+    )
     os.environ["SFINCS_CONTAINER"] = os.getenv(
         "SFINCS_CONTAINER",
-        "/ada-software/containers/sfincs-cpu_v2.4.0-Galibier-Release.sif",
+        f"/ada-software/containers/sfincs-cpu_v{SFINCS_VERSION}-{SFINCS_RELEASE_NAME}.sif",
     )
     os.environ["SFINCS_CONTAINER_GPU"] = os.getenv(
         "SFINCS_CONTAINER_GPU",
@@ -41,20 +63,32 @@ if Path("/research/BETA-IVM-HPC/GEB").exists():
     )
 elif Path("/gpfs/work5/0/prjs2035/GEB").exists():
     os.environ["GEB_DATA_ROOT"] = "/gpfs/work5/0/prjs2035/GEB/datacatalog/"
-    os.environ["SFINCS_SIF_CONTAINER"] = os.getenv(
-        "SFINCS_SIF_CONTAINER",
-        "/gpfs/work5/0/prjs2035/GEB/containers/sfincs-cpu_v2.4.0-Galibier-Release.sif",
+    os.environ["GEB_SHARE_GLOBAL_CACHE"] = os.getenv("GEB_SHARE_GLOBAL_CACHE", "true")
+    os.environ["SFINCS_BINARY"] = os.getenv(
+        "SFINCS_BINARY",
+        f"/gpfs/work5/0/prjs2035/GEB/sfincs/bin/sfincs-{SFINCS_VERSION}",
+    )
+    os.environ["SFINCS_BINARY_GPU"] = os.getenv(
+        "SFINCS_BINARY_GPU",
+        f"/gpfs/work5/0/prjs2035/GEB/sfincs/bin/sfincs-gpu-{SFINCS_VERSION}",
+    )
+    os.environ["SFINCS_CONTAINER"] = os.getenv(
+        "SFINCS_CONTAINER",
+        f"/gpfs/work5/0/prjs2035/GEB/containers/sfincs-cpu_v{SFINCS_VERSION}-{SFINCS_RELEASE_NAME}.sif",
     )  # not implemented yet
-    os.environ["SFINCS_SIF_CONTAINER_GPU"] = os.getenv(
-        "SFINCS_SIF_CONTAINER_GPU",
+    os.environ["SFINCS_CONTAINER_GPU"] = os.getenv(
+        "SFINCS_CONTAINER_GPU",
         "/gpfs/work5/0/prjs2035/GEB/containers/sfincs-gpu.coldeze_combo_ccall.sif",
     )  # not implemented yet
 else:
-    os.environ["SFINCS_SIF_CONTAINER"] = os.getenv(
-        "SFINCS_SIF_CONTAINER", "deltares/sfincs-cpu:sfincs-v2.4.0-Galibier-Release"
+    os.environ["GEB_SHARE_GLOBAL_CACHE"] = os.getenv("GEB_SHARE_GLOBAL_CACHE", "false")
+    os.environ["SFINCS_RUNTIME"] = os.getenv("SFINCS_RUNTIME", "docker")
+    os.environ["SFINCS_CONTAINER"] = os.getenv(
+        "SFINCS_CONTAINER",
+        f"deltares/sfincs-cpu:sfincs-v{SFINCS_VERSION}-{SFINCS_RELEASE_NAME}",
     )
-    os.environ["SFINCS_SIF_CONTAINER_GPU"] = os.getenv(
-        "SFINCS_SIF_CONTAINER_GPU", "mvanormondt/sfincs-gpu:coldeze_combo_ccall"
+    os.environ["SFINCS_CONTAINER_GPU"] = os.getenv(
+        "SFINCS_CONTAINER_GPU", "mvanormondt/sfincs-gpu:coldeze_combo_ccall"
     )
 
 TBB_VERSION: str = "2023.1.0"
@@ -124,15 +158,15 @@ def load_numba_threading_layer() -> None:
     binding.load_library_permanently(str(tbb_library))
 
     # set threading layer
-    config.THREADING_LAYER = "tbb"  # ty:ignore[unresolved-attribute]
+    config.THREADING_LAYER = "tbb"  # ty:ignore[missing-attribute]
 
     # test import
-    from numba.np.ufunc import tbbpool  # noqa: F401 # ty: ignore[unresolved-import]
+    from numba.np.ufunc import tbbpool  # noqa: F401 # ty: ignore[missing-module-member]
     from numba.np.ufunc.parallel import _check_tbb_version_compatible
 
     _check_tbb_version_compatible()
 
-    @njit(parallel=True)
+    @njit(parallel=True, cache=NUMBA_CACHE)
     def test_threading_layer() -> npt.NDArray[np.int32]:
         array = np.zeros(10, dtype=np.int32)
         """Test function to check if TBB is loaded correctly."""
@@ -154,7 +188,7 @@ if __debug__:
     # of an array in a Numba-compiled function will return invalid values or lead
     # to an access violation error (it’s reading from invalid memory locations).
     # Setting BOUNDSCHECK to 1 will enable bounds checking for all array accesses
-    numba.config.BOUNDSCHECK = 1  # ty:ignore[unresolved-attribute]
+    numba.config.BOUNDSCHECK = 1  # ty:ignore[missing-attribute]
 
 os.environ["NUMBA_ENABLE_AVX"] = "0"  # Enable AVX instructions
 # os.environ["NUMBA_PARALLEL_DIAGNOSTICS"] = "4"
@@ -170,6 +204,9 @@ else:
 # xarray uses bottleneck for some operations to speed up computations
 # however, some implementations are numerically unstable, so we disable it
 xr.set_options(use_bottleneck=False, keep_attrs=True)
+
+# pandas 4 will return a BaseOffset object instead of a string from infer_freq
+pd.set_option("future.infer_freq_returns_offset", True)
 
 # raise all numpy warnings as errors, to catch potential issues early on
 np.seterr(divide="raise", over="raise", under="ignore", invalid="raise")

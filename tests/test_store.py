@@ -637,20 +637,19 @@ def test_model_checkpoint_helpers(tmp_path: Path) -> None:
     """Test GEBModel checkpoint path generation, listing, and resolution."""
     import datetime
     import json
+    from typing import cast
 
     from geb.model import GEBModel
 
     # Mock GEBModel minimal configuration
     config = {
-        "general": {
-            "name": "default",
-            "spinup_name": "spinup",
-            "simulation_root": str(tmp_path / "simulation_root"),
-            "spinup_time": "1970-01-01",
-            "start_time": "1980-01-01",
-            "end_time": "1990-01-01",
-            "hazards": {"floods": {"simulate": False}},
-        }
+        "name": "default",
+        "spinup_name": "spinup",
+        "simulation_root": str(tmp_path / "simulation_root"),
+        "spinup_time": "1970-01-01",
+        "start_time": "1980-01-01",
+        "end_time": "1990-01-01",
+        "hazards": {"floods": {"simulate": False}},
     }
 
     class MockModel:
@@ -676,7 +675,7 @@ def test_model_checkpoint_helpers(tmp_path: Path) -> None:
         get_latest_checkpoint = GEBModel.get_latest_checkpoint
         _resolve_checkpoint_to_load = GEBModel._resolve_checkpoint_to_load
 
-    m = MockModel()
+    m = cast(GEBModel, MockModel())
 
     # Test format_timestamp
     assert m.format_timestamp(datetime.datetime(1980, 1, 1)) == "1980-01-01"
@@ -686,21 +685,14 @@ def test_model_checkpoint_helpers(tmp_path: Path) -> None:
     dt1 = datetime.datetime(1980, 1, 1)
     p1 = m.get_checkpoint_path(dt1)
     assert (
-        p1
-        == Path(config["general"]["simulation_root"])
-        / "default"
-        / "checkpoints"
-        / "1980-01-01"
+        p1 == Path(config["simulation_root"]) / "default" / "checkpoints" / "1980-01-01"
     )
 
     # Test spinup checkpoint path
     p_spinup = m.get_checkpoint_path(dt1, run_name="spinup")
     assert (
         p_spinup
-        == Path(config["general"]["simulation_root"])
-        / "spinup"
-        / "checkpoints"
-        / "1980-01-01"
+        == Path(config["simulation_root"]) / "spinup" / "checkpoints" / "1980-01-01"
     )
 
     # Create dummy checkpoint folders

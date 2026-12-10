@@ -31,22 +31,26 @@ def _make_reservoir_routing(existing_lake: bool) -> tuple[Routing, WaterBodies, 
     waterbodies: WaterBodies = WaterBodies.__new__(WaterBodies)
     model: Mock = Mock(
         in_spinup=False,
+        timing=False,
         current_time=datetime(1999, 1, 1),
         current_day_of_year=1,
         current_timestep=0,
     )
-    model.config = {"parameters": {"lake_outflow_multiplier": 1.0}}
+    model.config = {"hydrology": {"routing": {"lake_outflow_multiplier": 1.0}}}
     model.files = {
         "grid": {
             "routing/floodplain_side_slope_m_per_m": "slope",
             "routing/floodplain_profile_widths_m": "profile",
-            "routing/bankfull_river_elevation_m": "bed",
+            "routing/floodplain_storage_areas_m2_per_m": "storage",
+            "routing/dem_water_surface_elevation_m": "bed",
+            "routing/river_surface_elevation_m": "bed",
         }
     }
     routing.model = waterbodies.model = model
     routing.config = {
         "retention_basins": {"release_threshold_factor": 1.0},
-        "river_depth": {"parameters": {"shape_exponent": 0.5}},
+        "river_depth": {"shape_exponent": 0.5},
+        "river_width": {"default_alpha": 7.2, "beta": 0.5},
         "max_threads": 1,
         "riverbed_hydraulic_conductivity_multiplier": 0.1,
     }
@@ -58,6 +62,8 @@ def _make_reservoir_routing(existing_lake: bool) -> tuple[Routing, WaterBodies, 
         (1, 4), dtype=np.float32
     )
     grid.var.heads = np.zeros((1, 4), dtype=np.float32)
+    grid.var.layer_boundary_elevation = np.zeros((1, 4), dtype=np.float32)
+    grid.var.river_slope_m_per_m = np.full(4, 0.01, dtype=np.float32)
     grid.load2d.side_effect = lambda path: (
         np.array([30, 20, 10, 0], dtype=np.float32)
         if path == "bed"
@@ -65,7 +71,19 @@ def _make_reservoir_routing(existing_lake: bool) -> tuple[Routing, WaterBodies, 
     )
     grid.load3d.return_value = np.zeros((10, 4), dtype=np.float32)
     routing.grid = waterbodies.grid = grid
-    hydrology: Mock = Mock(routing=routing, waterbodies=waterbodies)
+    groundwater: Mock = Mock(
+        hydraulic_conductivity_m_per_day=np.zeros((1, 4), dtype=np.float32),
+        drain_conductance_m2_per_hour=np.zeros(4, dtype=np.float64),
+        drain_storage_coefficient_m2=np.ones(4, dtype=np.float64),
+    )
+    groundwater.get_river_seepage_conductance.return_value = np.zeros(
+        4, dtype=np.float64
+    )
+    groundwater.get_drain_elevation.return_value = np.zeros(4, dtype=np.float64)
+    groundwater.modflow.available_groundwater_m3 = np.zeros(4, dtype=np.float64)
+    hydrology: Mock = Mock(
+        routing=routing, waterbodies=waterbodies, groundwater=groundwater
+    )
     routing.hydrology = waterbodies.hydrology = hydrology
     model.hydrology = hydrology
     waterbodies.var = WaterBodyVariables()
@@ -135,17 +153,37 @@ def _make_reservoir_routing(existing_lake: bool) -> tuple[Routing, WaterBodies, 
         "_riverbed_hydraulic_conductivity_m_per_s",
         "_over_abstraction_daily",
         "_evaporation_in_rivers_m3",
+        "_river_seepage_conductance_m2_per_hour",
     ]:
         setattr(routing, name, np.zeros(4, dtype=np.float32))
+    routing.groundwater_drainage_m3 = np.zeros(4, dtype=np.float64)
+    routing.groundwater_drainage_m3_per_hour = np.zeros((24, 4), dtype=np.float64)
+    routing._groundwater_drainage_buffer_m3 = np.zeros(4, dtype=np.float64)
+    routing._remaining_groundwater_storage_m3 = np.zeros(4, dtype=np.float64)
     routing._inflow_list = []
     routing.inflow_idx = -1
-    routing.calculate_bankfull_width = Mock(
-        return_value=np.full(4, 10.0, dtype=np.float32)
+    routing.channels = Mock(has_simulated_bankfull_q=False)
+    routing.channels.calculate_bankfull_width.return_value = np.full(
+        4, 10.0, dtype=np.float32
     )
-    routing.calculate_bankfull_depth = Mock(
-        return_value=np.full(4, 2.0, dtype=np.float32)
+    routing.channels.calculate_bankfull_depth.return_value = np.full(
+        4, 2.0, dtype=np.float32
     )
-    routing._update_rivers_geometry = Mock()
+    routing.channels.calculate_levee_depth.return_value = np.full(
+        4, 2.0, dtype=np.float32
+    )
+    routing.channels.get_mean_flow_water_width_m.return_value = np.full(
+        4, 10.0, dtype=np.float32
+    )
+    routing._stream_width_m = np.ones(4, dtype=np.float32)
+    routing._stream_bankfull_depth_m = np.full(4, np.inf, dtype=np.float32)
+    routing._stream_floodplain_width_m = np.zeros(4, dtype=np.float32)
+    routing._stream_floodplain_conveyance = np.zeros(4, dtype=np.float32)
+    routing._assign_flood_protection_standards = Mock()
+    routing._set_retention_activation_thresholds = Mock()
+    routing.get_floodplain_manning_n = Mock(
+        return_value=np.full(4, 0.05, dtype=np.float32)
+    )
     routing.report = routing.update_return_periods = Mock()
     # This straight river keeps the same geometry; only the reservoir mask changes.
     routing.update_river_cells = Mock(
@@ -160,7 +198,17 @@ def _make_reservoir_routing(existing_lake: bool) -> tuple[Routing, WaterBodies, 
         np.ones((4, 1), dtype=bool),
         Affine.identity(),
     )
+    routing._compressed_ds = routing.river_network.idxs_ds.astype(np.int32)
     routing.set_router(initialize_storage=False)
+    # The synthetic channel stores 100 m³ per river cell and starts with its
+    # corresponding water stage, as it would when restored from a checkpoint.
+    routing.router.initialize_stage(
+        river_storage_m3=routing.var.river_storage_m3,
+        waterbody_storage_m3=waterbodies.var.storage[
+            routing._routing_waterbody_indices
+        ],
+    )
+    routing.var.water_stage_m = routing.router.get_water_stage()
     assert routing.router.n_wb == int(existing_lake)
     np.testing.assert_array_equal(
         routing._routing_waterbody_indices, [1] if existing_lake else []

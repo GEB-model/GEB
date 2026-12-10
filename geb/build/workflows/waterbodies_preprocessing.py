@@ -59,10 +59,14 @@ def load_and_enrich_waterbodies(
             "volume_total",
             "average_discharge",
             "average_area",
+            "Wshd_area",
             "geometry",
         ],
     )
     waterbodies = waterbodies[waterbodies.intersects(region_shape)].copy()
+    # HydroLAKES provides catchment area in km². GDW-only reservoirs have no
+    # HydroLAKES catchment and retain NaN when the two sources are combined.
+    waterbodies["catchment_area_m2"] = waterbodies.pop("Wshd_area") * 1e6
     if mode == "off":
         # Keep the column types even when waterbodies are disabled.
         return (
@@ -155,9 +159,11 @@ def enrich_waterbodies(
     lake_geometry: gpd.GeoSeries = waterbodies.set_index("waterbody_id").geometry
     # Reindex the geometry series directly: mapping an empty nullable-integer
     # ID series can preserve its integer dtype instead of producing geometries.
-    matched_lakes: gpd.GeoSeries = lake_geometry.reindex(
-        matched_dams["waterbody_id"]
-    ).set_axis(matched_dams.index)
+    matched_lakes: gpd.GeoSeries = gpd.GeoSeries(
+        lake_geometry.reindex(matched_dams["waterbody_id"]).array,
+        index=matched_dams.index,
+        crs=waterbodies.crs,
+    )
     dam_checks.loc[
         matched_dams.index, "point_outside_lake"
     ] = ~matched_dams.geometry.intersects(matched_lakes, align=False)

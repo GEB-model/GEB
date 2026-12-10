@@ -311,25 +311,25 @@ def process_station_data(Q_station: pd.DataFrame, station_path: Path) -> pd.Data
 
     # Resample to hourly if frequency is higher than hourly (e.g., 15 min -> 1 h).
     # If frequency is already hourly or lower (e.g., daily), keep as is.
-    assert Q_station.index.freq is not None  # ty:ignore[unresolved-attribute]
-    if Q_station.index.freq < pd.Timedelta(hours=1):  # ty:ignore[unresolved-attribute]
+    assert Q_station.index.freq is not None  # ty:ignore[missing-attribute]
+    if Q_station.index.freq < pd.Timedelta(hours=1):  # ty:ignore[missing-attribute]
         Q_station = Q_station.resample("h", label="left").mean()
         # Represent the hour by the middle of the hour (30 minutes offset)
         Q_station.index = Q_station.index + pd.Timedelta(minutes=30)
-    elif Q_station.index.freq > pd.Timedelta(  # ty:ignore[unresolved-attribute]
+    elif Q_station.index.freq > pd.Timedelta(  # ty:ignore[missing-attribute]
         hours=1
-    ) and Q_station.index.freq < pd.Timedelta(days=1):  # ty:ignore[unresolved-attribute]
+    ) and Q_station.index.freq < pd.Timedelta(days=1):  # ty:ignore[missing-attribute]
         Q_station = Q_station.resample("D", label="left").mean()
         # Offset index by 12 hours so that daily observations are in the middle of the day (12:00:00).
         Q_station.index = Q_station.index + pd.Timedelta(hours=12)
-    elif Q_station.index.freq > pd.Timedelta(days=1):  # ty:ignore[unresolved-attribute]
+    elif Q_station.index.freq > pd.Timedelta(days=1):  # ty:ignore[missing-attribute]
         raise ValueError(
             f"Time step of station {station_path} is larger than 1 day. Please ensure the time step is hourly or daily."
         )
     else:
         # If already daily with timestamps at 00:00:00, shift to the middle of the day (12:00:00)
         if (
-            Q_station.index.freq == pd.Timedelta(days=1)  # ty:ignore[unresolved-attribute]
+            Q_station.index.freq == pd.Timedelta(days=1)  # ty:ignore[missing-attribute]
             and len(Q_station.index) > 0
             and Q_station.index[0].hour == 0
         ):
@@ -338,7 +338,7 @@ def process_station_data(Q_station: pd.DataFrame, station_path: Path) -> pd.Data
     Q_station.index.name = "time"  # rename index to time
 
     # delete missing values in the dataframe
-    Q_station.dropna(inplace=True)  # drop missing time steps
+    Q_station = Q_station.dropna()  # drop missing time steps
 
     # checks
     if Q_station.shape[1] != 1:
@@ -903,7 +903,14 @@ class Observations(BuildModelBase):
 
     @build_method(depends_on=["setup_hydrography"], required=True)
     def setup_meteorological_stations_observations(self) -> None:
-        """Set up meteorological tower observations. Currently only latent heat."""
+        """Set up eddy covariance (FLUXNET) tower locations and daily latent heat flux.
+
+        Stores the towers in the region (with site name and IGBP land cover class) and
+        a long table of daily latent heat flux (gap-filled and energy-balance
+        corrected, W/m2) with its daily quality fraction. Used to evaluate
+        evapotranspiration (hydrology.evaluate_evapotranspiration) with
+        ``report._meteorological_stations``.
+        """
         # Fetch metadata to find towers in region
         stations, timeseries = self.data_catalog.fetch("fluxnet").read(geom=self.region)
 

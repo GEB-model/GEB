@@ -1,5 +1,7 @@
 """Build methods for the hydrography for GEB."""
 
+import heapq
+import logging
 import os
 import warnings
 from datetime import timedelta
@@ -17,10 +19,11 @@ import rasterio.features
 import shapely
 import xarray as xr
 from networkx.classes.digraph import DiGraph
+from numba import njit
 from pyflwdir import FlwdirRaster
-from rasterio.enums import MergeAlg
+from rasterio.enums import MergeAlg, Resampling
 from scipy import interpolate
-from scipy.ndimage import value_indices
+from scipy.ndimage import distance_transform_edt, value_indices
 from scipy.spatial import KDTree
 from shapely.geometry import LineString, shape
 
@@ -56,13 +59,30 @@ from geb.hydrology.routing.geometry import (
     FLOODPLAIN_PROFILE_DEPTHS,
     NUM_FLOODPLAIN_LEVELS,
 )
+from geb.hydrology.routing.river_surface import (
+    MINIMUM_WATER_SURFACE_SLOPE_M_PER_M,
+    RIVER_SURFACE_MAX_DISTANCE_M,
+    RIVER_SURFACE_SLOPE_FALL_M,
+    RIVER_SURFACE_SLOPE_MAX_DISTANCE_M,
+    RIVER_SURFACE_STEP_HEIGHT_M,
+    get_smoothed_river_surface,
+    get_water_surface_slope_over_fall,
+    width_profile_areas_m2,
+)
 from geb.hydrology.waterbodies import LAKE, RESERVOIR
+from geb.numba_config import NUMBA_CACHE
 from geb.workflows.raster import (
+    calculate_cell_area_m2,
     calculate_height_m,
     calculate_width_m,
     full_like,
     rasterize_like,
     snap_to_grid,
+)
+from geb.workflows.river_network import propagate_downstream
+from geb.workflows.river_profiles import (
+    estimate_river_surface_profiles,
+    line_vertex_distances_m,
 )
 
 from .base import BuildModelBase
@@ -77,7 +97,6 @@ D8_SOUTHWEST = 8
 D8_WEST = 16
 D8_RIVER_MOUTH = 0
 D8_PIT = 255
-D8_NODATA = 247
 
 
 def calculate_stream_length(
@@ -229,6 +248,390 @@ def _extract_1sec_subgrid(
     return fathomdem_sub
 
 
+# Upper bound of a floodplain profile width (m), against division by tiny lengths.
+MAX_FLOODPLAIN_WIDTH_M: float = 100_000.0
+
+
+def _downstream_of(
+    flow_raster_high_res: FlwdirRaster, is_start: npt.NDArray[np.float32]
+) -> npt.NDArray[np.bool_]:
+    """Pixels on or downstream of any start pixel.
+
+    Accumulating an indicator of the start pixels downstream gives a value > 0 exactly
+    on the flow paths that leave them.
+
+    Args:
+        flow_raster_high_res: High-resolution flow direction raster.
+        is_start: 1 at the start pixels, 0 elsewhere.
+
+    Returns:
+        True on the flow paths downstream of the start pixels (inclusive).
+    """
+    return flow_raster_high_res.accuflux(is_start, nodata=0.0) > 0
+
+
+def _flooded_area_per_outflow(
+    flow_raster_high_res: FlwdirRaster,
+    drain_high_res: npt.NDArray[np.bool_],
+    elev_3sec: npt.NDArray[np.floating],
+    elevation_1sec_subgrid: npt.NDArray[np.float32],
+    outflows_hd: npt.NDArray[np.int64],
+    subpixel_area_m2: npt.NDArray[np.float32],
+) -> npt.NDArray[np.float32]:
+    """Area below each floodplain profile depth in the land draining to each outflow pixel.
+
+    1. HAND at 3 arc-seconds above the drainage pixels gives the elevation of the
+       drainage that each 3 arc-second pixel drains to.
+    2. Each 1 arc-second subpixel gets its height above that drainage elevation.
+    3. Subpixels are assigned to the outflow pixel they drain to first (its subbasin);
+       subpixels that drain to none of the outflow pixels are skipped.
+    4. For each depth in FLOODPLAIN_PROFILE_DEPTHS, the subpixels at or below that
+       height are counted per outflow pixel and converted to area.
+
+    Args:
+        flow_raster_high_res: High-resolution (3 arc-second) flow direction raster.
+        drain_high_res: Drainage pixels on the high-resolution grid.
+        elev_3sec: Elevation of each 3 arc-second pixel (m).
+        elevation_1sec_subgrid: 1 arc-second elevation, aligned 3:1 with elev_3sec (m).
+        outflows_hd: Flat index of the outflow pixels on the high-resolution grid.
+        subpixel_area_m2: Area of one 1 arc-second subpixel for each outflow pixel (m2).
+
+    Returns:
+        Array of shape (number of depths, number of outflow pixels) with the flooded
+        area (m2).
+    """
+    hand_3sec = np.maximum(
+        flow_raster_high_res.hand(drain=drain_high_res, elevtn=elev_3sec),
+        np.float32(0.0),
+    )
+    drain_elev_1sec = np.repeat(np.repeat(elev_3sec - hand_3sec, 3, axis=0), 3, axis=1)
+    hand_1sec = np.maximum(
+        elevation_1sec_subgrid - drain_elev_1sec, np.float32(0.0)
+    ).ravel()
+
+    n_outflows: int = outflows_hd.size
+    subbasins_hd: npt.NDArray[np.uint32] = flow_raster_high_res.basins(
+        idxs=outflows_hd, ids=np.arange(1, n_outflows + 1, dtype=np.uint32)
+    )
+    subbasins_1sec = np.repeat(np.repeat(subbasins_hd, 3, axis=0), 3, axis=1).ravel()
+    valid = (subbasins_1sec > 0) & ~np.isnan(hand_1sec)
+
+    areas = np.zeros((NUM_FLOODPLAIN_LEVELS, n_outflows), dtype=np.float32)
+    for k, depth in enumerate(FLOODPLAIN_PROFILE_DEPTHS):
+        counts = np.bincount(
+            subbasins_1sec[valid & (hand_1sec <= depth)], minlength=n_outflows + 1
+        )
+        areas[k] = counts[1 : n_outflows + 1].astype(np.float32) * subpixel_area_m2
+    return areas
+
+
+# Land more than this far below a river's water surface (m) drains to a lower river and
+# is not that river's floodplain; the margin absorbs the noise of the elevation model.
+FLOODPLAIN_BELOW_RIVER_TOLERANCE_M: float = 1.0
+
+# A high-resolution pixel of a river cell is part of the river when it drains at least
+# this share of the cell's upstream area (the main stem, not side streams in the cell).
+RIVER_PIXEL_MIN_UPSTREAM_AREA_SHARE: float = 0.7
+
+
+def _downstream_segment(
+    flow_raster: FlwdirRaster,
+    outflow_pixels: npt.NDArray[np.int64],
+    outflow_segment: npt.NDArray[np.int64],
+    segment_outlet_pixels: npt.NDArray[np.int64],
+) -> npt.NDArray[np.int64]:
+    """Segment directly downstream of each river segment.
+
+    Follows the flow path from each segment's outlet (its outflow pixel with the
+    largest upstream area) to the first river outflow pixel. Because the upstream area
+    grows along the path, that pixel belongs to another segment.
+
+    Args:
+        flow_raster: High-resolution flow direction raster.
+        outflow_pixels: Outflow pixel (flat index) of each river cell.
+        outflow_segment: Segment index of each river cell.
+        segment_outlet_pixels: Outlet pixel (flat index) of each segment.
+
+    Returns:
+        Index of the downstream segment of each segment, -1 where there is none.
+    """
+    segment_at_pixel = np.full(flow_raster.size, -1, dtype=np.int64)
+    segment_at_pixel[outflow_pixels] = outflow_segment
+    target, _ = flow_raster.snap(
+        idxs=flow_raster.idxs_ds[segment_outlet_pixels],
+        mask=(segment_at_pixel >= 0).reshape(flow_raster.shape),
+    )
+    downstream = segment_at_pixel[target]
+    # a segment ending in a pit snaps to its own outlet
+    downstream[downstream == np.arange(segment_outlet_pixels.size)] = -1
+    return downstream
+
+
+def _segment_network(downstream_segment: npt.NDArray[np.int64]) -> pyflwdir.Flwdir:
+    """Flow network of the river segments.
+
+    pyflwdir needs at least two cells, so one isolated pit is added after the
+    segments; drop it from the results (index n_segments).
+
+    Args:
+        downstream_segment: Index of the downstream segment of each segment, -1 where
+            there is none.
+
+    Returns:
+        The segments as a pyflwdir network, with the extra pit at the end.
+    """
+    n_segments: int = downstream_segment.size
+    idx_ds = np.append(
+        np.where(downstream_segment >= 0, downstream_segment, np.arange(n_segments)),
+        n_segments,
+    )
+    return pyflwdir.from_dataframe(pd.DataFrame({"idx_ds": idx_ds}))
+
+
+def _upstream_segments(
+    network: pyflwdir.Flwdir,
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Each segment and all segments upstream of it, in compressed sparse row form.
+
+    Args:
+        network: The segment network (see _segment_network).
+
+    Returns:
+        Start of the list of each segment (length n_segments + 1) and the lists: the
+        segments upstream of segment s, itself included, are
+        segments[start[s]:start[s + 1]].
+    """
+    n_segments: int = network.size - 1  # without the extra pit
+    paths, _ = network.path(idxs=np.arange(n_segments))
+    # every segment on the downstream path of s has s upstream of it
+    downstream = np.concatenate(paths).astype(np.int64)
+    upstream = np.repeat(np.arange(n_segments), [p.size for p in paths])
+    order = np.argsort(downstream, kind="stable")
+    start = np.searchsorted(downstream[order], np.arange(n_segments + 1))
+    return start.astype(np.int64), upstream[order].astype(np.int64)
+
+
+@njit(inline="always", cache=NUMBA_CACHE)
+def _flooded_subpixels(
+    subpixel_elevation_m: npt.NDArray[np.float32],
+    surface_m: np.float32,
+    flood_height_m: np.float32,
+    own_height_m: np.float32,
+    depth_m: np.float32,
+) -> tuple[int, float]:
+    """Flooded subpixels of a reached pixel and their dead storage at a depth.
+
+    A subpixel is part of the water surface when both the pixel's flood height and
+    its own height are below the water level. Water below that (in depressions behind
+    the sill) is dead storage. Land below the river surface counts only the water
+    above the surface. Subpixels without terrain use the pixel's values.
+
+    Args:
+        subpixel_elevation_m: Elevation of the 9 subpixels (m); NaN where missing.
+        surface_m: Water surface of the river (m).
+        flood_height_m: Flood height of the pixel above the surface (m).
+        own_height_m: Height of the pixel's terrain above the surface (m), at most the
+            flood height.
+        depth_m: Water depth above the river surface (m).
+
+    Returns:
+        Number of subpixels in the water surface (0-9) and the sum of their dead
+        storage depths (m); (0, 0.0) when the pixel is not reached at this depth.
+    """
+    if flood_height_m > depth_m:
+        return 0, 0.0
+    n_flooded = 0
+    dead_depth_m = 0.0
+    for q in range(9):
+        own = subpixel_elevation_m[q] - surface_m
+        if np.isnan(own):
+            own = own_height_m
+            flow_height = flood_height_m
+        else:
+            flow_height = max(own, flood_height_m)
+        if flow_height <= depth_m:
+            n_flooded += 1
+        dead_depth_m += max(depth_m - max(own, np.float32(0.0)), np.float32(0.0)) - max(
+            depth_m - flow_height, np.float32(0.0)
+        )
+    return n_flooded, float(dead_depth_m)
+
+
+@njit(cache=NUMBA_CACHE)
+def _shared_flood_from_rivers(
+    terrain_m: npt.NDArray[np.float32],
+    subpixel_elevation_m: npt.NDArray[np.float32],
+    pixel_area_m2: npt.NDArray[np.floating],
+    river_pixels: npt.NDArray[np.int64],
+    river_surface_m: npt.NDArray[np.float32],
+    segment_start: npt.NDArray[np.int64],
+    drain_segment: npt.NDArray[np.int32],
+    upstream_start: npt.NDArray[np.int64],
+    upstream_segments: npt.NDArray[np.int64],
+    main_upstream_segment: npt.NDArray[np.int64],
+    n_cols: int,
+    depths_m: npt.NDArray[np.float32],
+    below_river_tolerance_m: np.float32,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Area each river segment floods at each depth, and its dead storage.
+
+    Each segment floods separately, starting from its river pixels. A pixel is
+    reached once the water rises above the highest terrain on the lowest path to it,
+    so a ridge blocks the flood until the water tops it. A pixel can be flooded by
+    several segments.
+
+    A segment only floods land that drains into it or into its tributaries, not the
+    land of the river upstream of it (that is the floodplain of the upstream segments)
+    and not land of another valley. Land that drains to no segment can be flooded by
+    all. Land far below the river surface is skipped: it drains to a lower river.
+
+    For each depth, a reached pixel adds the area of its flooded subpixels to the
+    width profile, and the water in its depressions below the sill to the dead
+    storage.
+
+    Land near a tributary mouth that both rivers flood counts for both.
+
+    Args:
+        terrain_m: Terrain elevation per pixel (flat, m); NaN where missing.
+        subpixel_elevation_m: Elevation of the 9 subpixels of each pixel (m), shape
+            (pixels, 9); NaN where missing.
+        pixel_area_m2: Area of each pixel (flat, m2).
+        river_pixels: Flat index of the river pixels, sorted by segment.
+        river_surface_m: Water surface of the river at each river pixel (m).
+        segment_start: Start of the river pixels of each segment in river_pixels
+            (length n_segments + 1).
+        drain_segment: Segment that each pixel drains into (flat), -1 for none.
+        upstream_start: Start of the upstream list of each segment (length
+            n_segments + 1), see _upstream_segments.
+        upstream_segments: Segments upstream of each segment, itself included.
+        main_upstream_segment: Main upstream segment of each segment, -1 for none
+            (pyflwdir main_upstream: largest upstream area).
+        n_cols: Number of columns of the pixel grid.
+        depths_m: Water depths above the river surface (m), increasing.
+        below_river_tolerance_m: Depth below the river surface beyond which land is
+            not flooded by that river (m).
+
+    Returns:
+        Per segment and depth, shape (segments, depths): the flooded area of the width
+        profile (m2) and the dead storage behind sills (m3).
+    """
+    n_pixels = terrain_m.size
+    n_rows = n_pixels // n_cols
+    n_segments = segment_start.size - 1
+    n_depths = depths_m.size
+    max_height_m = depths_m[n_depths - 1]
+
+    flooded_area_m2 = np.zeros((n_segments, n_depths), dtype=np.float64)
+    dead_storage_m3 = np.zeros((n_segments, n_depths), dtype=np.float64)
+    flood_height_m = np.full(n_pixels, np.inf, dtype=np.float32)
+    base_m = np.full(n_pixels, np.nan, dtype=np.float32)
+    touched = np.empty(n_pixels, dtype=np.int32)
+    # may_flood[d] == s: segment s may flood land that drains into segment d
+    may_flood = np.full(n_segments, -1, dtype=np.int64)
+
+    for segment in range(n_segments):
+        for k in range(upstream_start[segment], upstream_start[segment + 1]):
+            may_flood[upstream_segments[k]] = segment
+        stem = main_upstream_segment[segment]
+        if stem >= 0:
+            for k in range(upstream_start[stem], upstream_start[stem + 1]):
+                may_flood[upstream_segments[k]] = -2
+        n_touched = 0
+        heap = [(np.float32(0.0), np.int64(0))]
+        heap.pop()
+        for k in range(segment_start[segment], segment_start[segment + 1]):
+            i = river_pixels[k]
+            if np.isinf(flood_height_m[i]):
+                touched[n_touched] = i
+                n_touched += 1
+            flood_height_m[i] = np.float32(0.0)
+            base_m[i] = river_surface_m[k]
+            heapq.heappush(heap, (np.float32(0.0), np.int64(i)))
+
+        while len(heap) > 0:
+            height, i = heapq.heappop(heap)
+            if height > flood_height_m[i]:
+                continue  # reached at a lower height since this entry was pushed
+            surface = base_m[i]
+
+            # height of the pixel itself above the surface, for subpixels without
+            # terrain (river pixels without terrain: the flood height)
+            own_height = terrain_m[i] - surface
+            if np.isnan(own_height) or own_height > height:
+                own_height = height
+            subpixel_area_m2 = pixel_area_m2[i] / 9.0
+            for d in range(n_depths):
+                n_flooded, dead_depth_m = _flooded_subpixels(
+                    subpixel_elevation_m[i],
+                    surface,
+                    height,
+                    own_height,
+                    depths_m[d],
+                )
+                flooded_area_m2[segment, d] += subpixel_area_m2 * n_flooded
+                dead_storage_m3[segment, d] += subpixel_area_m2 * dead_depth_m
+
+            row, col = i // n_cols, i % n_cols
+            for d_row in range(-1, 2):
+                for d_col in range(-1, 2):
+                    r, c = row + d_row, col + d_col
+                    if (
+                        (d_row == 0 and d_col == 0)
+                        or r < 0
+                        or r >= n_rows
+                        or c < 0
+                        or c >= n_cols
+                    ):
+                        continue
+                    j = r * n_cols + c
+                    terrain = terrain_m[j]
+                    if np.isnan(terrain) or terrain < surface - below_river_tolerance_m:
+                        continue
+                    drains_to = drain_segment[j]
+                    if drains_to >= 0 and may_flood[drains_to] != segment:
+                        continue
+                    height_j = max(height, np.float32(terrain - surface))
+                    if height_j < flood_height_m[j] and height_j <= max_height_m:
+                        if np.isinf(flood_height_m[j]):
+                            touched[n_touched] = j
+                            n_touched += 1
+                        flood_height_m[j] = height_j
+                        base_m[j] = surface
+                        heapq.heappush(heap, (height_j, np.int64(j)))
+
+        for k in range(n_touched):
+            flood_height_m[touched[k]] = np.inf
+            base_m[touched[k]] = np.nan
+    return flooded_area_m2, dead_storage_m3
+
+
+def _side_slope_above_profile(
+    widths: npt.NDArray[np.float32],
+) -> npt.NDArray[np.float32]:
+    """Valley side slope above the deepest profile level.
+
+    The slope of the last profile interval is extended upward: z is half the increase
+    in width (one valley side) per metre of depth. Where the width does not increase
+    in the last interval, z = 0 (vertical walls above the top width).
+
+    Args:
+        widths: Profile widths (m), with the depth levels on the first axis.
+
+    Returns:
+        Side slope z (m horizontal per m vertical), one per profile.
+    """
+    depth_step = np.float32(
+        FLOODPLAIN_PROFILE_DEPTHS[-1] - FLOODPLAIN_PROFILE_DEPTHS[-2]
+    )
+    side_slope = (
+        np.maximum((widths[-1] - widths[-2]) * np.float32(0.5), np.float32(0.0))
+        / depth_step
+    )
+    return np.where(np.isfinite(side_slope), side_slope, np.float32(0.0)).astype(
+        np.float32
+    )
+
+
 def calculate_dem_floodplain_geometry(
     flow_raster_high_res: FlwdirRaster,
     elevation_high_res: xr.DataArray,
@@ -236,18 +639,22 @@ def calculate_dem_floodplain_geometry(
     upstream_area_high_res_m2: xr.DataArray,
     idxs_outflow_low_res: xr.DataArray,
     river_raster_low_res: npt.NDArray[np.int32],
+    river_water_surface_low_res: xr.DataArray,
     cell_area_low_res: xr.DataArray,
     river_length_low_res: xr.DataArray,
     ldd_scale_factor: int,
-    stream_threshold_m2: float = 1_000_000.0,
-) -> tuple[xr.DataArray, xr.DataArray]:
-    """Calculate 10-point floodplain width profile and side-slope ratio for each river reach.
+) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
+    """Floodplain width and storage profiles per river cell, from the elevation model.
 
-    Uses Height Above Nearest Drainage (HAND) (Nobre et al. 2016) calculated from a 1 arc-second DEM
-    (e.g., FathomDEM) mapped to the 3 arc-second hydrologically conditioned flow paths from MERIT Hydro.
-    The exact 3:1 integer subgrid alignment samples flooded width across 10 fixed depth levels above bankfull
-    ([0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0] meters). Flooded subpixels are mapped to river reaches
-    via subbasins and aggregated by river segment to produce uniform cross-sectional width profiles.
+    For each depth in FLOODPLAIN_PROFILE_DEPTHS (0.1 to 10 m above the water surface)
+    the profile gives the flooded top width and the storage per metre of river.
+
+    - River cells: each river segment floods from its own river pixels, over land
+      that drains to it. Ridges keep the water out until it rises above them;
+      depressions behind a sill (backswamps) fill once the water tops the sill. All
+      cells of a segment share one profile.
+    - Cells with only a small stream: Height Above Nearest Drainage (HAND; Rennó et
+      al., 2008; Nobre et al., 2011) over the land draining to the cell outflow.
 
     Args:
         flow_raster_high_res: High-resolution flow direction raster (typically 3 arc-seconds).
@@ -256,15 +663,25 @@ def calculate_dem_floodplain_geometry(
         upstream_area_high_res_m2: Upstream contributing area on high-resolution grid (m²).
         idxs_outflow_low_res: Low-resolution array mapping each model grid cell to its high-resolution outflow pixel index.
         river_raster_low_res: Low-resolution 2D array of river IDs (-1 indicates non-river cells).
+        river_water_surface_low_res: Water surface of the elevation model in the
+            river cells (m), the level the river profiles are measured from.
         cell_area_low_res: Grid cell area at model resolution (m²).
-        river_length_low_res: River reach length in model grid cell (meters).
+        river_length_low_res: River (or, for cells without a routed river, stream)
+            length in each model grid cell (meters).
         ldd_scale_factor: Coarsening scale factor from high-resolution (3 arc-seconds) to model resolution.
-        stream_threshold_m2: Minimum upstream area threshold for initiating stream channels (m²). Default is 1,000,000 m².
 
     Returns:
-        A tuple of (floodplain_side_slope_m_per_m, floodplain_profile_widths_m) where:
+        A tuple of (floodplain_side_slope_m_per_m, floodplain_profile_widths_m,
+        floodplain_storage_areas_m2_per_m) where:
             - floodplain_side_slope_m_per_m: Valley side-slope ratio z (m/m horizontal:vertical).
             - floodplain_profile_widths_m: 3D array of shape (10, y, x) containing top widths at the 10 depth levels (meters).
+            - floodplain_storage_areas_m2_per_m: 3D array of the same shape: the storage
+              cross-section (m2 per m of river) at the 10 depth levels, at least the
+              integral of the widths.
+
+    Raises:
+        ValueError: If a river cell has no water surface elevation, or if the storage
+            table is smaller than the integral of the widths.
     """
     n_levels: int = NUM_FLOODPLAIN_LEVELS
     profile_coords: dict[str, Any] = {
@@ -282,129 +699,286 @@ def calculate_dem_floodplain_geometry(
         dims=("floodplain_depth", "y", "x"),
     )
     floodplain_profile_widths_m.attrs["_FillValue"] = np.nan
+    floodplain_storage_areas_m2_per_m = floodplain_profile_widths_m.copy(deep=True)
     floodplain_side_slope_m_per_m = xr.full_like(
         river_length_low_res, fill_value=np.nan, dtype=np.float32
     )
 
     river_mask_flat = river_raster_low_res.ravel() != -1
     river_cell_indices = np.where(river_mask_flat)[0]
-    if river_cell_indices.size == 0:
+
+    # Cells with a stream but no routed river (see docstring).
+    stream_length_flat = river_length_low_res.values.ravel().astype(np.float32)
+    all_outflows_hd = idxs_outflow_low_res.values.ravel()
+    is_stream_cell = (
+        ~river_mask_flat
+        & np.isfinite(stream_length_flat)
+        & (stream_length_flat > 0)
+        & (all_outflows_hd >= 0)
+    )
+    stream_cell_indices = np.where(is_stream_cell)[0]
+
+    if river_cell_indices.size == 0 and stream_cell_indices.size == 0:
         return (
             floodplain_side_slope_m_per_m,
             floodplain_profile_widths_m,
+            floodplain_storage_areas_m2_per_m,
         )
 
     H_hd: int = int(elevation_high_res.shape[0])
     W_hd: int = int(elevation_high_res.shape[1])
     fathomdem_sub = _extract_1sec_subgrid(elevation_1sec, elevation_high_res)
-
-    river_outflows_hd = idxs_outflow_low_res.values.ravel()[river_cell_indices]
-    drain_high_res = upstream_area_high_res_m2.values >= stream_threshold_m2
-    if not np.any(drain_high_res):
-        drain_high_res = np.zeros(upstream_area_high_res_m2.shape, dtype=bool)
-        drain_high_res.ravel()[river_outflows_hd] = True
-
-    # Decompose into 3x3 blocks corresponding to 3 arc-second cells
     blocks = (
         fathomdem_sub.reshape(H_hd, 3, W_hd, 3)
         .transpose(0, 2, 1, 3)
         .reshape(H_hd, W_hd, 9)
     )
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore", category=RuntimeWarning, message="All-NaN slice"
-        )
-        min_subpixels = np.nanmin(blocks, axis=2)
-    elev_3sec = np.where(
-        np.isnan(min_subpixels), elevation_high_res.values, min_subpixels
-    )
-
-    # Compute Height Above Nearest Drainage datum across the 3 arc-second network
-    hand_3sec = np.maximum(
-        flow_raster_high_res.hand(drain=drain_high_res, elevtn=elev_3sec),
-        np.float32(0.0),
-    )
-    drain_elev_3sec = elev_3sec - hand_3sec
-
-    # Expand datum and subbasins to 1 arc-second grid (3x3 integer refinement)
-    drain_elev_1sec = np.repeat(np.repeat(drain_elev_3sec, 3, axis=0), 3, axis=1)
-    hand_1sec = np.maximum(fathomdem_sub - drain_elev_1sec, np.float32(0.0))
-
-    subbasin_ids = np.arange(1, river_cell_indices.size + 1, dtype=np.uint32)
-    subbasins_hd = flow_raster_high_res.basins(idxs=river_outflows_hd, ids=subbasin_ids)
-    subbasins_1sec = np.repeat(np.repeat(subbasins_hd, 3, axis=0), 3, axis=1)
-
-    # Convert 1 arc-second subpixel counts to reach-level floodplain areas (m²)
-    cell_area_flat = cell_area_low_res.values.ravel()[river_cell_indices].astype(
-        np.float32
-    )
-    high_res_pixel_area = cell_area_flat / np.float32(ldd_scale_factor**2)
-    subpixel_area = high_res_pixel_area / np.float32(9.0)
-
-    subbasins_flat = subbasins_1sec.ravel()
-    hand_flat = hand_1sec.ravel()
-    valid_pixel_mask = (subbasins_flat > 0) & ~np.isnan(hand_flat)
-
-    n_reaches: int = river_cell_indices.size
-    reach_profile_areas = np.zeros((n_levels, n_reaches), dtype=np.float32)
-
-    for k, d_k in enumerate(FLOODPLAIN_PROFILE_DEPTHS):
-        mask_k = valid_pixel_mask & (hand_flat <= d_k)
-        counts_k = np.bincount(subbasins_flat[mask_k], minlength=n_reaches + 1)
-        reach_profile_areas[k] = (
-            counts_k[1 : n_reaches + 1].astype(np.float32) * subpixel_area
-        )
-
-    river_raster_flat = river_raster_low_res.ravel()
-    unique_segments = np.unique(river_raster_flat[river_mask_flat])
 
     profile_widths_data = np.full(
+        (n_levels, river_raster_low_res.size), np.nan, dtype=np.float32
+    )
+    storage_areas_data = np.full(
         (n_levels, river_raster_low_res.size), np.nan, dtype=np.float32
     )
     floodplain_side_slope_m_per_m_data = np.full(
         river_raster_low_res.size, np.nan, dtype=np.float32
     )
 
-    for segment_id in unique_segments:
-        segment_mask = river_raster_flat == segment_id
-        total_seg_len = np.sum(
-            river_length_low_res.values.ravel()[segment_mask].astype(np.float32)
-        )
-        seg_reach_mask = river_raster_flat[river_cell_indices] == segment_id
+    # Model grid cell of each high-resolution pixel.
+    cell_of_pixel = np.repeat(
+        np.repeat(
+            np.arange(river_raster_low_res.size, dtype=np.int32).reshape(
+                river_raster_low_res.shape
+            ),
+            ldd_scale_factor,
+            axis=0,
+        ),
+        ldd_scale_factor,
+        axis=1,
+    ).ravel()
 
-        if total_seg_len > 0:
-            for k in range(n_levels):
-                total_seg_area_k = np.sum(reach_profile_areas[k, seg_reach_mask])
-                seg_width_k = np.clip(
-                    total_seg_area_k / total_seg_len,
-                    np.float32(0.0),
-                    np.float32(100_000.0),
-                )
-                profile_widths_data[k, segment_mask] = seg_width_k
-        else:
-            profile_widths_data[:, segment_mask] = np.float32(0.0)
-
-        # Enforce monotonicity: inundated width must not decrease with depth
-        for k in range(1, n_levels):
-            profile_widths_data[k, segment_mask] = np.maximum(
-                profile_widths_data[k, segment_mask],
-                profile_widths_data[k - 1, segment_mask],
+    if river_cell_indices.size > 0:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", category=RuntimeWarning, message="Mean of empty slice"
             )
+            terrain_m = np.nanmean(blocks, axis=2).astype(np.float32).ravel()
+        pixel_area_m2 = calculate_cell_area_m2(
+            flow_raster_high_res.transform, H_hd, W_hd
+        ).ravel()
 
-        # Valley side slope z beyond maximum profile depth:
-        # Linearly extend the slope from the final profile interval without artificial fallbacks or clipping.
-        # When width does not expand in the final interval, z = 0.0 (vertical continuation of the top width).
-        w_top: float = float(profile_widths_data[-1, segment_mask][0])
-        w_prev: float = float(profile_widths_data[-2, segment_mask][0])
-        dh: float = float(FLOODPLAIN_PROFILE_DEPTHS[-1] - FLOODPLAIN_PROFILE_DEPTHS[-2])
-        dw: float = max((w_top - w_prev) * 0.5, 0.0)
-        seg_side_slope: np.float32 = (
-            np.float32(dw / dh) if dh > 0.0 and np.isfinite(dw) else np.float32(0.0)
+        # River pixels: in a river cell, the pixels that drain most of the cell's
+        # upstream area (the upstream area at the cell's outflow pixel).
+        river_raster_flat = river_raster_low_res.ravel()
+        segment_ids, river_segment_index = np.unique(
+            river_raster_flat[river_cell_indices], return_inverse=True
+        )
+        segment_index_flat = np.full(river_raster_flat.size, -1, dtype=np.int64)
+        segment_index_flat[river_cell_indices] = river_segment_index
+        upstream_area_hd = upstream_area_high_res_m2.values.ravel()
+        cell_outflow_upstream_area = np.full(
+            river_raster_flat.size, np.nan, dtype=np.float32
+        )
+        cell_outflow_upstream_area[river_cell_indices] = upstream_area_hd[
+            all_outflows_hd[river_cell_indices]
+        ]
+        # (upstream area above that of the outflow pixel: a larger river crossing the cell)
+        pixel_cell_upstream_area = cell_outflow_upstream_area[cell_of_pixel]
+        is_river_pixel = (
+            (segment_index_flat[cell_of_pixel] != -1)
+            & (
+                upstream_area_hd
+                >= np.float32(RIVER_PIXEL_MIN_UPSTREAM_AREA_SHARE)
+                * pixel_cell_upstream_area
+            )
+            & (upstream_area_hd <= pixel_cell_upstream_area)
+        )
+        river_water_surface_flat = river_water_surface_low_res.values.ravel()
+        if np.isnan(river_water_surface_flat[river_cell_indices]).any():
+            raise ValueError("Some river cells have no water surface elevation.")
+        river_pixels = np.flatnonzero(is_river_pixel).astype(np.int64)
+        river_pixel_segment = segment_index_flat[cell_of_pixel[river_pixels]]
+        order = np.argsort(river_pixel_segment, kind="stable")
+        river_pixels = river_pixels[order]
+        segment_start = np.searchsorted(
+            river_pixel_segment[order], np.arange(segment_ids.size + 1)
+        ).astype(np.int64)
+
+        # Segment each pixel drains into: the basins of the outflow pixels of the
+        # river cells; the segments upstream of each segment; and the main upstream
+        # segment of each segment, by the upstream area at the segment's downstream
+        # end (the largest of its cells' outflow pixels).
+        if H_hd * W_hd >= np.iinfo(np.int32).max:
+            raise ValueError("Too many high-resolution pixels for int32 indices.")
+        river_outflows_hd = all_outflows_hd[river_cell_indices].astype(np.int64)
+        river_cell_basin = (
+            flow_raster_high_res.basins(
+                idxs=river_outflows_hd,
+                ids=np.arange(1, river_outflows_hd.size + 1, dtype=np.uint32),
+            )
+            .ravel()
+            .astype(np.int64)
+        )
+        drain_segment = np.where(
+            river_cell_basin > 0,
+            river_segment_index[np.maximum(river_cell_basin - 1, 0)],
+            -1,
+        ).astype(np.int32)
+        del river_cell_basin
+        river_outflow_upstream_area = upstream_area_hd[river_outflows_hd].astype(
+            np.float64
+        )
+        segment_upstream_area_m2 = np.zeros(segment_ids.size, dtype=np.float64)
+        np.maximum.at(
+            segment_upstream_area_m2, river_segment_index, river_outflow_upstream_area
+        )
+        # outlet of each segment: the outflow pixel of its cell with the largest
+        # upstream area (the first such cell on ties)
+        is_outlet = (
+            river_outflow_upstream_area == segment_upstream_area_m2[river_segment_index]
+        )
+        segment_outlet_pixels = np.full(segment_ids.size, -1, dtype=np.int64)
+        segment_outlet_pixels[river_segment_index[is_outlet][::-1]] = river_outflows_hd[
+            is_outlet
+        ][::-1]
+        segment_network = _segment_network(
+            _downstream_segment(
+                flow_raster=flow_raster_high_res,
+                outflow_pixels=river_outflows_hd,
+                outflow_segment=river_segment_index.astype(np.int64),
+                segment_outlet_pixels=segment_outlet_pixels,
+            )
+        )
+        upstream_start, upstream_segments = _upstream_segments(segment_network)
+
+        # Flooded area and dead storage per segment and depth.
+        segment_areas_m2, segment_dead_storage_m3 = _shared_flood_from_rivers(
+            terrain_m=terrain_m,
+            subpixel_elevation_m=blocks.reshape(-1, 9),
+            pixel_area_m2=pixel_area_m2,
+            river_pixels=river_pixels,
+            river_surface_m=river_water_surface_flat[
+                cell_of_pixel[river_pixels]
+            ].astype(np.float32),
+            segment_start=segment_start,
+            drain_segment=drain_segment,
+            upstream_start=upstream_start,
+            upstream_segments=upstream_segments,
+            main_upstream_segment=segment_network.main_upstream(
+                uparea=np.append(segment_upstream_area_m2, 0.0)
+            )[:-1].astype(np.int64),
+            n_cols=W_hd,
+            depths_m=np.array(FLOODPLAIN_PROFILE_DEPTHS, dtype=np.float32),
+            below_river_tolerance_m=np.float32(FLOODPLAIN_BELOW_RIVER_TOLERANCE_M),
+        )
+        del drain_segment
+        if (segment_dead_storage_m3 < -1e-6).any():
+            raise ValueError("Negative dead floodplain storage.")
+        segment_length_m = np.bincount(
+            river_segment_index,
+            weights=np.nan_to_num(stream_length_flat[river_cell_indices]),
+            minlength=segment_ids.size,
         )
 
-        floodplain_side_slope_m_per_m_data[segment_mask] = seg_side_slope
+        def to_widths(areas_m2: npt.NDArray[np.float64]) -> npt.NDArray[np.float32]:
+            """Width per depth (rows) and segment (columns): area over length.
+
+            Args:
+                areas_m2: Flooded area per segment and depth (m2).
+
+            Returns:
+                Widths (m), not decreasing with depth.
+            """
+            with np.errstate(divide="ignore", invalid="ignore"):
+                widths = np.where(
+                    segment_length_m > 0, areas_m2.T / segment_length_m, 0.0
+                )
+            widths = np.clip(widths, 0.0, MAX_FLOODPLAIN_WIDTH_M).astype(np.float32)
+            # inundated width must not decrease with depth
+            return np.maximum.accumulate(widths, axis=0)
+
+        segment_widths = to_widths(segment_areas_m2)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            segment_dead_storage_m2 = np.where(
+                segment_length_m > 0,
+                np.maximum(segment_dead_storage_m3.T, 0.0) / segment_length_m,
+                0.0,
+            )
+        segment_storage_m2_per_m = width_profile_areas_m2(
+            segment_widths.T
+        ).T + np.maximum.accumulate(segment_dead_storage_m2, axis=0).astype(np.float32)
+        profile_widths_data[:, river_cell_indices] = segment_widths[
+            :, river_segment_index
+        ]
+        storage_areas_data[:, river_cell_indices] = segment_storage_m2_per_m[
+            :, river_segment_index
+        ]
+        floodplain_side_slope_m_per_m_data[river_cell_indices] = (
+            _side_slope_above_profile(segment_widths)[river_segment_index]
+        )
+
+    # Small streams: HAND above the flow paths downstream of the outflow pixels of all
+    # cells (rivers and streams), so each stream is its own drainage line. Each stream
+    # cell gets only the land between its own outflow pixel and the next outflow pixel
+    # upstream; land that drains straight into a river cell is left to the river.
+    # Widths are per cell.
+    if stream_cell_indices.size > 0:
+        # Elevation of each 3 arc-second pixel for HAND: the lowest of its 3x3
+        # 1 arc-second subpixels (the hydrography DEM where all are missing).
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", category=RuntimeWarning, message="All-NaN slice"
+            )
+            min_subpixels = np.nanmin(blocks, axis=2)
+        elev_3sec = np.where(
+            np.isnan(min_subpixels), elevation_high_res.values, min_subpixels
+        )
+        # Area of one 1 arc-second subpixel, per model grid cell (m2).
+        subpixel_area_flat = (
+            cell_area_low_res.values.ravel().astype(np.float32)
+            / np.float32(ldd_scale_factor**2)
+            / np.float32(9.0)
+        )
+        is_cell_outflow = np.zeros(upstream_area_high_res_m2.shape, dtype=np.float32)
+        is_cell_outflow.ravel()[all_outflows_hd[river_cell_indices]] = np.float32(1.0)
+        stream_outflows_hd = all_outflows_hd[stream_cell_indices].astype(np.int64)
+        is_cell_outflow.ravel()[stream_outflows_hd] = np.float32(1.0)
+        stream_profile_areas = _flooded_area_per_outflow(
+            flow_raster_high_res=flow_raster_high_res,
+            drain_high_res=_downstream_of(flow_raster_high_res, is_cell_outflow),
+            elev_3sec=elev_3sec,
+            elevation_1sec_subgrid=fathomdem_sub,
+            outflows_hd=stream_outflows_hd,
+            subpixel_area_m2=subpixel_area_flat[stream_cell_indices],
+        )
+        stream_widths = np.clip(
+            stream_profile_areas / stream_length_flat[stream_cell_indices],
+            np.float32(0.0),
+            np.float32(MAX_FLOODPLAIN_WIDTH_M),
+        )
+        # inundated width must not decrease with depth
+        stream_widths = np.maximum.accumulate(stream_widths, axis=0)
+        profile_widths_data[:, stream_cell_indices] = stream_widths
+        storage_areas_data[:, stream_cell_indices] = width_profile_areas_m2(
+            stream_widths.T
+        ).T
+        floodplain_side_slope_m_per_m_data[stream_cell_indices] = (
+            _side_slope_above_profile(stream_widths)
+        )
 
     floodplain_profile_widths_m.data = profile_widths_data.reshape(
+        (n_levels, river_raster_low_res.shape[0], river_raster_low_res.shape[1])
+    )
+    has_profile = np.isfinite(profile_widths_data)
+    if (
+        storage_areas_data[has_profile]
+        < width_profile_areas_m2(np.nan_to_num(profile_widths_data).T).T[has_profile]
+        - np.float32(1e-3)
+    ).any():
+        raise ValueError(
+            "The floodplain storage table is smaller than the integral of the widths."
+        )
+    floodplain_storage_areas_m2_per_m.data = storage_areas_data.reshape(
         (n_levels, river_raster_low_res.shape[0], river_raster_low_res.shape[1])
     )
     floodplain_side_slope_m_per_m.data = floodplain_side_slope_m_per_m_data.reshape(
@@ -414,6 +988,7 @@ def calculate_dem_floodplain_geometry(
     return (
         floodplain_side_slope_m_per_m,
         floodplain_profile_widths_m,
+        floodplain_storage_areas_m2_per_m,
     )
 
 
@@ -654,149 +1229,152 @@ def create_river_raster_from_river_lines(
     return river_raster
 
 
-def get_SWORD_translation_IDs_and_lengths(
-    data_catalog: DataCatalog, rivers: gpd.GeoDataFrame
-) -> tuple[TwoDArrayInt64, TwoDArrayFloat64]:
-    """Get the SWORD reach IDs and lengths for each river based on the MERIT basin ID.
+# SWORD reaches are matched to the model rivers by their geometry, so the match holds for
+# any SWORD version (reach IDs change between versions):
+# - points along every SWORD river reach (type 1) at this spacing,
+SWORD_MATCH_POINT_SPACING_M: float = 100.0
+# - each matched to the nearest model river line within this distance,
+SWORD_MATCH_MAX_DISTANCE_M: float = 1000.0
+# - only if the drainage areas agree within this factor (SWORD flow accumulation and the
+#   upstream area of the model river), so a reach is not matched to a tributary passing by.
+SWORD_MATCH_DRAINAGE_AREA_FACTOR: float = 2.0
+# SWORD lakeflag of canals (0 river, 1 lake or reservoir, 2 canal, 3 tidal river).
+SWORD_LAKEFLAG_CANAL: int = 2
+# Median return period of the observed bankfull discharge per Köppen-Geiger main
+# climate group, from peak-over-threshold fits of daily discharge (Liu et al., 2026,
+# Nat. Commun. 17, 8179, doi:10.1038/s41467-026-76433-3).
+# Polar climates were not studied; they take the
+# value of cold climates. Classes as in Beck et al. (2018): 1-3 A, 4-7 B, 8-16 C,
+# 17-28 D, 29-30 E.
+BANKFULL_RETURN_PERIOD_YEARS_BY_CLIMATE: dict[str, float] = {
+    "tropical": 1.0,
+    "arid": 3.2,
+    "temperate": 1.4,
+    "cold": 2.0,
+    "polar": 2.0,
+}
+# SWORD widths come from 30 m Landsat water masks (GRWL) and are quantised in pixel
+# distances (42, 48, 54, 60, 63, 67, 84 m ...). The smallest common value, one pixel
+# diagonally (30 sqrt(2) = 42.4 m), means "narrower than about two pixels", not a
+# measured width; such widths are not used.
+SWORD_SMALLEST_MEASURED_WIDTH_M: float = 30.0 * float(np.sqrt(2.0)) + 0.1
 
-    Each river can have multiple SWORD reach IDs, so the output is a 2D array of shape (N, M)
-    where N is the number of SWORD reaches per river and M is the number of rivers.
+
+def match_sword_reaches(
+    data_catalog: DataCatalog, rivers: gpd.GeoDataFrame, logger: logging.Logger
+) -> tuple[TwoDArrayInt64, TwoDArrayFloat64, gpd.GeoDataFrame]:
+    """Match the SWORD river reaches to the model rivers by their geometry.
+
+    Points are placed every SWORD_MATCH_POINT_SPACING_M along each SWORD reach. Each
+    point goes to the nearest model river within SWORD_MATCH_MAX_DISTANCE_M whose
+    upstream area is within a factor SWORD_MATCH_DRAINAGE_AREA_FACTOR of the SWORD
+    flow accumulation. The length of a reach is shared over the rivers in proportion
+    to their points.
 
     Args:
-        data_catalog: The data catalog to use for accessing the MERIT and SWORD datasets.
-        rivers: A GeoDataFrame containing the rivers with their MERIT basin IDs as index.
+        data_catalog: The data catalog (entry "sword").
+        rivers: Model rivers (MERIT-Basins lines, index COMID, column uparea_m2).
+        logger: Logger for the share of the SWORD reach length that was matched.
 
     Returns:
-        A tuple of two 2D numpy arrays:
-        - SWORD_reach_IDs: A 2D numpy array of shape (N, M) where N is the number of SWORD reaches per river
-          and M is the number of rivers. Each element is the SWORD reach ID for that river.
-        - SWORD_reach_lengths: A 2D numpy array of shape (N, M) where N is the number of SWORD reaches per river
-            and M is the number of rivers. Each element is the length of the SWORD reach for that river.
+        - reach IDs per river, shape (N, M), -1 where none (N: most reaches of one river,
+          M: number of rivers);
+        - length of each reach within the river (m), same shape, NaN where none;
+        - the SWORD reaches of the region (index reach_id), with their attributes.
     """
-    MERIT_Basins_to_SWORD = (
-        data_catalog.fetch("merit_sword").read().sel(mb=rivers.index.tolist())
+    xmin, ymin, xmax, ymax = rivers.total_bounds
+    sword: gpd.GeoDataFrame = data_catalog.fetch("sword").read(
+        bbox=(xmin - 0.1, ymin - 0.1, xmax + 0.1, ymax + 0.1)
     )
-    assert isinstance(MERIT_Basins_to_SWORD, xr.Dataset)
+    # river reaches only (reach type 1, the last digit of the ID), no canals: canals
+    # have a small flow accumulation and would give nearby streams canal widths
+    sword = sword[
+        (sword["reach_id"] % 10 == 1) & (sword["lakeflag"] != SWORD_LAKEFLAG_CANAL)
+    ].set_index("reach_id")
+    utm = rivers.estimate_utm_crs()
+    river_lines: gpd.GeoSeries = rivers.geometry.to_crs(utm)
+    sword_lines: gpd.GeoSeries = sword.geometry.to_crs(utm)
+    river_area_km2: npt.NDArray[np.float64] = (
+        rivers["uparea_m2"].to_numpy(dtype=np.float64) / 1e6
+    )
 
-    SWORD_reach_IDs: TwoDArrayInt64 = np.full(
-        (40, len(rivers)), dtype=np.int64, fill_value=-1
-    )
-    SWORD_reach_lengths: TwoDArrayFloat64 = np.full(
-        (40, len(rivers)), dtype=np.float64, fill_value=np.nan
-    )
-    for i in range(1, 41):
-        SWORD_reach_IDs[i - 1] = np.where(
-            MERIT_Basins_to_SWORD[f"sword_{i}"] != 0,
-            MERIT_Basins_to_SWORD[f"sword_{i}"],
-            -1,
+    # matched length (m) per model river (COMID) and SWORD reach
+    matched_length_m: dict[int, dict[int, float]] = {}
+    unmatched_length_m = 0.0
+    for reach_id, reach_line in zip(
+        sword_lines.index.to_numpy(dtype=np.int64), sword_lines, strict=True
+    ):
+        n_points = max(3, int(reach_line.length // SWORD_MATCH_POINT_SPACING_M))
+        points = shapely.line_interpolate_point(
+            reach_line, np.linspace(0.0, reach_line.length, n_points)
         )
-        SWORD_reach_lengths[i - 1] = MERIT_Basins_to_SWORD[f"part_len_{i}"]
+        point_idx, river_idx = river_lines.sindex.nearest(
+            points, max_distance=SWORD_MATCH_MAX_DISTANCE_M
+        )
+        area_ratio = river_area_km2[river_idx] / max(
+            float(sword.at[reach_id, "facc"]), 1e-6
+        )
+        similar_area = (area_ratio <= SWORD_MATCH_DRAINAGE_AREA_FACTOR) & (
+            area_ratio >= 1.0 / SWORD_MATCH_DRAINAGE_AREA_FACTOR
+        )
+        # points per river; a point may be equally near to several rivers
+        points_per_river: dict[int, set[int]] = {}
+        for point, river in zip(
+            point_idx[similar_area], river_idx[similar_area], strict=True
+        ):
+            points_per_river.setdefault(int(river), set()).add(int(point))
+        n_matched_points = len(set().union(*points_per_river.values()))
+        unmatched_length_m += reach_line.length * (1.0 - n_matched_points / n_points)
+        for river, river_points in points_per_river.items():
+            comid = int(rivers.index[river])
+            matched_length_m.setdefault(comid, {})[int(reach_id)] = (
+                reach_line.length * len(river_points) / n_points
+            )
 
-    return SWORD_reach_IDs, SWORD_reach_lengths
+    # as arrays: one column per river, one row per matched reach
+    max_reaches = max((len(v) for v in matched_length_m.values()), default=1)
+    reach_ids: TwoDArrayInt64 = np.full((max_reaches, len(rivers)), -1, dtype=np.int64)
+    reach_lengths: TwoDArrayFloat64 = np.full(
+        (max_reaches, len(rivers)), np.nan, dtype=np.float64
+    )
+    for column, comid in enumerate(rivers.index):
+        reaches = matched_length_m.get(int(comid), {})
+        for row, (reach_id, length_m) in enumerate(reaches.items()):
+            reach_ids[row, column] = reach_id
+            reach_lengths[row, column] = length_m
+    total_length_m = float(sword_lines.length.sum())
+    logger.info(
+        f"SWORD reaches matched to the rivers: {len(sword)} river reaches, "
+        f"{1.0 - unmatched_length_m / max(total_length_m, 1.0):.0%} of their length "
+        "matched"
+    )
+    return reach_ids, reach_lengths, sword
 
 
 def get_SWORD_river_widths(
-    data_catalog: DataCatalog, SWORD_reach_IDs: TwoDArrayInt64
+    sword: gpd.GeoDataFrame, SWORD_reach_IDs: TwoDArrayInt64
 ) -> TwoDArrayFloat64:
-    """Get the river widths from the SWORD dataset based on the SWORD reach IDs.
+    """River width of each matched SWORD reach.
 
-    Each river can have multiple SWORD reach IDs, so the input is a 2D array of shape (N, M).
-
-    Args:
-        data_catalog: The data catalog to use for accessing the SWORD dataset.
-        SWORD_reach_IDs: A 2D numpy array of shape (N, M) where N is the number of SWORD reaches per river
-                         and M is the number of rivers. Each element is the SWORD reach ID for that river.
-
-    Returns:
-        A 2D numpy array of shape (N, M) where N is the number of SWORD reaches per river
-        and M is the number of rivers. Each element is the river width for that SWORD reach ID.
-        If a SWORD reach ID is -1, the corresponding river width will be NaN.
-    """
-    unique_SWORD_reach_ids = np.unique(SWORD_reach_IDs[SWORD_reach_IDs != -1])
-
-    SWORD = data_catalog.fetch("sword").read(
-        sql=f"""SELECT * FROM sword WHERE reach_id IN ({",".join([str(ID) for ID in unique_SWORD_reach_ids])})"""
-    )
-    assert isinstance(SWORD, pd.DataFrame)
-    SWORD = SWORD.set_index("reach_id")
-
-    assert len(SWORD) == len(unique_SWORD_reach_ids), (
-        "Some SWORD reaches were not found, possibly the SWORD and MERIT data version are not correct"
-    )
-
-    def lookup_river_width(reach_id: int) -> float:
-        """Lookup the river width in SWORD dataset for a given SWORD reach ID.
-
-        Args:
-            reach_id: The SWORD reach ID.
-
-        Returns:
-            The river width for the given SWORD reach ID. If the reach ID is -1, returns NaN.
-        """
-        if reach_id == -1:  # when no SWORD reach is found
-            return np.nan  # return NaN
-        width: np.float64 = SWORD.loc[reach_id, "width"]
-        if width <= 0.0:
-            width = np.float64(np.nan)
-
-        assert pd.isna(width) or width > 0, (
-            f"Invalid river width {width} for SWORD reach ID {reach_id}"
-        )
-
-        return width
-
-    SWORD_river_width = np.vectorize(lookup_river_width)(SWORD_reach_IDs)
-    return SWORD_river_width
-
-
-def propagate_downstream(
-    data: npt.NDArray,
-    idxs_ds: npt.NDArray[np.int64],
-    upstream_area: npt.NDArray[np.float32],
-    missing_val: Any = -1,
-    mask: npt.NDArray[np.bool_] | None = None,
-) -> npt.NDArray:
-    """Propagates values downstream along flow paths ordered from upstream to downstream.
+    NaN where there is no reach or where its width is not a measurement: at or below
+    the one-pixel floor of the Landsat water masks (SWORD_SMALLEST_MEASURED_WIDTH_M).
 
     Args:
-        data: Input 1D or 2D array containing values to propagate.
-        idxs_ds: 1D or 2D array of downstream linear indices.
-        upstream_area: 1D or 2D array of upstream areas used to order traversal.
-        missing_val: Sentinel value representing unassigned/missing data (e.g., -1 or np.nan).
-        mask: Optional boolean mask restricting propagation cells.
+        sword: SWORD reaches of the region (index reach_id, column width in m).
+        SWORD_reach_IDs: Matched reach IDs per river, shape (N, M), -1 where none.
 
     Returns:
-        npt.NDArray with values propagated downstream into missing cells.
+        Width per matched reach (m), shape (N, M).
     """
-    flat_data = data.ravel().copy()
-    flat_ds = idxs_ds.ravel()
-    flat_ua = upstream_area.ravel()
-
-    if mask is not None:
-        indices = np.where(mask.ravel())[0]
-    else:
-        indices = np.arange(flat_data.size)
-
-    if indices.size > 0:
-        sorted_indices = indices[np.argsort(flat_ua[indices])]
-        is_nan_val = isinstance(missing_val, float) and np.isnan(missing_val)
-
-        for idx in sorted_indices:
-            ds_idx = flat_ds[idx]
-            if ds_idx != -1 and ds_idx < flat_data.size:
-                if mask is not None and not mask.ravel()[ds_idx]:
-                    continue
-
-                val = flat_data[idx]
-                ds_val = flat_data[ds_idx]
-
-                val_valid = not np.isnan(val) if is_nan_val else val != missing_val
-                ds_missing = np.isnan(ds_val) if is_nan_val else ds_val == missing_val
-
-                if val_valid and ds_missing:
-                    flat_data[ds_idx] = val
-
-    return flat_data.reshape(data.shape)
+    width = (
+        sword["width"]
+        .astype(np.float64)
+        .where(sword["width"] > SWORD_SMALLEST_MEASURED_WIDTH_M)
+    )
+    widths: TwoDArrayFloat64 = np.full(SWORD_reach_IDs.shape, np.nan, dtype=np.float64)
+    has = SWORD_reach_IDs != -1
+    widths[has] = width.reindex(SWORD_reach_IDs[has]).to_numpy()
+    return widths
 
 
 def identify_waterbody_outflows(
@@ -864,6 +1442,186 @@ def identify_waterbody_outflows(
                     ] = -1
 
     return waterbody_outflow_points
+
+
+def river_cell_surface_elevation(
+    rivers: gpd.GeoDataFrame,
+    profiles: gpd.GeoDataFrame,
+    idxs_outflow: npt.NDArray[np.int64],
+    high_res_x: npt.NDArray[np.float64],
+    high_res_y: npt.NDArray[np.float64],
+    grid_shape: tuple[int, int],
+) -> npt.NDArray[np.float32]:
+    """Water-surface elevation of the routing cells of each river.
+
+    Each routing cell drains through one outflow pixel on the high-resolution river
+    path. The cell gets the river profile at that pixel: we find the river-line vertex
+    closest to the outflow pixel, take its distance along the line, and interpolate the
+    profile at that distance. Using the outflow pixel (rather than, say, the mean over
+    the cell) keeps the cells in downstream order along the profile, also where the
+    river meanders through a cell more than once. The outflow pixel normally lies on
+    the river line; where it does not (rare, where the coarse flow path leaves the
+    high-resolution path) the closest vertex is used.
+
+    Args:
+        rivers: Rivers represented in the grid, indexed by river ID, with the line
+            geometry (EPSG:4326, upstream to downstream) and ``hydrography_xy`` (the
+            (x, y) indices of the river's routing cells).
+        profiles: River surface profiles (``estimate_river_surface_profiles``).
+        idxs_outflow: Flat index of the outflow pixel of each routing cell in the
+            high-resolution grid (flattened routing grid).
+        high_res_x: x coordinates of the high-resolution grid.
+        high_res_y: y coordinates of the high-resolution grid.
+        grid_shape: Shape of the routing grid.
+
+    Returns:
+        Water-surface elevation per routing cell (m), NaN for cells without river.
+    """
+    n_cols_high_res: int = high_res_x.size
+    surface = np.full(grid_shape[0] * grid_shape[1], np.nan, dtype=np.float32)
+    point_groups = profiles.groupby("river_id")
+    for river_id, river in rivers.iterrows():
+        coords = np.asarray(river.geometry.coords)
+        vertex_distance = line_vertex_distances_m(river.geometry, is_geographic=True)
+        points = point_groups.get_group(river_id)
+        for x, y in river["hydrography_xy"]:
+            cell = int(y) * grid_shape[1] + int(x)
+            # closest line vertex to the outflow pixel (degrees, x scaled by cos(lat))
+            outflow_row, outflow_col = divmod(int(idxs_outflow[cell]), n_cols_high_res)
+            offset = np.hypot(
+                (coords[:, 0] - high_res_x[outflow_col])
+                * np.cos(np.deg2rad(high_res_y[outflow_row])),
+                coords[:, 1] - high_res_y[outflow_row],
+            )
+            surface[cell] = np.interp(
+                vertex_distance[int(np.argmin(offset))],
+                points["distance_m"].to_numpy(),
+                points["water_surface_elevation_m"].to_numpy(),
+            )
+    return surface.reshape(grid_shape)
+
+
+@njit(cache=NUMBA_CACHE)
+def raise_to_downstream(
+    elevation: npt.NDArray[np.float32],
+    idxs_ds: npt.NDArray[np.int64],
+    idxs_seq: npt.NDArray[np.int64],
+) -> npt.NDArray[np.float32]:
+    """Raise every cell that lies below its downstream cell to that cell's elevation.
+
+    The result is non-increasing downstream. Cells are visited in idxs_seq order,
+    which runs from downstream to upstream (pyflwdir), so a downstream cell is final
+    before the cells that drain into it are compared with it.
+
+    Args:
+        elevation: Elevation per cell (flat array, m).
+        idxs_ds: Flat index of the downstream cell of each cell (itself for pits).
+        idxs_seq: Cells ordered from downstream to upstream.
+
+    Returns:
+        Raised elevation (a copy).
+    """
+    raised = elevation.copy()
+    for cell in idxs_seq:
+        downstream = idxs_ds[cell]
+        if downstream != cell and raised[cell] < raised[downstream]:
+            raised[cell] = raised[downstream]
+    return raised
+
+
+# A waterbody whose water is replaced within a day does not attenuate floods more than
+# the river reach itself; it is represented as river.
+MIN_WATERBODY_RESIDENCE_TIME_DAYS: float = 1.0
+
+
+def is_flow_through_waterbody(
+    volume_total_m3: npt.NDArray[np.floating],
+    average_discharge_m3_per_s: npt.NDArray[np.floating],
+    min_residence_time_days: float = MIN_WATERBODY_RESIDENCE_TIME_DAYS,
+) -> npt.NDArray[np.bool_]:
+    """Find waterbodies whose residence time is too short to act as a lake or reservoir.
+
+    Residence time = total volume / long-term average discharge. A waterbody that is
+    flushed within a day hardly attenuates a flood wave, so it is better represented
+    as river. This applies to lakes and reservoirs alike:
+
+    - Lakes: HydroLAKES links every lake to the HydroSHEDS river network and gives it
+      the discharge of the river it touches. Gravel pits and side lakes along a large
+      river (e.g. the Maasplassen along the Meuse) then get the full river discharge
+      and a residence time of minutes to hours, whether the river really flows through
+      them or passes next to them.
+    - Reservoirs: run-of-river weirs and navigation barrages hold back less than a
+      day of flow. They only raise the water level and have no storage to operate,
+      so they are intentionally also represented as river.
+
+    Waterbodies without discharge (average_discharge 0) have an infinite (or, with
+    zero volume, undefined) residence time and are kept.
+
+    Args:
+        volume_total_m3: Total volume of each waterbody (m3).
+        average_discharge_m3_per_s: Long-term average discharge through each
+            waterbody (m3/s).
+        min_residence_time_days: Shortest residence time of a waterbody that is kept.
+
+    Returns:
+        True for waterbodies with a residence time below the minimum.
+    """
+    with np.errstate(divide="ignore", invalid="ignore"):
+        residence_time_days = volume_total_m3 / (average_discharge_m3_per_s * 86400.0)
+    return residence_time_days < min_residence_time_days
+
+
+# A cell can belong to a lake only if the lake drains its upstream area. Allow a factor
+# for the difference between the HydroLAKES catchment (HydroSHEDS 15") and the
+# upstream area of the coarse model grid.
+MAX_UPSTREAM_TO_LAKE_CATCHMENT_AREA_RATIO: float = 2.0
+
+
+def remove_waterbody_cells_outside_catchment(
+    waterbody_id: TwoDArrayInt32,
+    upstream_area_m2: TwoDArrayFloat32,
+    waterbody_ids: ArrayInt32,
+    catchment_area_m2: ArrayFloat32,
+    max_ratio: float = MAX_UPSTREAM_TO_LAKE_CATCHMENT_AREA_RATIO,
+) -> TwoDArrayInt32:
+    """Remove lake cells whose upstream area is larger than the lake can drain.
+
+    Lakes are rasterized on all grid cells they touch. A small lake next to a river
+    (e.g. a gravel pit) then takes over the river cell, and the whole river would flow
+    through the lake. A cell whose upstream area is much larger than the catchment area
+    of the lake (HydroLAKES Wshd_area) carries water that does not pass through the
+    lake, so it stays river. Lakes the river flows through have a catchment as large
+    as the river's and keep their cells.
+
+    Args:
+        waterbody_id: 2D array of waterbody IDs (-1 for no waterbody).
+        upstream_area_m2: 2D array of the upstream area of each grid cell (m2).
+        waterbody_ids: IDs of the waterbodies.
+        catchment_area_m2: Catchment area of each waterbody (m2), same order as
+            waterbody_ids.
+        max_ratio: Largest allowed ratio of cell upstream area to lake catchment area.
+
+    Returns:
+        Updated 2D array of waterbody IDs.
+    """
+    updated_waterbody_id: TwoDArrayInt32 = waterbody_id.copy()
+    is_waterbody: TwoDArrayBool = waterbody_id != -1
+    if not is_waterbody.any():
+        return updated_waterbody_id
+    order: ArrayInt64 = np.argsort(waterbody_ids)
+    positions: ArrayInt64 = np.searchsorted(
+        waterbody_ids[order], waterbody_id[is_waterbody]
+    )
+    assert (waterbody_ids[order][positions] == waterbody_id[is_waterbody]).all(), (
+        "every rasterized waterbody needs a catchment area"
+    )
+    cell_catchment_area_m2 = catchment_area_m2[order][positions]
+    outside_catchment = upstream_area_m2[is_waterbody] > (
+        max_ratio * cell_catchment_area_m2
+    )
+    flat_index = np.flatnonzero(is_waterbody.ravel())[outside_catchment]
+    updated_waterbody_id.ravel()[flat_index] = -1
+    return updated_waterbody_id
 
 
 def absorb_trapped_river_cells(
@@ -934,31 +1692,118 @@ def absorb_trapped_river_cells(
     return updated_waterbody_id
 
 
+# Longest hillslope (m), for cells with very few streams.
+MAX_HILLSLOPE_LENGTH_M: float = 1000.0
+
+
+def hillslope_length_from_streams_length(
+    streams_length_m: xr.DataArray, cell_area_m2: xr.DataArray
+) -> xr.DataArray:
+    """Hillslope length as half the mean stream spacing.
+
+    With drainage density D = stream length / area, streams lie on average 1 / D apart,
+    so the distance from a divide to the stream is 1 / (2 D). Capped at
+    MAX_HILLSLOPE_LENGTH_M.
+
+    Args:
+        streams_length_m: Stream length per grid cell (m).
+        cell_area_m2: Area of each grid cell (m2).
+
+    Returns:
+        Hillslope length per grid cell (m).
+    """
+    drainage_density = streams_length_m / cell_area_m2
+    hillslope_length = 1 / (2 * drainage_density)
+    hillslope_length = xr.where(
+        hillslope_length < MAX_HILLSLOPE_LENGTH_M,
+        hillslope_length,
+        MAX_HILLSLOPE_LENGTH_M,
+    )
+    hillslope_length.attrs["_FillValue"] = np.nan
+    return hillslope_length
+
+
 class Hydrography(BuildModelBase):
     """Contains all build methods for the hydrography for GEB."""
 
     def __init__(self) -> None:
         """Initializes the Hydrography class."""
 
+    def _grid_flow_raster(self) -> FlwdirRaster:
+        """The D8 flow directions of the model grid (``flow_raster_idxs_ds``).
+
+        Returns:
+            The flow direction raster of the model grid.
+        """
+        flow_raster_idxs_ds: xr.DataArray = self.grid["flow_raster_idxs_ds"].compute()
+        return FlwdirRaster(
+            flow_raster_idxs_ds.values.ravel(),
+            shape=flow_raster_idxs_ds.shape,
+            transform=flow_raster_idxs_ds.rio.transform(recalc=True),
+            ftype="d8",
+            latlon=True,
+        )
+
     @build_method(
         depends_on=["setup_hydrography", "setup_cell_area", "setup_elevation"],
         required=True,
     )
-    def setup_geomorphology(self) -> None:
-        """Sets up channel roughness, surface area ratio, and hillslope length."""
-        subgrid_elevation: xr.DataArray = self.subgrid["landsurface/elevation"]
-        slope_high_res: npt.NDArray[np.float64] = pyflwdir.dem.slope(
-            subgrid_elevation.values,
-            nodata=np.nan,
-            latlon=True,
-            transform=np.array(subgrid_elevation.rio.transform(recalc=True)),
-        )
+    def setup_geomorphology(self, channel_initiation_area_km2: float = 0.2) -> None:
+        """Sets up the subgrid slope, surface area ratio, and hillslope length.
 
-        surface_area_ratio_high_res = xr.DataArray(
-            np.sqrt(1 + slope_high_res**2),
+        The slope of the subgrid elevation (Horn 3x3 stencil, latitude-dependent cell
+        size in metres) is saved as ``landsurface/slope_m_per_m`` on the subgrid. The
+        grid slope is computed from elevation averaged over a whole grid cell, which
+        smooths out valley sides, so local processes such as soil thinning use this one.
+        Pixels outside the mask are nodata: a missing neighbour takes the elevation of
+        the centre pixel, so there is no artificial cliff at the region edge.
+
+        The hillslope length (``drainage/hillslope_length_m``) is half the stream
+        spacing, 1 / (2 * drainage density), of the streams that start at
+        channel_initiation_area_km2 upstream area on the original D8 grid. Streams that
+        start at 1 km2 are too sparse a network for hillslopes: channel heads mapped in the field in soil-mantled
+        terrain in Oregon and California drain about 0.0001-0.1 km2, less on steeper
+        slopes and in wetter climates (Montgomery, D. R., & Dietrich, W. E. (1988).
+        Where do channels begin? Nature, 336, 232-234, doi:10.1038/336232a0, Fig. 1).
+        The default of 0.2 km2 is a calibrated value, not a measured one: it lies above
+        the field values, and it gives drainage densities and hillslope lengths that
+        match mapped stream networks (e.g. the Meuse uplands: 1.6 km/km2 with 0.2 km2,
+        against 0.8 km/km2 and a median hillslope length of about 730 m with 1 km2).
+
+        Args:
+            channel_initiation_area_km2: Upstream area at which the channels that
+                bound the hillslopes start (km2).
+        """
+        outside: xr.DataArray = self.subgrid["mask"]
+        subgrid_elevation: xr.DataArray = self.subgrid["landsurface/elevation"]
+        # pyflwdir tests nodata with !=, which never matches NaN, so use a number
+        elevation_nodata: np.float32 = np.float32(-9999.0)
+        elevation_values: npt.NDArray[np.float32] = np.where(
+            outside.values, elevation_nodata, subgrid_elevation.values
+        ).astype(np.float32)
+        slope_values: npt.NDArray[np.float32] = pyflwdir.dem.slope(
+            elevation_values,
+            nodata=float(elevation_nodata),
+            latlon=True,
+            transform=subgrid_elevation.rio.transform(recalc=True),
+        )
+        del elevation_values
+
+        slope_high_res: xr.DataArray = xr.DataArray(
+            slope_values.astype(np.float32),
             coords=subgrid_elevation.coords,
             dims=subgrid_elevation.dims,
+        ).where(~outside, np.float32(0.0))
+        slope_high_res.attrs["_FillValue"] = np.nan
+        slope_high_res = slope_high_res.rio.write_crs(subgrid_elevation.rio.crs)
+        slope_high_res = self.set_subgrid(
+            slope_high_res, name="landsurface/slope_m_per_m"
         )
+
+        # pixels outside the mask are left out of the grid-cell mean
+        surface_area_ratio_high_res: xr.DataArray = (
+            (1 + slope_high_res**2) ** 0.5
+        ).where(~outside)
 
         surface_area_ratio: xr.DataArray = surface_area_ratio_high_res.coarsen(
             x=self.subgrid_factor,
@@ -973,16 +1818,53 @@ class Hydrography(BuildModelBase):
         )
         self.set_grid(surface_area_ratio, name="landsurface/surface_area_ratio")
 
-        drainage_density = (
-            self.grid["drainage/streams_length_m"] / self.grid["cell_area"]
+        streams_length: xr.DataArray = self._grid_streams_length(
+            self.other["drainage/original_d8_flow_directions"].compute(),
+            self.other["drainage/original_d8_upstream_area_m2"].compute(),
+            channel_initiation_area_m2=channel_initiation_area_km2 * 1e6,
         )
-
-        hillslope_length = 1 / (2 * drainage_density)
-        hillslope_length = xr.where(
-            hillslope_length < 1000, hillslope_length, 1000
-        )  # cap hill slope length at 1000 m
-        hillslope_length.attrs["_FillValue"] = np.nan
+        hillslope_length = hillslope_length_from_streams_length(
+            streams_length, self.grid["cell_area"]
+        )
         self.set_grid(hillslope_length, name="drainage/hillslope_length_m")
+
+    def _grid_streams_length(
+        self,
+        original_d8_ldd: xr.DataArray,
+        original_d8_upstream_area_m2: xr.DataArray,
+        channel_initiation_area_m2: float,
+    ) -> xr.DataArray:
+        """Total stream length in each model grid cell.
+
+        Streams are the original D8 pixels with an upstream area of at least
+        channel_initiation_area_m2. Their length is summed per grid cell, with at least
+        half a cell length per cell (every cell drains through some channel).
+
+        Args:
+            original_d8_ldd: Original high-resolution D8 flow directions.
+            original_d8_upstream_area_m2: Upstream area on the original D8 grid (m2).
+            channel_initiation_area_m2: Upstream area at which streams start (m2).
+
+        Returns:
+            Stream length per grid cell (m).
+        """
+        streams_length: xr.DataArray = (
+            calculate_stream_length(
+                original_d8_ldd,
+                original_d8_upstream_area_m2,
+                threshold_m2=channel_initiation_area_m2,
+            )
+            .coarsen(
+                x=self.ldd_scale_factor,
+                y=self.ldd_scale_factor,
+                boundary="exact",
+                coord_func="mean",
+            )
+            .sum()
+        )
+        streams_length.attrs["_FillValue"] = np.nan
+        streams_length = snap_to_grid(streams_length, self.grid["mask"])
+        return np.maximum(streams_length, np.sqrt(self.grid["cell_area"]) * 0.5)
 
     @build_method(required=False)
     def setup_mannings(self) -> None:
@@ -1146,7 +2028,7 @@ class Hydrography(BuildModelBase):
         flow_raster_original = pyflwdir.from_array(
             original_d8_ldd_data,
             ftype="d8",
-            transform=np.array(original_d8_ldd.rio.transform(recalc=True)),
+            transform=original_d8_ldd.rio.transform(recalc=True),
             latlon=True,  # hydrography is specified in latlon
             mask=original_d8_ldd_data
             != original_d8_ldd.attrs[
@@ -1168,26 +2050,6 @@ class Hydrography(BuildModelBase):
             original_d8_upstream_area_m2, name="drainage/original_d8_upstream_area_m2"
         )
 
-        original_d8_streams_length = calculate_stream_length(
-            original_d8_ldd, original_d8_upstream_area_m2, threshold_m2=1_000_000
-        )
-
-        routing_streams_length = original_d8_streams_length.coarsen(
-            x=self.ldd_scale_factor,
-            y=self.ldd_scale_factor,
-            boundary="exact",
-            coord_func="mean",
-        ).sum()
-
-        routing_streams_length.attrs["_FillValue"] = np.nan
-        routing_streams_length = snap_to_grid(routing_streams_length, self.grid["mask"])
-        routing_streams_length = np.maximum(
-            routing_streams_length,
-            np.sqrt(self.grid["cell_area"])
-            * 0.5,  # stream length should be at least half of the cell length
-        )
-        self.set_grid(routing_streams_length, name="drainage/streams_length_m")
-
         elevation_coarsened = original_d8_elevation.coarsen(
             x=self.ldd_scale_factor,
             y=self.ldd_scale_factor,
@@ -1195,13 +2057,17 @@ class Hydrography(BuildModelBase):
             coord_func="mean",
         )
 
+        # Mean and minimum of the hydrography DEM (MERIT) per grid cell. These are only
+        # used here, for the grid slope and routing/height_above_nearest_drainage_m,
+        # because those must match the flow directions derived from this DEM. They
+        # are deliberately not saved as the model elevation: landsurface/elevation_m
+        # and landsurface/elevation_min_m come from the subgrid DEM
+        # (setup_grid_elevation), so that all elevations in the model share one DEM.
         elevation = elevation_coarsened.mean()
         elevation = snap_to_grid(elevation, self.grid["mask"])
-        self.set_grid(elevation, name="landsurface/elevation_m")
 
         elevation_min = elevation_coarsened.min()
         elevation_min = snap_to_grid(elevation_min, self.grid["mask"])
-        self.set_grid(elevation_min, name="landsurface/elevation_min_m")
 
         slope = self.full_like(
             elevation_min, fill_value=np.nan, nodata=np.nan, dtype=np.float32
@@ -1210,29 +2076,14 @@ class Hydrography(BuildModelBase):
             elevation.values,
             nodata=np.nan,
             latlon=True,
-            transform=np.array(elevation.rio.transform(recalc=True)),
+            transform=elevation.rio.transform(recalc=True),
         )
         # set slope to zero on the mask boundary
         slope_data[np.isnan(slope_data) & (~self.grid["mask"].data)] = 0
         slope.data = slope_data
         self.set_grid(slope, name="landsurface/slope_m_per_m")
 
-        flow_raster_idxs_ds = self.grid["flow_raster_idxs_ds"].compute()
-        flow_raster = FlwdirRaster(
-            flow_raster_idxs_ds.values.ravel(),
-            shape=flow_raster_idxs_ds.shape,
-            transform=np.array(flow_raster_idxs_ds.rio.transform(recalc=True)),
-            ftype="d8",
-            latlon=True,
-        )
-
-        bankfull_river_elevation_m = self.full_like(
-            elevation_min, fill_value=np.nan, nodata=np.nan, dtype=np.float32
-        )
-        bankfull_river_elevation_m.data = flow_raster.dem_adjust(elevation_min.values)
-        self.set_grid(
-            bankfull_river_elevation_m, name="routing/bankfull_river_elevation_m"
-        )
+        flow_raster = self._grid_flow_raster()
 
         # flow direction
         ldd: xr.DataArray = self.full_like(
@@ -1448,7 +2299,7 @@ class Hydrography(BuildModelBase):
             elevation_min, fill_value=np.nan, nodata=np.nan, dtype=np.float32
         )
         height_above_nearest_drainage_m.values = flow_raster.hand(
-            COMID_IDs_raster != -1, elevation_min
+            (COMID_IDs_raster != -1).values, elevation_min.values
         ).astype(np.float32)
         height_above_nearest_drainage_m.values[
             height_above_nearest_drainage_m.values == -9999.0
@@ -1481,20 +2332,18 @@ class Hydrography(BuildModelBase):
         ).all()
         self.set_grid(basin_ids, name="routing/basin_ids")
 
-        SWORD_reach_IDs, SWORD_reach_lengths = get_SWORD_translation_IDs_and_lengths(
-            self.data_catalog, rivers
+        SWORD_reach_IDs, SWORD_reach_lengths, sword = match_sword_reaches(
+            self.data_catalog, rivers, self.logger
         )
 
         SWORD_river_widths: npt.NDArray[np.float64] = get_SWORD_river_widths(
-            self.data_catalog, SWORD_reach_IDs
+            sword, SWORD_reach_IDs
         )
 
         valid_SWORD_widths = ~np.isnan(SWORD_river_widths)
         valid_reach_lengths_m = np.where(valid_SWORD_widths, SWORD_reach_lengths, 0)
         total_valid_reach_length_m = np.sum(valid_reach_lengths_m, axis=0)
-        rivers_with_data = valid_SWORD_widths.any(axis=0) & (
-            total_valid_reach_length_m > 0
-        )
+        rivers_with_data = total_valid_reach_length_m > 0
 
         rivers["width"] = np.nan
         rivers.loc[rivers_with_data, "width"] = (
@@ -1535,26 +2384,290 @@ class Hydrography(BuildModelBase):
         depends_on=[
             "setup_hydrography",
             "setup_elevation",
+            "setup_grid_elevation",
+            "setup_waterbodies",
+        ],
+        required=True,
+    )
+    def setup_river_surface_profiles(
+        self,
+        dem_name: str = "fathomdem",
+        sampling_distance_m: float = 30.0,
+        window_radius_pixels: int = 1,
+    ) -> None:
+        """Sets up river water-surface profiles and the riverbed of the routing grid.
+
+        The water surface along every river is the lowest pixel of a high-resolution DEM
+        (default FathomDEM) next to the river line, made non-increasing downstream; lakes
+        stay flat. The profiles are saved as points for the flood model, and their level
+        at the outflow of each river cell as the riverbed of the routing grid
+        (``routing/dem_water_surface_elevation_m``). Cells without a river take their
+        lowest subgrid elevation. Rerun after the waterbodies.
+
+        Args:
+            dem_name: Name of the DEM in the model 'other' store.
+            sampling_distance_m: Distance between profile points (m).
+            window_radius_pixels: Half-width of the DEM window searched for the water
+                surface around each point (DEM pixels).
+
+        Raises:
+            KeyError: If the DEM is not in the model 'other' store.
+            ValueError: If a river cell gets no elevation.
+        """
+        dem_key: str = f"DEM/{dem_name}"
+        if dem_key not in self.other:
+            raise KeyError(f"DEM '{dem_name}' not found at '{dem_key}'.")
+        elevation: xr.DataArray = self.other[dem_key]
+
+        rivers: gpd.GeoDataFrame = self.geom["routing/rivers"]
+        profiles: gpd.GeoDataFrame = estimate_river_surface_profiles(
+            rivers=rivers,
+            elevation=elevation,
+            lakes=self.geom["waterbodies/waterbody_data"],
+            sampling_distance_m=sampling_distance_m,
+            window_radius_pixels=window_radius_pixels,
+        )
+        self.set_geom(profiles, name="routing/river_surface_profiles")
+
+        flow_raster = self._grid_flow_raster()
+        bed: npt.NDArray[np.float32] = flow_raster.dem_adjust(
+            self.grid["landsurface/elevation_min_m"].values
+        ).astype(np.float32)
+
+        high_res = self.other["drainage/original_d8_flow_directions"]
+        river_surface = river_cell_surface_elevation(
+            rivers=rivers[rivers["represented_in_grid"]],
+            profiles=profiles,
+            idxs_outflow=self.grid["idxs_outflow"].values.ravel().astype(np.int64),
+            high_res_x=high_res.x.values,
+            high_res_y=high_res.y.values,
+            grid_shape=bed.shape,
+        )
+        is_river: npt.NDArray[np.bool_] = self.grid["routing/river_ids"].values != -1
+        if np.isnan(river_surface[is_river]).any():
+            raise ValueError("Some river cells got no water-surface elevation.")
+        bed[is_river] = river_surface[is_river]
+
+        # Make the bed non-increasing downstream again (step 3 in the docstring). This
+        # raises mostly cells where a small stream (subgrid minimum) joins a river (DEM
+        # water surface), and rarely cells along meanders.
+        before = bed.ravel().copy()
+        flat_bed = raise_to_downstream(
+            before,
+            idxs_ds=flow_raster.idxs_ds.astype(np.int64),
+            idxs_seq=flow_raster.idxs_seq.astype(np.int64),
+        )
+        raised = flat_bed - before
+        self.logger.info(
+            f"River surface profiles: {len(profiles)} points on {len(rivers)} rivers; "
+            f"routing cells raised to their downstream cell: "
+            f"{int((raised[is_river.ravel()] > 0).sum())} river cells "
+            f"(max {float(raised[is_river.ravel()].max(initial=0.0)):.2f} m), "
+            f"{int((raised[~is_river.ravel()] > 0).sum())} other cells "
+            f"(max {float(np.nanmax(raised[~is_river.ravel()], initial=0.0)):.2f} m)"
+        )
+        bankfull_river_elevation_m = self.full_like(
+            self.grid["landsurface/elevation_min_m"],
+            fill_value=np.nan,
+            nodata=np.nan,
+            dtype=np.float32,
+        )
+        bankfull_river_elevation_m.data = flat_bed.reshape(bed.shape)
+        self.set_grid(
+            bankfull_river_elevation_m, name="routing/dem_water_surface_elevation_m"
+        )
+
+    @build_method(
+        depends_on=["setup_river_surface_profiles", "setup_waterbodies"],
+        required=True,
+    )
+    def setup_river_surface(self) -> None:
+        """Sets up one smooth water surface of the rivers for the whole model.
+
+        The DEM water surface (``routing/dem_water_surface_elevation_m``) has steps of a
+        few metres on wide rivers. This smooths it along the rivers and saves it as
+        ``routing/river_surface_elevation_m``, used by the routing, groundwater and lakes.
+        """
+        river_ids: npt.NDArray[np.int64] = self.grid["routing/river_ids"].values.ravel()
+        is_river_cell: npt.NDArray[np.bool_] = (river_ids != -1) & (
+            self.grid["waterbodies/waterbody_id"].values.ravel() == -1
+        )
+
+        flow_raster = self._grid_flow_raster()
+        idxs_ds: npt.NDArray[np.int32] = flow_raster.idxs_ds.astype(np.int32)
+        idxs_seq: npt.NDArray[np.int32] = flow_raster.idxs_seq.astype(np.int32)
+        dem_surface_m: npt.NDArray[np.float32] = (
+            self.grid["routing/dem_water_surface_elevation_m"]
+            .values.ravel()
+            .astype(np.float32)
+        )
+        river_length_m: npt.NDArray[np.float32] = np.nan_to_num(
+            self.grid["routing/river_length_m"].values.ravel()
+        ).astype(np.float32)
+        slope_m_per_m: npt.NDArray[np.float32] = get_water_surface_slope_over_fall(
+            compressed_ds=idxs_ds,
+            water_surface_m=dem_surface_m,
+            reach_length_m=river_length_m,
+            fall_m=np.float32(RIVER_SURFACE_SLOPE_FALL_M),
+            max_distance_m=np.float32(RIVER_SURFACE_SLOPE_MAX_DISTANCE_M),
+            minimum_slope_m_per_m=np.float32(MINIMUM_WATER_SURFACE_SLOPE_M_PER_M),
+        )
+        river_surface_m: npt.NDArray[np.float32] = get_smoothed_river_surface(
+            compressed_seq=idxs_seq,
+            compressed_ds=idxs_ds,
+            water_surface_m=dem_surface_m,
+            slope_m_per_m=slope_m_per_m,
+            reach_length_m=river_length_m,
+            upstream_area_m2=np.nan_to_num(
+                self.grid["routing/upstream_area_m2"].values.ravel()
+            ).astype(np.float32),
+            is_river=is_river_cell,
+            is_waterbody=self.grid["waterbodies/waterbody_id"].values.ravel() != -1,
+            step_height_m=np.float32(RIVER_SURFACE_STEP_HEIGHT_M),
+            max_distance_m=np.float32(RIVER_SURFACE_MAX_DISTANCE_M),
+            minimum_slope_m_per_m=np.float32(MINIMUM_WATER_SURFACE_SLOPE_M_PER_M),
+        )
+        # Streams that are not routed rivers keep the surface of the elevation model;
+        # where the smoothing raised the river they join above it, they are raised to
+        # it, so the surface is non-increasing downstream everywhere.
+        surface_before: npt.NDArray[np.float32] = river_surface_m.copy()
+        river_surface_m = raise_to_downstream(
+            river_surface_m,
+            idxs_ds=flow_raster.idxs_ds.astype(np.int64),
+            idxs_seq=flow_raster.idxs_seq.astype(np.int64),
+        )
+        raised_m = river_surface_m - surface_before
+        difference_m = (river_surface_m - dem_surface_m)[is_river_cell]
+        self.logger.info(
+            f"River surface: {int((raised_m > 0).sum())} cells raised to their "
+            f"downstream cell (max {float(np.nanmax(raised_m, initial=0.0)):.2f} m)"
+        )
+        self.logger.info(
+            f"River surface: smoothed minus elevation-model surface 1-99 % "
+            f"{np.percentile(difference_m, 1):.2f} to "
+            f"{np.percentile(difference_m, 99):.2f} m"
+        )
+        template: xr.DataArray = self.grid["routing/dem_water_surface_elevation_m"]
+        surface: xr.DataArray = template.copy(
+            data=river_surface_m.reshape(template.shape)
+        )
+        self.set_grid(surface, name="routing/river_surface_elevation_m")
+
+    @build_method(depends_on=["setup_hydrography"], required=True)
+    def setup_bankfull_return_period(self) -> None:
+        """Sets up the return period of the bankfull discharge of the rivers.
+
+        The return period depends on the climate (Liu et al., 2026: tropical 1.0, temperate
+        1.4, cold 2.0, arid 3.2 years), from the Köppen-Geiger map of Beck et al. (2018),
+        averaged over the upstream catchment of each river. Saved as
+        ``routing/bankfull_return_period_years``.
+        """
+        # one coarse cell of margin, so the edge cells are averaged over whole pixels
+        xmin, ymin, xmax, ymax = self.bounds
+        margin: float = 0.05
+        classes: xr.DataArray = self.data_catalog.fetch("koppen_geiger").read(
+            bounds=(xmin - margin, ymin - margin, xmax + margin, ymax + margin)
+        )
+        return_period_of_class: npt.NDArray[np.float32] = np.full(
+            31, np.nan, dtype=np.float32
+        )
+        for first, last, climate in (
+            (1, 3, "tropical"),
+            (4, 7, "arid"),
+            (8, 16, "temperate"),
+            (17, 28, "cold"),
+            (29, 30, "polar"),
+        ):
+            return_period_of_class[first : last + 1] = (
+                BANKFULL_RETURN_PERIOD_YEARS_BY_CLIMATE[climate]
+            )
+        # pixels read as no data (NaN) are class 0, like water
+        class_values: npt.NDArray[np.int64] = np.nan_to_num(
+            classes.values, nan=0.0
+        ).astype(np.int64)
+        assert bool(np.all((class_values >= 0) & (class_values <= 30))), (
+            "Köppen-Geiger classes outside 0-30: "
+            f"{np.unique(class_values[(class_values < 0) | (class_values > 30)])}"
+        )
+        # water and no-data pixels (class 0) take the class of the nearest land
+        _, (nearest_y, nearest_x) = distance_transform_edt(
+            class_values == 0, return_indices=True
+        )
+        class_values = class_values[nearest_y, nearest_x]
+        return_period_fine: xr.DataArray = classes.copy(
+            data=return_period_of_class[class_values]
+        )
+        return_period_fine = return_period_fine.rio.write_nodata(np.nan)
+        template: xr.DataArray = self.grid["routing/upstream_area_m2"]
+        return_period_cell: npt.NDArray[np.float32] = (
+            return_period_fine.rio.reproject_match(
+                template, resampling=Resampling.average
+            )
+            .values.ravel()
+            .astype(np.float32)
+        )
+
+        flow_raster = self._grid_flow_raster()
+        # area-weighted mean over the upstream catchment of every cell; open water has
+        # the class of the nearest land (above), so only cells outside the model (no
+        # cell area) and cells without a value after resampling do not count
+        cell_area_m2: npt.NDArray[np.float32] = np.nan_to_num(
+            self.grid["cell_area"].values.ravel().astype(np.float32)
+        )
+        has_class: npt.NDArray[np.bool_] = np.isfinite(return_period_cell)
+        weight: npt.NDArray[np.float32] = np.where(has_class, cell_area_m2, 0.0)
+        weighted_sum: npt.NDArray[np.float32] = flow_raster.accuflux(
+            (np.nan_to_num(return_period_cell) * weight).reshape(template.shape),
+            nodata=0.0,
+        ).ravel()
+        weight_sum: npt.NDArray[np.float32] = flow_raster.accuflux(
+            weight.reshape(template.shape), nodata=0.0
+        ).ravel()
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return_period: npt.NDArray[np.float32] = np.where(
+                weight_sum > 0, weighted_sum / weight_sum, np.nan
+            ).astype(np.float32)
+        river_ids: npt.NDArray[np.int64] = self.grid["routing/river_ids"].values.ravel()
+        assert np.isfinite(return_period[river_ids != -1]).all(), (
+            "every river cell needs a bankfull return period"
+        )
+        self.logger.info(
+            "Bankfull return period of the river cells: "
+            f"{np.nanmin(return_period[river_ids != -1]):.2f}-"
+            f"{np.nanmax(return_period[river_ids != -1]):.2f} years"
+        )
+        self.set_grid(
+            template.copy(data=return_period.reshape(template.shape)).astype(
+                np.float32
+            ),
+            name="routing/bankfull_return_period_years",
+        )
+
+    @build_method(
+        depends_on=[
+            "setup_hydrography",
+            "setup_elevation",
+            "setup_river_surface_profiles",
         ],
         required=True,
     )
     def setup_floodplains(
         self,
-        stream_threshold_m2: float = 1_000_000.0,
         dem_name: str = "fathomdem",
     ) -> None:
-        """Sets up 10-point floodplain width profile and side-slope ratio per reach using 1 arc-second DEM.
+        """Sets up the floodplain width profile and storage table of every river.
 
-        Combines the hydrologically conditioned drainage network and subbasins from MERIT Hydro with
-        subgrid elevations from a high-resolution DEM (default: FathomDEM at 1 arc-second resolution)
-        to compute Height Above Nearest Drainage (HAND) and reach-level inundated width profiles.
+        The floodplain of a river segment is the land it floods as the water rises above
+        its surface, found with a flood fill on the high-resolution DEM (default
+        FathomDEM). Small streams use the height above the nearest drainage. Saves
+        ``routing/floodplain_profile_widths_m`` and
+        ``routing/floodplain_storage_areas_m2_per_m``.
 
         Args:
-            stream_threshold_m2: Minimum upstream area threshold for initiating stream channels (m²). Default is 1,000,000 m².
-            dem_name: Name of the DEM raster in model 'other' store to use for subgrid elevations. Default is 'fathomdem'.
+            dem_name: Name of the DEM in the model 'other' store. Default is 'fathomdem'.
 
         Raises:
-            KeyError: If the specified DEM is not found in the model 'other' store.
+            KeyError: If the DEM is not in the model 'other' store.
         """
         dem_key: str = f"DEM/{dem_name}"
         if dem_key not in self.other:
@@ -1571,7 +2684,7 @@ class Hydrography(BuildModelBase):
         flow_raster_original = pyflwdir.from_array(
             original_d8_ldd_data,
             ftype="d8",
-            transform=np.array(flow_raster_original_ldd.rio.transform(recalc=True)),
+            transform=flow_raster_original_ldd.rio.transform(recalc=True),
             latlon=True,
             mask=original_d8_ldd_data != flow_raster_original_ldd.attrs["_FillValue"],
         )
@@ -1583,11 +2696,12 @@ class Hydrography(BuildModelBase):
         ]
 
         self.logger.info(
-            f"Computing basin-attributed floodplain geometry per river reach using {dem_name}"
+            f"Computing floodplain geometry per river reach using {dem_name}"
         )
         (
             floodplain_side_slope_m_per_m,
             floodplain_profile_widths_m,
+            floodplain_storage_areas_m2_per_m,
         ) = calculate_dem_floodplain_geometry(
             flow_raster_high_res=flow_raster_original,
             elevation_high_res=original_d8_elevation,
@@ -1595,10 +2709,12 @@ class Hydrography(BuildModelBase):
             upstream_area_high_res_m2=original_d8_upstream_area_m2,
             idxs_outflow_low_res=self.grid["idxs_outflow"],
             river_raster_low_res=self.grid["routing/river_ids"].values,
+            river_water_surface_low_res=self.grid[
+                "routing/dem_water_surface_elevation_m"
+            ],
             cell_area_low_res=self.grid["cell_area"],
             river_length_low_res=self.grid["routing/river_length_m"],
             ldd_scale_factor=self.ldd_scale_factor,
-            stream_threshold_m2=stream_threshold_m2,
         )
         self.set_grid(
             floodplain_side_slope_m_per_m,
@@ -1607,6 +2723,10 @@ class Hydrography(BuildModelBase):
         self.set_grid(
             floodplain_profile_widths_m,
             name="routing/floodplain_profile_widths_m",
+        )
+        self.set_grid(
+            floodplain_storage_areas_m2_per_m,
+            name="routing/floodplain_storage_areas_m2_per_m",
         )
 
     @build_method(required=True)
@@ -1795,7 +2915,10 @@ class Hydrography(BuildModelBase):
             name="coastal/low_elevation_coastal_zone_mask",
         )
 
-    @build_method(required=True, depends_on=["setup_hydrography", "setup_elevation"])
+    @build_method(
+        required=True,
+        depends_on=["setup_hydrography", "setup_elevation", "setup_grid_elevation"],
+    )
     def setup_waterbodies(
         self,
         mode: Literal["on", "off", "lakes_only", "reservoirs_only"] = "on",
@@ -1849,6 +2972,16 @@ class Hydrography(BuildModelBase):
         elif mode == "reservoirs_only":
             waterbodies = waterbodies[waterbodies["waterbody_type"] == RESERVOIR]
 
+        # Apply the same residence-time test to HydroLAKES and GDW volumes.
+        waterbodies = waterbodies.loc[
+            ~is_flow_through_waterbody(
+                volume_total_m3=waterbodies["volume_total"].to_numpy(dtype=np.float64),
+                average_discharge_m3_per_s=waterbodies["average_discharge"].to_numpy(
+                    dtype=np.float64
+                ),
+            )
+        ].copy()
+
         waterbody_id: xr.DataArray = rasterize_like(
             gdf=waterbodies[waterbodies.geometry.geom_type != "Point"],
             column="waterbody_id",
@@ -1898,17 +3031,23 @@ class Hydrography(BuildModelBase):
 
         waterbody_id_array: TwoDArrayInt32 = waterbody_id.values.copy()
         if np.any(waterbody_id_array != -1):
-            river_ids: TwoDArrayInt32 = self.grid["routing/river_ids"].values
-            flow_raster_idxs_ds: xr.DataArray = self.grid[
-                "flow_raster_idxs_ds"
-            ].compute()
-            flow_raster: FlwdirRaster = FlwdirRaster(
-                flow_raster_idxs_ds.values.ravel(),
-                shape=flow_raster_idxs_ds.shape,
-                transform=np.array(flow_raster_idxs_ds.rio.transform(recalc=True)),
-                ftype="d8",
-                latlon=True,
+            # a lake keeps only the cells whose upstream area it can drain, so a small
+            # lake next to a river does not take over the river cell
+            waterbody_id_array = remove_waterbody_cells_outside_catchment(
+                waterbody_id=waterbody_id_array,
+                upstream_area_m2=self.grid["routing/upstream_area_m2"].values,
+                waterbody_ids=waterbodies["waterbody_id"].to_numpy(dtype=np.int32),
+                catchment_area_m2=waterbodies["catchment_area_m2"].to_numpy(
+                    dtype=np.float32
+                ),
             )
+            # lakes left without cells (lakes next to a river smaller than a cell) are
+            # not represented
+            waterbodies = waterbodies[
+                waterbodies["waterbody_id"].isin(np.unique(waterbody_id_array))
+            ]
+            river_ids: TwoDArrayInt32 = self.grid["routing/river_ids"].values
+            flow_raster = self._grid_flow_raster()
             upstream_area_n_cells: TwoDArrayInt32 = self.grid[
                 "routing/upstream_area_n_cells"
             ].values
@@ -2069,9 +3208,9 @@ class Hydrography(BuildModelBase):
                 custom_reservoir_capacity_df.index != -1
             ]
 
-            waterbodies.set_index("waterbody_id", inplace=True)
+            waterbodies = waterbodies.set_index("waterbody_id")
             waterbodies.update(custom_reservoir_capacity_df)
-            waterbodies.reset_index(inplace=True)
+            waterbodies = waterbodies.reset_index()
 
         waterbodies["volume_flood"] = waterbodies["volume_total"]
 
@@ -2082,6 +3221,7 @@ class Hydrography(BuildModelBase):
             "average_discharge is required"
         )
         assert "average_area" in waterbodies.columns, "average_area is required"
+        waterbodies = waterbodies.drop(columns="catchment_area_m2")
         self.set_geom(waterbodies, name="waterbodies/waterbody_data")
 
     def setup_total_water_levels(self) -> None:
@@ -2360,7 +3500,7 @@ class Hydrography(BuildModelBase):
 
         self.set_table(inflow_df_m3_per_s, name="routing/inflow_m3_per_s")
 
-    @build_method(required=True, depends_on=["setup_hydrography"])
+    @build_method(required=True, depends_on=["setup_hydrography", "setup_waterbodies"])
     def setup_retention_basins(
         self,
         retention_basins: Path | None = None,
@@ -2461,7 +3601,7 @@ class Hydrography(BuildModelBase):
             flow_direction_raster = pyflwdir.from_array(
                 ldd.values,
                 ftype="ldd",
-                transform=np.array(ldd.rio.transform(recalc=True)),
+                transform=ldd.rio.transform(recalc=True),
                 latlon=True,
             )
             downstream_indices = flow_direction_raster.idxs_ds.reshape(ldd.shape)

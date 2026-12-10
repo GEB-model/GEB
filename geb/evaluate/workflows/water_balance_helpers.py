@@ -404,5 +404,5 @@ def _create_yearly_totals_summary_mm(
         if column_name.startswith("out_")
     ]
     summary_mm.loc[:, output_columns] = -summary_mm.loc[:, output_columns]
-    summary_mm.index = summary_mm.index.year  # ty:ignore[unresolved-attribute]
+    summary_mm.index = summary_mm.index.year  # ty:ignore[missing-attribute]
     return summary_mm

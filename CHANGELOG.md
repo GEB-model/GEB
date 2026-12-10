@@ -1,11 +1,60 @@
-# v1.0.0b38.post1
+# v1.0.0rc2
 - Repair invalid karst polygons before dissolving them in the equal-area grid, including geometry from older caches.
 - Reduce DEM memory use for regional floodplain builds by reading only the overlapping window.
 - Fail immediately on HTTP 401/403 downloads and allow cached FathomDEM archives without a download token.
 - Propagate failed automatic migrations and reject input versions newer than the running code, preventing silent version-marker downgrades.
 - Add GDW reservoirs. All HydroLAKES controlled lakes are modelled as reservoirs, and natural lakes are converted to reservoirs when an intersecting GDW Dam or Lake Control Dam has a matching or missing HydroLAKES ID.
 - Activate reservoirs from their GDW construction year; before then, their cells route water as rivers.
+
+# v1.0.0rc1
+- Land surface: Macropores hold the water that enters them; it soaks into the soil through their walls and drains down to the layers where they end. Run-on from upper hillslope zones can reinfiltrate lower down. Faster crusting, snow cover, snowfall fraction and interception.
+- Subsurface: New weathered-rock layer below the soil, from GLHYMPS (new build step `setup_weathered_rock`). Karst has an epikarst store, and conduit water reaches the streams after a travel time that depends on the distance to the spring. Groundwater drains over the hillslope length of the elevation model, which shortens as the water table rises.
+- Routing: Smoothed river surface (new build step `setup_river_surface`), river widths from SWORD v17b, and a bankfull return period that depends on the climate (new build step `setup_bankfull_return_period`). Channel roughness from Bjerklie et al. (2003) with a meander factor. Floodplains are shared between the river segments that flood them, with storage in depressions; floodplain roughness from land cover.
+- Reporting: `_bankfull_depths` reports the bankfull discharge (`bankfull_daily_m3_per_s`) instead of the 2-year flood.
+- Configuration: Removed `hydrology.landsurface.regolith_vertical_conductivity_divisor`, `hydrology.karst.vertical_conductivity_multiplier`, `hydrology.karst.drainage_response_time_days`, `hydrology.karst.release_time_days` and `hydrology.routing.river_depth.use_observed_width_as_bankfull`; added `hydrology.karst.conduit_spacing_m` and `hydrology.karst.epikarst_release_time_days`.
+- Floods: The default flood model is a 30 m grid with a 1 m subgrid.
+- Build: New downloads: SWORD v17b and the Köppen-Geiger map. Run `geb update-version` to see which build steps to rerun, then rerun the spinup.
+- Evaluation: Updated the flood extent validation plot (colour-blind safe colours, legend with scores, scale bar and north arrow, PNG and PDF output).
+- Build: `setup_forcing` no longer retries ERA5-Land chunks that do not exist on Destination Earth (chunks that are entirely sea are not stored, and are read as missing values). Each such chunk was retried five times with waits adding up to 75 seconds, which made the forcing download of regions with open sea in their bounding box take hours instead of minutes. The downloaded data are unchanged.
+- Documentation: Migrated from MkDocs to [Zensical](https://zensical.org) (`uv run zensical serve`). BibTeX citations are rendered with pybtex and citeproc-py, so pandoc is no longer needed. Removed the unused MkDocs plugins from the `dev` dependencies, and added IPython as a direct dependency (hydromt-sfincs imports it without declaring it).
+- Land surface: Field capacity is the water content at which drainage has become negligible (a flux of 0.01 cm/day; Twarakavi et al., 2009), computed with the conductivity curve of the soil water solver; it was the water content at 10 kPa on a van Genuchten curve. The wilting point follows the Brooks-Corey retention curve of the solver. Interflow and the saturated area use the specific yield of the soil (the pore space that drains to a water table at its base), instead of the pore space above field capacity. Plant-available water is about half as large in loamy soils, so crops are stressed and irrigated earlier. Rerun spinup and simulation.
+
+- Land surface: Soil evaporation slows as a dry layer forms at the surface (Swenson and Lawrence, 2014), in place of the FAO-56 falling-rate coefficient. The grass reference evapotranspiration includes the FAO-56 soil heat flux. Forest transpiration only counts the leaf area above the leafless winter plant area, and plants on karst take water from the epikarst. Shrinkage cracks in clay close as the soil wets. The pedotransfer functions of the topsoil use the porosity at the subsoil bulk density, as loose tillage structure is already carried by the macropores.
+- Land surface: Field drains on flat cropland (up to 8 % slope) with mostly poorly drained soil, from HWSD v2 (new build step `setup_poorly_drained_soil`). Macropores empty into the drains when the soil around them is wet. On flat land, perched water also flows sideways to the streams.
+- Forcing: MSWEP precipitation is corrected for wind-induced gauge undercatch (Kochendorfer et al., 2017).
+- Water demand: Domestic users return their withdrawal minus a consumptive share to the rivers, and river intake is limited by the daily river flow.
+- Groundwater: Riverbed seepage passes the riverbed and the aquifer in series.
+- Evaluation: Daily discharge is compared over whole UTC model days.
+- Data catalogue: Corrected DOIs, URLs and licences of several datasets. `size`, `license` and `fetch` of the data catalogue commands handle multi-file datasets, duplicates and region-specific entries.
+- Build: Run `geb update-version` and the new build step `setup_poorly_drained_soil`, then rerun the spinup.
+
+# v1.0.0b39
+- Configuration (breaking, update custom `model.yml` files): Run settings sit at the top level, `agent_settings` is now `agents`, and the former `parameters` section is split over `hydrology` and `agents`. Unknown keys are rejected. The region moved to a separate `region.yml`. `geb run --with section.key=value` changes a setting for one run.
+- Land surface: More physical soil (stones, a weathered-rock layer below 2 m, thinner soil on steep slopes), infiltration (crusting, macropores, frozen soil), saturated area and interflow, FAO-56 dual crop coefficient evapotranspiration, improved snow, and up to three elevation zones per cell. The kernel runs considerably faster.
+- Land surface: Interflow and the saturated area follow from one hillslope store (Sloan and Moore, 1984). Macropore infiltration follows clay content, bulk density and land use (Jarvis et al., 2013), replacing `macropore_infiltration_capacity_mm_per_h` (remove it from custom `model.yml` files). The bulk density of the forest topsoil follows its organic matter (Adams, 1973).
+- Groundwater: Groundwater drains to the river every routing hour, replacing the MODFLOW river drain. Conductivity decreases with depth, and heads are reported at observation wells.
+- Routing: Floodplains and levees (FLOPROS standards), roughness that follows slope and hydraulic radius, and a riverbed from FathomDEM river surface profiles shared with SFINCS. Several water-balance fixes.
+- Build: New methods `setup_grid_elevation`, `setup_river_surface_profiles` and `setup_elevation_zones`; run `geb update-version` to see which methods to rerun.
+- Evaluation: The dashboard shows evapotranspiration at FLUXNET towers.
+- Agents: Fixed industry and livestock water use, which happened on only one day per year. Farmer irrigation now follows depletion of available water, with yearly limits per water source.
+
+# v1.0.0b38
+- Fixed a build failure in `setup_coastal_water_levels` for small coastal models without any GTSM station inside their bounds: the nearest offshore stations are now used, with a warning in the log.
+- Fixed a build failure in `setup_region` (shape mismatch between MERIT Hydro flow direction and elevation) for some regions: merged MERIT Hydro tiles now get exact 3-arcsecond grid coordinates, so all MERIT Hydro variables are clipped to the same pixels.
+- Fixed spinup failing with "divide by zero encountered in log" in the crop market's price model when a crop has years without production: those years are now left out of the price regression instead of setting production to 1. With the dynamic market enabled, a crop that is grown but has no estimated price model now raises a clear error.
+- `geb init` no longer creates an `update.yml`, and the example `update.yml` is removed (it was getting out of date). `geb update` still works with an `update.yml` you write yourself, or with `-b build.yml::<method>`.
+- Crop prices: a crop without FAOSTAT prices in a country now gets the median price per year over all countries in its trade region (previously only countries inside the model region were considered). If no country in the trade region has prices for a crop that farmers grow, the build stops with a clear error. Countries that are not in the trade-region dataset now also raise a clear error, instead of using the prices of a "similar" country.
+- Crop prices: the model crop "oil palm" now uses the FAOSTAT farm-gate price of "oil palm fruit" instead of the price of processed "palm oil", matching the oil palm yields (fresh fruit). Rebuild crop prices (`setup_crop_prices`) to update existing models.
+- Updated hydromt-sfincs from 2.0.0rc3 to the official 2.0.0 release
+- At the start of every run or spinup (also when continuing from a checkpoint), the GEB version is written to `geb_version.txt` in the run's output folder, and, when GEB runs from a git checkout, the commit of the GEB source to `git_commit.txt`. The discharge evaluation dashboard shows both.
+- Models can now be built and run for regions without cultivated land or buildings (e.g. small dryland, desert or mountain basins). Such models get zero farmers and/or zero households instead of failing during the build.
+- Fixed `geb evaluate` failing with "ufunc 'isfinite' not supported" for models without any discharge stations.
+- Fixed a build failure in `setup_crop_prices` ("zip() argument 2 is longer than argument 1") for regions without any crop price data; general inflation rates are now used for those regions.
+- Removed use of `inplace=True` in pandas methods where it is deprecated as of pandas 3.1 (`rename`, `drop`, `set_index`, `reset_index`, `dropna`, `Series.fillna`), which caused deprecation warnings during model building.
+- Fixed a build failure in `setup_region` ("cannot align objects ... along y") for some regions, caused by tiny floating-point differences between the coordinates of the MERIT Hydro elevation and flow direction data.
+- Fixed GeoDataFrame type preservation when assigning SFINCS discharge-point names.
 - Added option to start SFINCS simulations with rivers filled using the stored burned-channel depth, improving the initial water levels.
+- Added `cmip6_model` option to `setup_forcing` (default `gfdl_esm4`) and made it consistently available through the forcing build methods. CMIP6 cache files are now stored per model (`cmip6_combined_deltas_{model}.zarr`); previously cached CMIP6 files are no longer used and can be deleted.
 
 # v1.0.0b37
 - Estimate river channel geometry directly using the local inertial solver rather than relying on empirical power laws.

@@ -24,8 +24,31 @@
 import numpy as np
 from numba import njit
 
+from geb.numba_config import NUMBA_CACHE
 
-@njit(cache=True, inline="always")
+# Beer's law extinction for vertical rain through randomly placed leaves with a
+# spherical leaf angle distribution (Campbell & Norman, 1998, ch. 15).
+RAIN_CANOPY_EXTINCTION_COEFFICIENT: np.float32 = np.float32(0.5)
+
+
+@njit(cache=NUMBA_CACHE, inline="always")
+def get_rain_canopy_cover_fraction(leaf_area_index: np.float32) -> np.float32:
+    """Fraction of vertically falling rain that hits the canopy, 1 - exp(-0.5 LAI).
+
+    Equals 1 - p, with p the free throughfall fraction (Gash et al., 1995).
+
+    Args:
+        leaf_area_index: Leaf area index (m2 leaf per m2 ground).
+
+    Returns:
+        Canopy cover fraction (-), 0 without leaves.
+    """
+    return np.float32(1.0) - np.exp(
+        -RAIN_CANOPY_EXTINCTION_COEFFICIENT * max(leaf_area_index, np.float32(0.0))
+    )
+
+
+@njit(cache=NUMBA_CACHE, inline="always")
 def interception(
     rainfall_m: np.float32,
     storage_m: np.float32,
@@ -37,21 +60,31 @@ def interception(
 ) -> tuple[np.float32, np.float32, np.float32, np.float32, np.float32]:
     """Calculate interception storage, throughfall, and evaporation.
 
-    Interception capture follows the storage-based formulation from Aston (1978)
-    and Merriam (1960) as documented in the LISFLOOD model (van der Knijff & de Roo, 2008,
-    Section 2, Eq. 2-6 to 2-8). See: https://publications.jrc.ec.europa.eu/repository/handle/JRC44410
+    One canopy cover c = 1 - exp(-0.5 LAI) sets both capture and evaporation, with
+    free throughfall p = 1 - c (Gash et al., 1995).
 
-    Evaporation from intercepted water is calculated following CWatM:
-        E_int = min(storage, E_pot_int * (storage / S_max)**(2/3))
+    Capture: Aston (1979, eq. 7) with k = 1 - p = c, from the storage C0 at the start
+    of the step (exact, independent of the time step):
+        captured = (S_max - C0) * (1 - exp(-c * P / S_max))
+
+    Evaporation (CWatM), only from the covered part (Gash et al., 1995):
+        E_int = min(storage, c * E_pot_int * (storage / S_max)**(2/3))
+
+    Notes:
+        LISFLOOD's k = 0.046 LAI (Aston, 1979, Fig. 5) is not used: it was fitted
+        on saplings under a 22-98 mm/h rain simulator, with splash-off counted as
+        throughfall, and gives far too little capture for a stand in natural rain.
 
     Args:
         rainfall_m: Precipitation (rain) depth in the time step (m).
         storage_m: Current interception storage before time step (m).
         capacity_m: Maximum canopy interception storage capacity (S_max) (m).
-        potential_interception_evaporation_m: Potential evaporation from wet canopy (m).
+        potential_interception_evaporation_m: Potential evaporation from a wet
+            canopy, per unit area of canopy (m).
         potential_transpiration_m: Potential transpiration (m).
         potential_direct_evaporation_m: Potential direct evaporation (soil/water) (m).
-        leaf_area_index: Average Leaf Area Index (LAI) (m2 m-2).
+        leaf_area_index: Leaf Area Index (LAI) of the cell, which sets the canopy
+            cover fraction (m2 leaf per m2 ground).
 
     Returns:
         new_storage: Updated interception storage after evaporation (m).
@@ -60,8 +93,10 @@ def interception(
         potential_transpiration_m: Updated potential transpiration (m).
         potential_direct_evaporation_m: Updated potential direct evaporation (m).
     """
-    # If no canopy capacity or no vegetated surface, all rainfall and storage pass through
-    if capacity_m <= np.float32(0.0) or leaf_area_index <= np.float32(0.1):
+    # Without canopy (no capacity) all rainfall and storage pass through. The
+    # capacity goes to zero with the leaf area (get_interception_capacity,
+    # get_forest_interception_capacity).
+    if capacity_m <= np.float32(0.0):
         throughfall: np.float32 = rainfall_m + storage_m
         return (
             np.float32(0.0),
@@ -75,27 +110,22 @@ def interception(
     excess_storage: np.float32 = max(np.float32(0.0), storage_m - capacity_m)
     current_storage: np.float32 = storage_m - excess_storage
 
-    if rainfall_m > np.float32(0.0):
-        k: np.float32 = np.float32(0.046) * leaf_area_index
-        int_captured: np.float32 = capacity_m * (
-            np.float32(1.0) - np.exp(-k * rainfall_m / capacity_m)
-        )
-        # Cannot intercept more water than fell as rain
-        int_captured = min(rainfall_m, int_captured)
-        # Int can never exceed remaining capacity: S_max - Int_cum
-        available_capacity: np.float32 = max(
-            np.float32(0.0), capacity_m - current_storage
-        )
-        int_captured = min(int_captured, available_capacity)
-    else:
-        int_captured = np.float32(0.0)
+    canopy_cover_fraction: np.float32 = get_rain_canopy_cover_fraction(leaf_area_index)
+    # Aston (1979, eq. 7) from the current storage; expm1 and min guard float32
+    # rounding.
+    int_captured: np.float32 = min(
+        rainfall_m,
+        (capacity_m - current_storage)
+        * -np.expm1(-canopy_cover_fraction * rainfall_m / capacity_m),
+    )
 
     throughfall = rainfall_m - int_captured + excess_storage
     new_storage: np.float32 = current_storage + int_captured
 
     evaporation: np.float32 = min(
         new_storage,
-        potential_interception_evaporation_m
+        canopy_cover_fraction
+        * potential_interception_evaporation_m
         * (new_storage / capacity_m) ** np.float32(2.0 / 3.0),
     )
     new_storage -= evaporation

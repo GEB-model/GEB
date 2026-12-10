@@ -11,12 +11,15 @@ import numpy as np
 import numpy.typing as npt
 from numba import carray, farray, njit, typeof, types
 from numba.core import cgutils, errors, typing as numba_typing
+from numba.core.base import BaseContext
 from numba.extending import intrinsic
+
+from geb.numba_config import NUMBA_CACHE
 
 
 @intrinsic
 def _stack_empty_alloc(
-    typingctx: numba_typing.Context, shape: int | tuple[int, ...], dtype: npt.DTypeLike
+    typingctx: numba_typing.Context, shape: types.Type, dtype: Any
 ) -> tuple[types.CPointer, Any]:
     """Intrinsic that emits a stack allocation of the given total element count.
 
@@ -38,27 +41,25 @@ def _stack_empty_alloc(
     size = 1
     if isinstance(shape, types.scalars.IntegerLiteral):
         size = shape.literal_value
-        sig = types.CPointer(dtype.dtype)(types.int64, dtype)  # ty:ignore[unresolved-attribute]
+        sig = types.CPointer(dtype.dtype)(types.int64, dtype)
     elif isinstance(shape, (types.containers.Tuple, types.containers.UniTuple)):
         for i in range(len(shape)):
             size *= shape[i].literal_value
-        sig = types.CPointer(dtype.dtype)(typeof(shape).instance_type, dtype)  # ty:ignore[unresolved-attribute]
+        sig = types.CPointer(dtype.dtype)(typeof(shape).instance_type, dtype)
     else:
         raise errors.TypingError(
             "shape must be an IntegerLiteral or a tuple of IntegerLiterals"
         )
 
-    def impl(
-        context: numba_typing.Context, builder: Any, signature: Any, args: Any
-    ) -> Any:
-        ty = context.get_value_type(dtype.dtype)  # ty:ignore[unresolved-attribute]
+    def impl(context: BaseContext, builder: Any, signature: Any, args: Any) -> Any:
+        ty = context.get_value_type(dtype.dtype)
         ptr = cgutils.alloca_once(builder, ty, size=size)
         return ptr
 
     return sig, impl
 
 
-@njit(inline="always")
+@njit(inline="always", cache=NUMBA_CACHE)
 def stack_empty(
     shape: int | tuple[int, ...], dtype: npt.DTypeLike, order: Literal["C", "F"] = "C"
 ) -> np.ndarray:

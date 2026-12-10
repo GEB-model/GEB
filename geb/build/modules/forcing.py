@@ -17,8 +17,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import xarray as xr
-import xclim.indices as xci
-import xclim.indices.stats as xcistats
+import xclim.compute as xci
+import xclim.compute.stats as xcistats
 from dateutil.relativedelta import relativedelta
 from matplotlib import colormaps as mcolormaps
 from matplotlib.colors import ListedColormap
@@ -26,13 +26,16 @@ from numba import njit, prange
 from zarr.abc.codec import ArrayArrayCodec
 from zarr.codecs import CastValue, ScaleOffset
 
+from geb import TILE_REQUEST_HEADERS
 from geb.build.data_catalog.base import Adapter
 from geb.build.data_catalog.ecmwf import ECMWFForecasts
 from geb.build.methods import build_method
 from geb.forcing import generate_bilinear_interpolation_weights
 from geb.hydrology.landsurface.potential_evapotranspiration import (
+    get_hourly_weather,
     get_reference_evapotranspiration,
 )
+from geb.numba_config import NUMBA_CACHE
 from geb.workflows.raster import (
     clip_with_grid,
     create_temp_zarr,
@@ -188,8 +191,8 @@ def plot_normal_forcing(
         transform=ccrs.PlateCarree(),
     )
     plt.colorbar(im, ax=ax, label=da.attrs.get("units", ""))
-    ax.coastlines()  # ty:ignore[unresolved-attribute]
-    ax.add_feature(cfeature.BORDERS, linestyle=":")  # ty:ignore[unresolved-attribute]
+    ax.coastlines()  # ty:ignore[missing-attribute]
+    ax.add_feature(cfeature.BORDERS, linestyle=":")  # ty:ignore[missing-attribute]
 
     # Add region shapefile boundary
     geom_mask.boundary.plot(
@@ -447,7 +450,7 @@ def create_gif_climate_data_over_time(
             da_plot = da_plot.cumsum(dim="time")  # convert to accumulated precipitation
             ylabel = "mm"  # set y-axis label
             name += "_accumulated"
-            viridis = cm.get_cmap("viridis")  # ty:ignore[unresolved-attribute]
+            viridis = cm.get_cmap("viridis")  # ty:ignore[missing-attribute]
             viridis_colors = viridis(
                 np.linspace(0, 1, 25)
             )  # The more colors, the smoother the gradient but more movement in cbar during animation
@@ -540,7 +543,8 @@ def create_gif_climate_data_over_time(
                 ctx.add_basemap(
                     ax,
                     crs="EPSG:4326",
-                    source=ctx.providers.OpenStreetMap.Mapnik,  # ty:ignore[unresolved-attribute]
+                    source=ctx.providers.OpenStreetMap.Mapnik,  # ty:ignore[missing-attribute]
+                    headers=TILE_REQUEST_HEADERS,
                     zorder=0,
                 )
 
@@ -838,7 +842,10 @@ class Forcing(BuildModelBase):
         return da
 
     def setup_deltas_CMIP6(
-        self, representative_forcing_year: int, ssp_rcp: int
+        self,
+        representative_forcing_year: int,
+        ssp_rcp: int,
+        cmip6_model: str,
     ) -> xr.DataArray:
         """Sets up the CMIP6 deltas for GEB.
 
@@ -847,6 +854,7 @@ class Forcing(BuildModelBase):
         Args:
             representative_forcing_year: The representative year for which to fetch the CMIP6 deltas. This is typically a year in the future (e.g., 2050) for which climate projections are available.
             ssp_rcp: The SSP scenario to use (e.g., 245 for SSP2-4.5).
+            cmip6_model: The specific CMIP6 model to use for fetching the deltas.
 
         Returns:
             The CMIP6 deltas as an xarray DataArray, which can be used to adjust the forcing data.
@@ -858,6 +866,7 @@ class Forcing(BuildModelBase):
             end_year=self.end_date.year,
             representative_forcing_year=representative_forcing_year,
             ssp_rcp=ssp_rcp,
+            cmip6_model=cmip6_model,
         ).read()
 
         return cmip6_deltas
@@ -868,6 +877,7 @@ class Forcing(BuildModelBase):
         variable_delta_name: str,
         operation: Literal["add", "multiply"],
         representative_forcing_year: int,
+        cmip6_model: str,
         ssp_rcp: int | None = None,
     ) -> xr.DataArray:
         """Applies CMIP6 deltas to a forcing variable DataArray.
@@ -877,6 +887,7 @@ class Forcing(BuildModelBase):
             variable_delta_name: The name of the variable delta in CMIP6 deltas (e.g. 'precipitation_delta' or 'near_surface_air_temperature_delta').
             operation: The operation to apply ('multiply' for precipitation, 'add' for temperatures).
             representative_forcing_year: The representative year for which to fetch the CMIP6 deltas.
+            cmip6_model: The CMIP6 model to retrieve data from (e.g., "gfdl_esm4").
             ssp_rcp: The SSP scenario to use (e.g., 245 for SSP2-4.5).
         Returns:
             The delta-adjusted xarray DataArray.
@@ -889,7 +900,9 @@ class Forcing(BuildModelBase):
 
         all_nans: int = da.isnull().sum().compute().item()
         cmip6_deltas: xr.DataArray = self.setup_deltas_CMIP6(
-            representative_forcing_year=representative_forcing_year, ssp_rcp=ssp_rcp
+            representative_forcing_year=representative_forcing_year,
+            ssp_rcp=ssp_rcp,
+            cmip6_model=cmip6_model,
         )
         delta: xr.DataArray = cmip6_deltas.sel(variable=variable_delta_name)
         target_grid: xr.DataArray = da.isel(time=0, drop=True)
@@ -917,6 +930,7 @@ class Forcing(BuildModelBase):
         self,
         da: xr.DataArray,
         source: str,
+        cmip6_model: str | None = None,
         name: str = "climate/pr_kg_per_m2_per_s",
         ssp_rcp: int | None = None,
         representative_forcing_year: int | None = None,
@@ -930,18 +944,27 @@ class Forcing(BuildModelBase):
         Args:
             da: The xarray DataArray containing the precipitation data.
             source: The source name of the precipitation data (e.g. 'ERA5-Land', 'MSWEP').
+            cmip6_model: The CMIP6 model to retrieve data from (e.g., "gfdl_esm4"). Required if `representative_forcing_year` is set.
             name: The name to assign to the DataArray in the model.
             representative_forcing_year: The representative year for which to fetch the CMIP6 deltas to adjust historical data to future conditions.
             create_plots: If True, create plots for the forcing data.
             ssp_rcp: The SSP scenario to use (e.g., 245 for SSP2-4.5).
             **kwargs: Additional keyword arguments to pass to the set_other method.
 
+        Raises:
+            ValueError: If `representative_forcing_year` is set but `cmip6_model` is not provided.
+
         Returns:
             The processed xarray DataArray with precipitation data.
         """
         if representative_forcing_year is not None:
+            if cmip6_model is None:
+                raise ValueError(
+                    "cmip6_model must be set when representative_forcing_year is set."
+                )
             da = self._apply_cmip6_delta(
                 da,
+                cmip6_model=cmip6_model,
                 variable_delta_name="precipitation_delta",
                 operation="multiply",
                 representative_forcing_year=representative_forcing_year,
@@ -1082,6 +1105,7 @@ class Forcing(BuildModelBase):
         self,
         da: xr.DataArray,
         source: str,
+        cmip6_model: str | None = None,
         name: str = "climate/tas_2m_K",
         representative_forcing_year: int | None = None,
         create_plots: bool = False,
@@ -1095,18 +1119,27 @@ class Forcing(BuildModelBase):
         Args:
             da: The xarray DataArray containing the air temperature data.
             source: The source name of the air temperature data (e.g. 'ERA5-Land').
+            cmip6_model: The CMIP6 model to retrieve data from (e.g., "gfdl_esm4"). Required if `representative_forcing_year` is set.
             name: The name to assign to the DataArray in the model.
             representative_forcing_year: The representative year for which to fetch the CMIP6 deltas to adjust historical data to future conditions.
             create_plots: If True, create plots for the forcing data.
             ssp_rcp: The SSP scenario to use (e.g., 245 for SSP2-4.5).
             **kwargs: Additional keyword arguments to pass to the set_other method.
 
+        Raises:
+            ValueError: If `representative_forcing_year` is set but `cmip6_model` is not provided.
+
         Returns:
             The processed xarray DataArray with air temperature data.
         """
         if representative_forcing_year is not None:
+            if cmip6_model is None:
+                raise ValueError(
+                    "cmip6_model must be set when representative_forcing_year is set."
+                )
             da = self._apply_cmip6_delta(
                 da,
+                cmip6_model=cmip6_model,
                 variable_delta_name="near_surface_air_temperature_delta",
                 operation="add",
                 representative_forcing_year=representative_forcing_year,
@@ -1136,6 +1169,7 @@ class Forcing(BuildModelBase):
         self,
         da: xr.DataArray,
         source: str,
+        cmip6_model: str | None = None,
         name: str = "climate/dewpoint_tas_2m_K",
         representative_forcing_year: int | None = None,
         create_plots: bool = False,
@@ -1149,18 +1183,27 @@ class Forcing(BuildModelBase):
         Args:
             da: The xarray DataArray containing the dewpoint temperature data.
             source: The source name of the dewpoint temperature data (e.g. 'ERA5-Land').
+            cmip6_model: The CMIP6 model to retrieve data from (e.g., "gfdl_esm4"). Required if `representative_forcing_year` is set.
             name: The name to assign to the DataArray in the model.
             representative_forcing_year: The representative year for which to fetch the CMIP6 deltas to adjust historical data to future conditions.
             create_plots: If True, create plots for the forcing data.
             ssp_rcp: The SSP scenario to use (e.g., 245 for SSP2-4.5).
             **kwargs: Additional keyword arguments to pass to the set_other method.
 
+        Raises:
+            ValueError: If `representative_forcing_year` is set but `cmip6_model` is not provided.
+
         Returns:
             The processed xarray DataArray with dewpoint temperature data.
         """
         if representative_forcing_year is not None:
+            if cmip6_model is None:
+                raise ValueError(
+                    "cmip6_model must be set when representative_forcing_year is set."
+                )
             da = self._apply_cmip6_delta(
                 da,
+                cmip6_model=cmip6_model,
                 variable_delta_name="near_surface_air_temperature_delta",
                 operation="add",
                 representative_forcing_year=representative_forcing_year,
@@ -1318,6 +1361,7 @@ class Forcing(BuildModelBase):
 
     def setup_forcing_ERA5(
         self,
+        cmip6_model: str,
         create_plots: bool = False,
         representative_forcing_year: int | None = None,
         ssp_rcp: int | None = None,
@@ -1345,6 +1389,7 @@ class Forcing(BuildModelBase):
         """Sets up the ERA5 forcing data for GEB.
 
         Args:
+            cmip6_model: The CMIP6 model to retrieve data from (e.g., "gfdl_esm4").
             create_plots: If True, create plots for the forcing data.
             representative_forcing_year: The representative year for which to fetch the CMIP6 deltas.
             forcing_types: A list of forcing variable types to set up.
@@ -1369,6 +1414,7 @@ class Forcing(BuildModelBase):
             pr_hourly = pr_hourly * (1000 / 3600)  # convert from m/hr to kg/m2/s
             self.set_pr_kg_per_m2_per_s(
                 pr_hourly,
+                cmip6_model=cmip6_model,
                 representative_forcing_year=representative_forcing_year,
                 create_plots=create_plots,
                 ssp_rcp=ssp_rcp,
@@ -1380,6 +1426,7 @@ class Forcing(BuildModelBase):
             tas = tas.chunk({"y": -1, "x": -1})
             self.set_tas_2m_K(
                 tas,
+                cmip6_model=cmip6_model,
                 representative_forcing_year=representative_forcing_year,
                 create_plots=create_plots,
                 ssp_rcp=ssp_rcp,
@@ -1426,8 +1473,10 @@ class Forcing(BuildModelBase):
             dew_point_tas: xr.DataArray = era5_loader("d2m")
             self.set_dewpoint_tas_2m_K(
                 dew_point_tas,
+                cmip6_model=cmip6_model,
                 representative_forcing_year=representative_forcing_year,
                 create_plots=create_plots,
+                ssp_rcp=ssp_rcp,
                 source=source,
             )
 
@@ -1460,6 +1509,7 @@ class Forcing(BuildModelBase):
 
     def setup_forcing_MSWEP(
         self,
+        cmip6_model: str,
         create_plots: bool = False,
         representative_forcing_year: int | None = None,
         source: str = "MSWEP",
@@ -1468,6 +1518,7 @@ class Forcing(BuildModelBase):
         """Sets up the MSWEP precipitation forcing data for GEB.
 
         Args:
+            cmip6_model: The CMIP6 model to retrieve data from (e.g., "gfdl_esm4").
             create_plots: If True, create plots for the forcing data.
             representative_forcing_year: The representative year for which to fetch the CMIP6 deltas to adjust historical data to future conditions.
             source: The source name of the precipitation forcing data (default: 'MSWEP').
@@ -1491,6 +1542,7 @@ class Forcing(BuildModelBase):
         pr_hourly = pr_hourly * (1000 / 3600)  # convert from m/hr to kg/m2/s
         self.set_pr_kg_per_m2_per_s(
             pr_hourly,
+            cmip6_model=cmip6_model,
             representative_forcing_year=representative_forcing_year,
             ssp_rcp=ssp_rcp,
             create_plots=create_plots,
@@ -1504,6 +1556,7 @@ class Forcing(BuildModelBase):
         precipitation_source: Literal["MSWEP", "ERA5-Land"] | None = None,
         create_plots: bool = False,
         representative_forcing_year: int | None = None,
+        cmip6_model: str = "gfdl_esm4",
     ) -> None:
         """Sets up the forcing data for GEB.
 
@@ -1513,6 +1566,7 @@ class Forcing(BuildModelBase):
                 If None, precipitation_source will default to forcing_source.
             create_plots: If True, create plots for the forcing data.
             representative_forcing_year: The representative year for which to fetch the CMIP6 deltas to adjust historical data to future conditions.
+            cmip6_model: The CMIP6 model to retrieve data from (e.g., "gfdl_esm4").
         Sets:
             The resulting forcing data is set as forcing data in the model with names of the form 'forcing/{variable_name}'.
 
@@ -1532,12 +1586,14 @@ class Forcing(BuildModelBase):
 
         if precipitation_source == "MSWEP":
             self.setup_forcing_MSWEP(
+                cmip6_model=cmip6_model,
                 create_plots=create_plots,
                 representative_forcing_year=representative_forcing_year,
                 ssp_rcp=ssp_rcp,
                 source=precipitation_source,
             )
             self.setup_forcing_ERA5(
+                cmip6_model=cmip6_model,
                 create_plots=create_plots,
                 representative_forcing_year=representative_forcing_year,
                 forcing_types=[
@@ -1553,6 +1609,7 @@ class Forcing(BuildModelBase):
             )
         elif precipitation_source == "ERA5-Land":
             self.setup_forcing_ERA5(
+                cmip6_model=cmip6_model,
                 create_plots=create_plots,
                 representative_forcing_year=representative_forcing_year,
                 source=forcing_source,
@@ -1604,7 +1661,7 @@ class Forcing(BuildModelBase):
             f"Start date {calibration_period_start} must be earlier than end date {calibration_period_end}."
         )
 
-        @njit(parallel=True, cache=True)
+        @njit(parallel=True, cache=NUMBA_CACHE)
         def _get_pet_vectorized(
             temperature_K: np.ndarray,
             dewpoint_temperature_K: np.ndarray,
@@ -1624,16 +1681,19 @@ class Forcing(BuildModelBase):
                     wind_speed = np.float32(
                         np.sqrt(wind_u_m_per_s[y, x] ** 2 + wind_v_m_per_s[y, x] ** 2)
                     )
-                    res = get_reference_evapotranspiration(
-                        np.float32(temperature_K[y, x] - 273.15),
-                        np.float32(dewpoint_temperature_K[y, x] - 273.15),
-                        np.float32(surface_pressure_Pa[y, x]),
-                        np.float32(rlds_W_per_m2[y, x]),
-                        np.float32(rsds_W_per_m2[y, x]),
-                        wind_speed,
-                        np.float32(0.0),
+                    weather = get_hourly_weather(
+                        tas_C=np.float32(temperature_K[y, x] - 273.15),
+                        dewpoint_tas_C=np.float32(
+                            dewpoint_temperature_K[y, x] - 273.15
+                        ),
+                        ps_pa=np.float32(surface_pressure_Pa[y, x]),
+                        rsds_W_per_m2=np.float32(rsds_W_per_m2[y, x]),
+                        rlds_W_per_m2=np.float32(rlds_W_per_m2[y, x]),
+                        wind_10m_m_per_s=wind_speed,
                     )
-                    reference_et_m_per_h[y, x] = res[0]
+                    reference_et_m_per_h[y, x] = get_reference_evapotranspiration(
+                        weather, np.float32(0.0)
+                    )[0]
             return reference_et_m_per_h
 
         self.logger.info("Calculating potential evapotranspiration...")

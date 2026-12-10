@@ -5,14 +5,15 @@ from typing import Literal
 import geopandas as gpd
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
-from hydromt_sfincs.workflows.bathymetry import burn_river_rect
 from shapely.geometry import LineString
 
-from geb.hazards.floods.workflows.bathymetry import (
-    burn_rivers,
-    skip_subgrid_tiles_without_river_bed_levels,
+from geb.hazards.floods.workflows.bathymetry import burn_rivers
+from geb.workflows.river_profiles import (
+    estimate_river_surface_profiles,
+    river_bed_profiles,
 )
 from tests.testconfig import output_folder
 
@@ -275,19 +276,19 @@ def plot_result(
         filename: Filename to save the plot.
     """
     fig, axes = plt.subplots(2, 2, figsize=(12, 12))
-    da_elv.plot(ax=axes[0][0], cmap="terrain")  # ty:ignore[missing-argument]
+    da_elv.plot(ax=axes[0][0], cmap="terrain")
     axes[0][0].set_title("Original Elevation")
     gdf_riv.plot(ax=axes[0][0], color="blue", linewidth=1, alpha=0.5)
 
-    da_elv_out.plot(ax=axes[1][0], cmap="terrain")  # ty:ignore[missing-argument]
+    da_elv_out.plot(ax=axes[1][0], cmap="terrain")
     axes[1][0].set_title("Burned Elevation")
     gdf_riv.plot(ax=axes[1][0], color="blue", linewidth=1, alpha=0.5)
 
-    da_man.plot(ax=axes[0][1], cmap="viridis")  # ty:ignore[missing-argument]
+    da_man.plot(ax=axes[0][1], cmap="viridis")
     axes[0][1].set_title("Original Manning")
     gdf_riv.plot(ax=axes[0][1], color="red", linewidth=1, alpha=0.5)
 
-    da_man_out.plot(ax=axes[1][1], cmap="viridis")  # ty:ignore[missing-argument]
+    da_man_out.plot(ax=axes[1][1], cmap="viridis")
     axes[1][1].set_title("Burned Manning")
     gdf_riv.plot(ax=axes[1][1], color="red", linewidth=1, alpha=0.5)
 
@@ -295,6 +296,31 @@ def plot_result(
     plt.tight_layout()
     plt.savefig(output_folder_river_burning / filename, dpi=300)
     plt.close()
+
+
+def get_river_bed_points(
+    gdf_riv: gpd.GeoDataFrame, da_elv: xr.DataArray
+) -> gpd.GeoDataFrame:
+    """Riverbed points from the river surface profiles on the test DEM.
+
+    Args:
+        gdf_riv: Test rivers.
+        da_elv: Test DEM.
+
+    Returns:
+        Riverbed points of all rivers.
+    """
+    rivers = gdf_riv.copy()
+    # upstream area for choosing the main upstream river: number of upstream rivers
+    n_upstream = pd.Series(1.0, index=rivers.index)
+    for river_id in rivers.index:
+        downstream_id = rivers.at[river_id, "downstream_ID"]
+        while downstream_id in rivers.index:
+            n_upstream[downstream_id] += 1.0
+            downstream_id = rivers.at[downstream_id, "downstream_ID"]
+    rivers["uparea_m2"] = n_upstream * 1e6
+    profiles = estimate_river_surface_profiles(rivers, da_elv)
+    return river_bed_profiles(rivers, profiles)
 
 
 @pytest.mark.parametrize("crs", [32631, 4326])
@@ -311,15 +337,25 @@ def test_burn_rivers(crs: int, with_obstacles: bool) -> None:
     if with_obstacles:
         da_elv = add_river_obstacles(da_elv, gdf_riv)
 
-    da_elv_out, da_man_out = burn_rivers(
+    river_bed_points = get_river_bed_points(gdf_riv, da_elv)
+    da_elv_out, da_man_out, da_ini_out = burn_rivers(
         elevation_grid=da_elv,
         manning_grid=da_man,
         rivers=gdf_riv,
+        river_bed_points=river_bed_points,
     )
 
     # Structural validations
     assert da_elv_out.shape == da_elv.shape
+    assert da_ini_out.shape == da_elv.shape
     assert not np.isnan(da_elv_out.values).all()
+    burned_mask = np.isfinite(da_ini_out.values)
+    assert burned_mask.any()
+    assert np.all(da_ini_out.values[burned_mask] > da_elv_out.values[burned_mask])
+    np.testing.assert_array_equal(
+        da_elv_out.values[~burned_mask],
+        da_elv.values[~burned_mask],
+    )
 
     crs_lbl: Literal["projected", "geographic"] = (
         "projected" if crs == 32631 else "geographic"
@@ -345,36 +381,3 @@ def test_burn_rivers(crs: int, with_obstacles: bool) -> None:
         f"burn_river_monotonic ({crs_lbl} - {obs_lbl})",
         f"custom_burn_{crs_lbl}_{obs_lbl}.png",
     )
-
-
-def test_subgrid_tile_without_river_bed_levels() -> None:
-    """A tile with only a sliver of river must be left unchanged instead of crashing."""
-    x_coordinates: np.ndarray = np.arange(0.5, 10.5) * 100 + 500000
-    y_coordinates: np.ndarray = np.arange(9.5, -0.5, -1.0) * 100 + 5000000
-    elevation: xr.DataArray = xr.DataArray(
-        np.full((10, 10), 10.0, dtype=np.float32),
-        coords={"y": y_coordinates, "x": x_coordinates},
-        dims=("y", "x"),
-    )
-    elevation.raster.set_crs(32631)
-    manning: xr.DataArray = elevation * 0 + 0.03
-    river_on_tile_edge: gpd.GeoDataFrame = gpd.GeoDataFrame(
-        {"rivwth": [200.0], "rivdph": [2.0], "manning": [0.03]},
-        geometry=[LineString([(500000, 4999000), (500000, 5000500)])],
-        crs=32631,
-    )
-
-    with pytest.raises(ValueError, match="Lengths of inputs do not match"):
-        burn_river_rect(da_elv=elevation, da_man=manning, gdf_riv=river_on_tile_edge)
-
-    with skip_subgrid_tiles_without_river_bed_levels():
-        burned_elevation, burned_manning = burn_river_rect(
-            da_elv=elevation, da_man=manning, gdf_riv=river_on_tile_edge
-        )
-
-    np.testing.assert_array_equal(burned_elevation.values, elevation.values)
-    np.testing.assert_array_equal(burned_manning.values, manning.values)
-
-    # the original function must be restored afterwards
-    with pytest.raises(ValueError, match="Lengths of inputs do not match"):
-        burn_river_rect(da_elv=elevation, da_man=manning, gdf_riv=river_on_tile_edge)

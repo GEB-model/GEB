@@ -25,10 +25,13 @@ Groundwater submodule for hydrology in GEB.
 Provides groundwater simulation and ModFlow integration utilities.
 """
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 import numpy.typing as npt
+from numba import njit, prange
+from scipy.ndimage import distance_transform_edt
 
 from geb.geb_types import (
     ArrayBool,
@@ -36,16 +39,412 @@ from geb.geb_types import (
     ArrayFloat64 as ArrayFloat64,
     ThreeDArrayFloat64,
     TwoDArrayBool,
+    TwoDArrayFloat32,
     TwoDArrayFloat64,
 )
 from geb.module import Module
-from geb.workflows import balance_check
-from geb.workflows.io import read_zarr
+from geb.numba_config import NUMBA_CACHE
+from geb.workflows import TimingModule, balance_check
+from geb.workflows.io import read_grid, read_zarr
 
 from .model import ModFlowSimulation
 
+# Wetted perimeter of the streams that drain the aquifer (m), for the radial flow
+# resistance near the stream. The resistance depends on it only logarithmically.
+STREAM_WETTED_PERIMETER_M: float = 3.0
+# Thinnest saturated aquifer that carries river seepage away (m). Where the head lies
+# at or below the bottom of the top layer, the water that seeps from the river still
+# enters the layer and spreads in a thin saturated zone on its bottom; without a
+# minimum thickness a dry layer would take no water at all.
+MIN_SEEPAGE_SATURATED_THICKNESS_M: float = 0.1
+
+# Shortest distance from the divide to the active drainage network (m): the saturated
+# fraction comes from subgrid pixels of 1.5 arc-seconds (about 45 m), so the edge of the
+# saturated zone is not resolved more finely than that; 30 m is a choice below one pixel.
+MIN_ACTIVE_DRAINAGE_LENGTH_M: float = 30.0
+
 if TYPE_CHECKING:
     from geb.model import GEBModel, Hydrology
+
+DEPTH_OF_CONSTANT_CONDUCTIVITY_M: float = 1.5
+
+# Depth below the stream level of a cell to which the aquifer reaches at least (m). A
+# choice, not from a source: it equals the minimum aquifer thickness of the GLOBGM
+# build code (50 m, the lower clip of setup_groundwater), but measured from the stream
+# level instead of the land surface. The GLOBGM papers give no minimum thickness:
+# sediment basins get a terrain-based thickness with a basin mean of 50-500 m, and
+# mountain ranges a low bedrock permeability instead of a thickness floor (de Graaf et
+# al., 2015, 2017; Verkaik et al., 2024).
+MINIMUM_AQUIFER_DEPTH_BELOW_STREAM_M: float = 50.0
+# Thinnest aquifer in hard rock, between the land surface of the cell and the
+# weathering front (m). A choice without a source: it keeps the aquifer bottom below
+# its top where the weathering front lies above the land surface of the cell.
+MINIMUM_HARD_ROCK_AQUIFER_THICKNESS_M: float = 1.0
+
+
+def get_aquifer_bottom_elevation(
+    layer_boundary_elevation_m: TwoDArrayFloat32,
+    stream_level_m: ArrayFloat32,
+    weathering_depth_below_stream_m: ArrayFloat32,
+) -> ArrayFloat32:
+    """Elevation of the bottom of the aquifer (the bottom of the lowest layer).
+
+    The aquifer reaches at least MINIMUM_AQUIFER_DEPTH_BELOW_STREAM_M below the stream
+    level of the cell (hang the aquifer from the drainage base, as GLOBGM/PCR-GLOBWB),
+    so that the groundwater can drain to the stream.
+
+    In hard rock (no sedimentary aquifer, no karst; cells with a finite weathering
+    depth) the aquifer is the weathered and fractured top of the rock that GLOBGM's
+    conductivity describes; below the weathering front the fresh rock hardly conducts.
+    There the aquifer ends at the weathering front, the weathering depth below the
+    stream level, and at least MINIMUM_HARD_ROCK_AQUIFER_THICKNESS_M below the aquifer
+    top.
+
+    Args:
+        layer_boundary_elevation_m: Elevation of the top and bottom of every layer,
+            from the surface downwards, shape (number of layers + 1, cells) (m).
+        stream_level_m: Stream level of every cell (m).
+        weathering_depth_below_stream_m: Depth of the weathering front below the stream
+            level (m), NaN outside hard rock.
+
+    Returns:
+        Elevation of the aquifer bottom per cell (m).
+    """
+    bottom_m = np.minimum(
+        layer_boundary_elevation_m[-1],
+        stream_level_m - np.float32(MINIMUM_AQUIFER_DEPTH_BELOW_STREAM_M),
+    )
+    return np.where(
+        np.isfinite(weathering_depth_below_stream_m),
+        np.minimum(
+            stream_level_m - weathering_depth_below_stream_m,
+            layer_boundary_elevation_m[0]
+            - np.float32(MINIMUM_HARD_ROCK_AQUIFER_THICKNESS_M),
+        ),
+        bottom_m,
+    ).astype(np.float32)
+
+
+def get_zone_position_along_hillslope(
+    zone_fraction: TwoDArrayFloat32,
+) -> TwoDArrayFloat32:
+    """Position of each elevation zone along the hillslope, from the stream (0) to the divide (1).
+
+    Zones are ordered from the stream to the divide; a zone lies at the middle of its
+    share of the land of the cell.
+
+    Args:
+        zone_fraction: Fraction of the cell in each elevation zone, shape (zones,
+            cells), 0 where a cell has no such zone (-).
+
+    Returns:
+        Position of each zone as a fraction of the hillslope length, shape (zones,
+        cells) (-).
+    """
+    assert np.isfinite(zone_fraction).all() and (zone_fraction >= 0.0).all(), (
+        "elevation zone fractions must be finite and non-negative"
+    )
+    total = zone_fraction.sum(axis=0)
+    assert (total > 0.0).all(), "every cell must have land in an elevation zone"
+    share = zone_fraction / total
+    # the clip only removes rounding outside [0, 1]
+    return np.clip(np.cumsum(share, axis=0) - 0.5 * share, 0.0, 1.0).astype(np.float32)
+
+
+def get_water_table_depth_per_zone(
+    head_above_stream_m: ArrayFloat32,
+    zone_height_above_stream_m: ArrayFloat32,
+    zone_position: ArrayFloat32,
+) -> ArrayFloat32:
+    """Depth of the water table below the land of an elevation zone (m).
+
+    The water table between stream and divide is a Dupuit-Hooghoudt ellipse, highest
+    under the divide; the cell head is its mean (pi/4 of the maximum), so at a
+    position x along the hillslope (0 at the stream, 1 at the divide) the water table
+    lies (4 / pi) sqrt(1 - (1 - x)^2) times the head above the stream. A head below the
+    stream gives a flat water table at the head: the stream then loses water to the
+    aquifer (riverbed seepage in routing), but does not hold the water table up under
+    the land, so the soil of the valley bottom is not fed from an aquifer that lies far
+    below it.
+
+    Args:
+        head_above_stream_m: Height of the cell head above the stream level of the cell (m).
+        zone_height_above_stream_m: Height of the land of the zone above that stream level (m).
+        zone_position: Position of the zone along the hillslope (0-1).
+
+    Returns:
+        Depth to the water table, at least 0 (m).
+    """
+    shape = np.float32(4.0 / np.pi) * np.sqrt(
+        np.clip(np.float32(1.0) - (np.float32(1.0) - zone_position) ** 2, 0.0, 1.0)
+    )
+    water_table_above_stream_m = np.where(
+        head_above_stream_m > np.float32(0.0),
+        head_above_stream_m * shape,
+        head_above_stream_m,
+    )
+    return np.maximum(
+        zone_height_above_stream_m - water_table_above_stream_m, np.float32(0.0)
+    ).astype(np.float32)
+
+
+def get_conductivity_depth_decay_factor(
+    layer_boundary_elevation_m: npt.NDArray[np.floating],
+    slope_m_per_m: npt.NDArray[np.floating],
+) -> npt.NDArray[np.float64]:
+    """Mean reduction of the hydraulic conductivity of each layer by its decay with depth.
+
+    The hydraulic conductivity of the aquifer data is that of the rock near the surface.
+    Below the soil it decreases exponentially with depth, faster in steep terrain where
+    the weathered layer is thin (Fan et al., 2013, Science 339, 940-943):
+
+        K(z) = K0 * exp(-(z - 1.5) / f),  f = 120 / (1 + 150 * slope) m,
+
+    with z the depth below the surface (constant conductivity in the upper 1.5 m) and
+    f = 5 m on slopes steeper than 0.16. The factor is the mean of K(z) / K0 over the
+    layer, so that the conductivity times the factor times the layer thickness is the
+    transmissivity of the layer.
+
+    Args:
+        layer_boundary_elevation_m: Elevation of the top and bottom of every layer,
+            from the surface downwards, shape (number of layers + 1, ...) (m).
+        slope_m_per_m: Terrain slope, shape (...) (m/m).
+
+    Returns:
+        Reduction factor per layer, shape (number of layers, ...) (-).
+    """
+    e_folding_depth_m = np.where(
+        slope_m_per_m <= 0.16, 120.0 / (1.0 + 150.0 * slope_m_per_m), 5.0
+    )
+
+    def integral_to_depth(depth_m: npt.NDArray[np.floating]) -> npt.NDArray[np.float64]:
+        return np.minimum(depth_m, DEPTH_OF_CONSTANT_CONDUCTIVITY_M) + (
+            e_folding_depth_m
+            * (
+                1.0
+                - np.exp(
+                    -np.maximum(depth_m - DEPTH_OF_CONSTANT_CONDUCTIVITY_M, 0.0)
+                    / e_folding_depth_m
+                )
+            )
+        )
+
+    depth_m = (layer_boundary_elevation_m[0] - layer_boundary_elevation_m).astype(
+        np.float64
+    )
+    thickness_m = np.maximum(depth_m[1:] - depth_m[:-1], 1e-6)
+    return (integral_to_depth(depth_m[1:]) - integral_to_depth(depth_m[:-1])) / (
+        thickness_m
+    )
+
+
+def get_saturated_fraction(
+    head_above_stream_m: ArrayFloat32, land_height_percentiles_m: TwoDArrayFloat32
+) -> ArrayFloat32:
+    """Fraction of a cell where the water table reaches the land surface.
+
+    The land of a cell lies at the heights above its stream level given by its
+    hypsometry (at 0, 10, ..., 100 % of the land, linear in between). Where the land lies
+    below the head, the water table reaches the surface: the valley bottom is saturated
+    and seepage faces and channels there drain the groundwater.
+
+    Args:
+        head_above_stream_m: Groundwater head above the stream level of each cell (m).
+        land_height_percentiles_m: Height of the land above the stream level at evenly
+            spaced fractions of the land of each cell, from 0 to 100 % (m); shape
+            (number of fractions, number of cells).
+
+    Returns:
+        Saturated fraction of each cell (-).
+    """
+    heights = land_height_percentiles_m.astype(np.float64)
+    head = head_above_stream_m.astype(np.float64)
+    number_of_intervals: int = heights.shape[0] - 1
+    saturated = np.zeros(head.shape, dtype=np.float64)
+    for k in range(number_of_intervals):
+        low = heights[k]
+        span = heights[k + 1] - low
+        with np.errstate(divide="ignore", invalid="ignore"):
+            share = np.where(
+                span > 0.0, (head - low) / span, (head >= low).astype(np.float64)
+            )
+        saturated += np.clip(share, 0.0, 1.0) / number_of_intervals
+    return np.clip(saturated, 0.0, 1.0).astype(np.float32)
+
+
+def get_active_drainage_length_m(
+    hillslope_length_m: ArrayFloat32, saturated_fraction: ArrayFloat32
+) -> ArrayFloat32:
+    """Distance from the divide to the active drainage network (m).
+
+    Groundwater drains to the streams and to the saturated valley bottom next to them,
+    where the water table reaches the surface. As the valley bottom wets up, the active
+    drainage network extends up the hillslope and the distance the groundwater flows to
+    it shrinks; in dry spells it contracts again (expanding and contracting stream
+    networks: Godsey and Kirchner, 2014; recession from the active network: Biswal and
+    Marani, 2010).
+
+    Args:
+        hillslope_length_m: Distance from the divide to the stream (m).
+        saturated_fraction: Fraction of the cell where the water table reaches the
+            surface (-).
+
+    Returns:
+        Distance from the divide to the edge of the saturated zone (m), at least
+        MIN_ACTIVE_DRAINAGE_LENGTH_M.
+    """
+    return np.maximum(
+        hillslope_length_m * (np.float32(1.0) - saturated_fraction),
+        np.float32(MIN_ACTIVE_DRAINAGE_LENGTH_M),
+    ).astype(np.float32)
+
+
+def get_zone_height_above_cell_stream_m(
+    subgrid_elevation_m: np.ndarray,
+    subgrid_zones: np.ndarray,
+    stream_elevation_m: np.ndarray,
+    n_zones: int,
+) -> np.ndarray:
+    """Mean height of each elevation zone of a cell above the stream level of the cell.
+
+    The head of a cell is the height of the water table above the stream level of the
+    cell (its lowest point or river), so the land of an elevation zone is measured from
+    the same level, not from the nearest stream (which can be a small channel high on
+    the slope). A zone
+    whose land lies on average below the stream level of the cell (a floodplain below
+    the river surface) gets a negative height, and so a water table at its surface
+    (get_water_table_depth_per_zone).
+
+    Args:
+        subgrid_elevation_m: Subgrid elevation (rows, cols), NaN outside the domain (m).
+        subgrid_zones: Elevation zone of every subgrid pixel (rows, cols), -1 outside.
+        stream_elevation_m: Stream level of every grid cell (grid rows, grid cols) (m).
+        n_zones: Number of elevation zones.
+
+    Returns:
+        Mean height of each zone above the stream level of its cell (zone, grid rows,
+        grid cols), NaN where a cell has no such zone (m).
+    """
+    n_rows, n_cols = stream_elevation_m.shape
+    factor: int = subgrid_elevation_m.shape[0] // n_rows
+    elevation = subgrid_elevation_m[: n_rows * factor, : n_cols * factor].reshape(
+        n_rows, factor, n_cols, factor
+    )
+    zones = subgrid_zones[: n_rows * factor, : n_cols * factor].reshape(
+        n_rows, factor, n_cols, factor
+    )
+    height = np.full((n_zones, n_rows, n_cols), np.nan, dtype=np.float32)
+    for zone in range(n_zones):
+        in_zone = (zones == zone) & np.isfinite(elevation)
+        count = in_zone.sum(axis=(1, 3))
+        total = np.where(in_zone, elevation, 0.0).sum(axis=(1, 3))
+        mean_elevation = np.where(count > 0, total / np.maximum(count, 1), np.nan)
+        height[zone] = (mean_elevation - stream_elevation_m).astype(np.float32)
+    return height
+
+
+def get_aquifer_drain_conductance(
+    hydraulic_conductivity_m_per_day: ArrayFloat32,
+    thickness_below_stream_m: ArrayFloat32,
+    height_above_stream_m: ArrayFloat32,
+    hillslope_length_m: ArrayFloat32,
+    cell_area_m2: ArrayFloat32,
+    stream_wetted_perimeter_m: ArrayFloat32 | float = STREAM_WETTED_PERIMETER_M,
+) -> ArrayFloat32:
+    """Drain conductance of an aquifer that drains to parallel streams.
+
+    Horizontal flow and radial flow into the stream, as resistances in series:
+
+        c_horizontal = 4 L^2 / (pi^2 K (D + 2 h / pi))
+        c_radial     = 2 L / (pi K) ln(min(D, 2 L) / u),  >= 0
+        C            = A / (c_horizontal + c_radial)
+
+    with L the hillslope length, K the conductivity, D the aquifer thickness below the
+    stream, h the mean height of the water table above the stream (the cell head), u
+    the wetted perimeter of the stream and A the cell area. The drainage time is
+    Sy * (c_horizontal + c_radial).
+
+    Sources: Kraijenhoff van de Leur (1958, De Ingenieur 70(19), B87-B94, eq. 3) for
+    c_horizontal; Van der Molen and Wesseling (1991, Agric. Water Manage. 19, 1-16) for
+    the flow above the stream (Hooghoudt's term in their eq. 1: half the midway head
+    m0, with m0 = 4 h / pi for the elliptical water table) and for c_radial (eqs. 2, 8
+    and 16; within 10 % of their exact solution).
+
+    Args:
+        hydraulic_conductivity_m_per_day: Hydraulic conductivity of the aquifer (m/day).
+        thickness_below_stream_m: Thickness of the aquifer below the stream level (m).
+        height_above_stream_m: Height of the water table above the stream level (m), >= 0.
+        hillslope_length_m: Distance from the divide to the stream (m), > 0.
+        cell_area_m2: Cell area (m2).
+        stream_wetted_perimeter_m: Wetted perimeter of the streams (m).
+
+    Returns:
+        Drain conductance per cell (m2/day).
+    """
+    horizontal_days = (
+        4.0
+        * hillslope_length_m**2
+        / (
+            np.pi**2
+            * hydraulic_conductivity_m_per_day
+            * (thickness_below_stream_m + (2.0 / np.pi) * height_above_stream_m)
+        )
+    )
+    # flow converges from at most the stream spacing deep; no radial resistance where
+    # the aquifer is thinner than the wetted perimeter
+    convergence_depth_m = np.minimum(thickness_below_stream_m, 2.0 * hillslope_length_m)
+    radial_days = (
+        2.0
+        * hillslope_length_m
+        / (np.pi * hydraulic_conductivity_m_per_day)
+        * np.maximum(np.log(convergence_depth_m / stream_wetted_perimeter_m), 0.0)
+    )
+    return (cell_area_m2 / (horizontal_days + radial_days)).astype(np.float32)
+
+
+@njit(cache=NUMBA_CACHE, parallel=True)
+def drain_groundwater_to_rivers(
+    head_m: ArrayFloat64,
+    drain_elevation_m: ArrayFloat64,
+    conductance_m2_per_hour: ArrayFloat64,
+    storage_coefficient_m2: ArrayFloat64,
+    drainage_m3: ArrayFloat64,
+    remaining_storage_m3: ArrayFloat64,
+) -> None:
+    """Drains groundwater above the drain level to the river network for one hour.
+
+    The drain outflow is conductance * (head - drain level). With the head falling as the
+    aquifer empties, dh/dt = -C (h - z) / (S_y A), the head above the drain level decays
+    exponentially over the hour, (h - z) * exp(-C dt / (S_y A)). This exact solution is
+    stable for any conductance (the cell drain empties a cell within hours) and never
+    drains below the drain level. Cells with the head at or below the drain level do not
+    drain. A cell cannot drain more than the groundwater it still holds (the drain
+    level can lie below the lowest level to which the aquifer can be emptied). The
+    head and the remaining storage are updated in place.
+
+    Args:
+        head_m: Water table of the top layer per cell (m), updated in place.
+        drain_elevation_m: Drain level per cell (m).
+        conductance_m2_per_hour: Drain conductance per cell (m2/hour).
+        storage_coefficient_m2: Specific yield of the top layer times the cell area (m2).
+        drainage_m3: Output: groundwater drained in this hour per cell (m3).
+        remaining_storage_m3: Groundwater that can still be taken from the cell (m3),
+            updated in place.
+    """
+    for i in prange(head_m.size):
+        excess_m: float = head_m[i] - drain_elevation_m[i]
+        if excess_m <= 0.0 or conductance_m2_per_hour[i] <= 0.0:
+            drainage_m3[i] = 0.0
+            continue
+        drained_m: float = excess_m * (
+            1.0 - np.exp(-conductance_m2_per_hour[i] / storage_coefficient_m2[i])
+        )
+        drained_m3: float = min(
+            drained_m * storage_coefficient_m2[i], max(remaining_storage_m3[i], 0.0)
+        )
+        drainage_m3[i] = drained_m3
+        remaining_storage_m3[i] -= drained_m3
+        head_m[i] -= drained_m3 / storage_coefficient_m2[i]
 
 
 class GroundWater(Module):
@@ -78,13 +477,12 @@ class GroundWater(Module):
 
     def spinup(self) -> None:
         """Initialize groundwater model parameters and state variables."""
+        # The conductivity is stored without the multiplier; the multiplier is applied
+        # at every model start (hydraulic_conductivity_m_per_day), so a run uses the
+        # multiplier of its own configuration everywhere.
         boundary_hydraulic_conductivity: ThreeDArrayFloat64 = read_zarr(
             self.model.files["other"]["groundwater/boundary_hydraulic_conductivity"]
-        ).values.astype(np.float64) * np.float32(
-            self.model.config["parameters"][
-                "groundwater_hydraulic_conductivity_multiplier"
-            ]
-        )
+        ).values.astype(np.float64)
         boundary_layer_boundary_elevation: ThreeDArrayFloat64 = read_zarr(
             self.model.files["other"]["groundwater/boundary_layer_boundary_elevation"]
         ).values.astype(np.float64)
@@ -96,13 +494,48 @@ class GroundWater(Module):
         self.grid.var.groundwater_hydraulic_conductivity_m_per_day = self.grid.compress(
             boundary_hydraulic_conductivity[:, 1:-1, 1:-1].astype(np.float32)
         )
+        assert bool(
+            np.all(self.grid.var.groundwater_hydraulic_conductivity_m_per_day > 0)
+        ), "the hydraulic conductivity of every groundwater cell must be positive"
 
         self.grid.var.specific_yield = self.hydrology.grid.load3d(
             self.model.files["grid"]["groundwater/specific_yield"],
         )
+        assert bool(np.all(self.grid.var.specific_yield > 0)), (
+            "the specific yield of every groundwater cell must be positive"
+        )
 
         self.grid.var.layer_boundary_elevation = self.grid.compress(
             boundary_layer_boundary_elevation[:, 1:-1, 1:-1].astype(np.float32)
+        )
+        # The aquifer reaches at least MINIMUM_AQUIFER_DEPTH_BELOW_STREAM_M below the
+        # stream level, and in hard rock ends at the weathering front (see
+        # get_aquifer_bottom_elevation; the weathering depth is NaN outside hard rock).
+        stream_level_m = self.hydrology.grid.load2d(
+            self.model.files["grid"]["routing/river_surface_elevation_m"]
+        ).astype(np.float32)
+        weathering_depth_m: ArrayFloat32 = self.hydrology.grid.load2d(
+            self.model.files["grid"]["groundwater/weathering_depth_below_stream_m"]
+        ).astype(np.float32)
+        is_hard_rock: ArrayBool = np.isfinite(weathering_depth_m)
+        self.grid.var.layer_boundary_elevation[-1] = get_aquifer_bottom_elevation(
+            layer_boundary_elevation_m=self.grid.var.layer_boundary_elevation,
+            stream_level_m=stream_level_m,
+            weathering_depth_below_stream_m=weathering_depth_m,
+        )
+        # Only the bottom of the lowest layer moves; in a two-layer model it must stay
+        # below the bottom of the top layer.
+        assert (
+            self.grid.var.layer_boundary_elevation[:-1]
+            > self.grid.var.layer_boundary_elevation[1:]
+        ).all(), "every groundwater layer must have a positive thickness"
+        self.model.logger.info(
+            f"Aquifer bottom at the weathering front in {float(is_hard_rock.mean()):.2f} of cells "
+            f"(median {float(np.nanmedian(weathering_depth_m)):.1f} m below the stream)"
+        )
+        self.model.logger.debug(
+            "Aquifer bottom lowered below the stream in "
+            f"{float(np.mean(self.grid.var.layer_boundary_elevation[-1] < self.grid.compress(boundary_layer_boundary_elevation[-1, 1:-1, 1:-1]) - 1e-3)):.2f} of cells"
         )
 
         self.grid.var.elevation = self.hydrology.grid.load2d(
@@ -142,6 +575,216 @@ class GroundWater(Module):
         """
         self.hydrology.grid.var.heads = heads
 
+    @property
+    def available_groundwater_m3(self) -> ArrayFloat64:
+        """Groundwater that wells and capillary rise can still take (m3).
+
+        The MODFLOW available storage minus the groundwater already drained to the rivers
+        in routing (net of riverbed seepage), which MODFLOW removes in its next step.
+
+        Returns:
+            Available groundwater per cell (m3).
+        """
+        net_drainage_m3 = np.maximum(
+            self.hydrology.grid.var.pending_groundwater_drainage_m3
+            - self.hydrology.grid.var.pending_river_transmission_loss_m3,
+            0.0,
+        )
+        return np.maximum(self.modflow.available_groundwater_m3 - net_drainage_m3, 0.0)
+
+    def get_drain_elevation(self, water_stage_m: ArrayFloat32) -> ArrayFloat64:
+        """Level to which groundwater drains in this routing hour.
+
+        Groundwater drains to the river water level, so groundwater drainage and riverbed
+        seepage use the same level: a cell drains where the head is above it and river
+        water seeps into the aquifer where the head is below it. The level is kept inside
+        the top layer: never above the aquifer top and 0.1 m above its bottom.
+
+        Args:
+            water_stage_m: River (or lake) water level per cell (m).
+
+        Returns:
+            Drain level per cell (m).
+        """
+        top_m = self.grid.var.layer_boundary_elevation[0].astype(np.float64)
+        bottom_m = self.grid.var.layer_boundary_elevation[1].astype(np.float64)
+        return np.clip(water_stage_m.astype(np.float64), bottom_m + 0.1, top_m)
+
+    def set_drain_geometry(self) -> None:
+        """Set the parts of the drain conductance that do not change in time.
+
+        The streams of a cell are parallel drains at the stream level (the river surface
+        elevation, routing/river_surface_elevation_m, kept inside the top layer), two
+        hillslope lengths apart. The karst part
+        of a cell also drains to the karst conduits (see get_drainage_conductance).
+        """
+        # get_drain_elevation returns float64 for the hourly routing
+        self._drain_stream_level_m: ArrayFloat32 = self.get_drain_elevation(
+            self._stream_elevation_m
+        ).astype(np.float32)
+        self._drain_thickness_below_stream_m: ArrayFloat32 = (
+            self._drain_stream_level_m - self.grid.var.layer_boundary_elevation[1]
+        )
+        assert (self._drain_thickness_below_stream_m > 0).all(), (
+            "the aquifer must extend below the drain level in every cell"
+        )
+        # half the spacing of the streams that drain the aquifer: the hillslope length
+        # of the DEM stream network (channel heads at 0.2 km2), the same streams as the
+        # elevation zones; the valley bottom that saturates extends it (see
+        # get_drainage_conductance)
+        self._drain_hillslope_length_m: ArrayFloat32 = self.hydrology.grid.load2d(
+            self.model.files["grid"]["drainage/hillslope_length_m"]
+        )
+        assert (
+            np.isfinite(self._drain_hillslope_length_m).all()
+            and (self._drain_hillslope_length_m > 0).all()
+        ), "every cell needs a positive hillslope length"
+        # hypsometry of each cell (build: setup_elevation_zones) above its stream level,
+        # the reference of the head, for the saturated fraction
+        self._land_height_percentiles_m: TwoDArrayFloat32 = (
+            self.hydrology.grid.load3d(
+                self.model.files["grid"]["landsurface/elevation_percentiles_m"]
+            )
+            - self._stream_elevation_m[np.newaxis]
+        ).astype(np.float32)
+        assert np.isfinite(self._land_height_percentiles_m).all(), (
+            "every cell needs a hypsometry (landsurface/elevation_percentiles_m)"
+        )
+
+    def get_drainage_conductance(self, head_m: ArrayFloat64) -> ArrayFloat32:
+        """Get the conductance of the groundwater drain to the river network.
+
+        The rock matrix drains to the streams as an aquifer between parallel streams,
+        through horizontal flow and a radial resistance near the stream
+        (``get_aquifer_drain_conductance``). It drains to the active drainage network:
+        the flow length is the hillslope length minus the part of the cell where the
+        water table reaches the surface (``get_saturated_fraction``,
+        ``get_active_drainage_length_m``), so wet cells drain faster than dry ones. The
+        horizontal flow passes below and above
+        the stream level, so the conductance grows with the height of the water table
+        above the stream and is updated every day. The conductivity is that of the
+        aquifer data, without the decay with depth that the lateral flow uses. In the
+        karst part of a cell the matrix also drains to the karst conduits, with the same
+        formula and half the conduit spacing as the flow length.
+
+        Args:
+            head_m: Groundwater head of the top layer (m).
+
+        Returns:
+            Drain conductance per grid cell (m2/day).
+        """
+        # the saturated rock above the stream: none when the head is below the stream,
+        # at most up to the top of the layer
+        height_above_stream_m: ArrayFloat32 = (
+            np.clip(
+                head_m.astype(np.float32),
+                self._drain_stream_level_m,
+                self.grid.var.layer_boundary_elevation[0],
+            )
+            - self._drain_stream_level_m
+        )
+        # The groundwater drains to the active drainage network: the streams and the
+        # valley bottom where the water table reaches the surface, which extends up
+        # the hillslope as the head rises
+        saturated_fraction: ArrayFloat32 = get_saturated_fraction(
+            head_above_stream_m=(
+                head_m.astype(np.float32) - self._stream_elevation_m
+            ).astype(np.float32),
+            land_height_percentiles_m=self._land_height_percentiles_m,
+        )
+        matrix_conductance_m2_per_day: ArrayFloat32 = get_aquifer_drain_conductance(
+            hydraulic_conductivity_m_per_day=self.hydraulic_conductivity_m_per_day[0],
+            thickness_below_stream_m=self._drain_thickness_below_stream_m,
+            height_above_stream_m=height_above_stream_m,
+            hillslope_length_m=get_active_drainage_length_m(
+                self._drain_hillslope_length_m, saturated_fraction
+            ),
+            cell_area_m2=self.grid.var.cell_area,
+        )
+        # The karst part of a cell also drains to the karst conduits, which lie at the
+        # stream level (the springs) between matrix blocks of the conduit spacing (Kovacs
+        # et al., 2005, matrix-restrained flow). The conduits form near the water table
+        # and do not cut through the whole aquifer, so the matrix drains to them as to
+        # the streams: horizontal flow plus the radial resistance near the drain, with
+        # half the conduit spacing as the flow length. The matrix drains to the streams
+        # and the conduits in parallel.
+        conduit_spacing_m: float = self.model.config["hydrology"]["karst"][
+            "conduit_spacing_m"
+        ]
+        conduit_conductance_m2_per_day: ArrayFloat32 = get_aquifer_drain_conductance(
+            hydraulic_conductivity_m_per_day=self.hydraulic_conductivity_m_per_day[0],
+            thickness_below_stream_m=self._drain_thickness_below_stream_m,
+            height_above_stream_m=height_above_stream_m,
+            hillslope_length_m=np.full_like(
+                self._drain_hillslope_length_m, conduit_spacing_m / 2.0
+            ),
+            cell_area_m2=self.grid.var.cell_area,
+        )
+        return (
+            matrix_conductance_m2_per_day
+            + self.hydrology.karst.karst_fraction * conduit_conductance_m2_per_day
+        ).astype(np.float32)
+
+    def get_river_seepage_conductance(
+        self,
+        head_m: ArrayFloat64,
+        river_length_m: ArrayFloat32,
+        river_width_m: ArrayFloat32,
+    ) -> ArrayFloat64:
+        """Get the conductance of the aquifer for river water that seeps into it.
+
+        River water that seeps through the bed of the routed river of a cell must flow
+        sideways through the aquifer to the rest of the cell, where the mean head of the
+        cell is. This is one river in the cell, not the parallel streams of the drain
+        conductance: the cell is a strip on both sides of the river, with half the cell
+        width across the river (cell area / (2 river length)) as the flow length
+        (``get_aquifer_drain_conductance``), the bankfull width of the river as its wetted
+        perimeter and the saturated aquifer below the river as the thickness that carries
+        the water away (the head can be far below the river). The karst conduits are left
+        out: they drain the matrix at the stream level and do not take river water.
+
+        Args:
+            head_m: Mean groundwater head of the top layer per cell (m).
+            river_length_m: Length of the routed river in the cell (m).
+            river_width_m: Bankfull width of the river (m).
+
+        Returns:
+            Conductance per cell (m2/day).
+        """
+        flow_length_m: ArrayFloat32 = (
+            self.grid.var.cell_area / (2.0 * river_length_m)
+        ).astype(np.float32)
+        saturated_thickness_m: ArrayFloat32 = np.minimum(
+            self._drain_thickness_below_stream_m,
+            np.maximum(
+                head_m - self.grid.var.layer_boundary_elevation[1],
+                MIN_SEEPAGE_SATURATED_THICKNESS_M,
+            ).astype(np.float32),
+        )
+        # lake and reservoir cells have no river width (NaN): they take the minimum
+        # wetted perimeter
+        conductance_m2_per_day = get_aquifer_drain_conductance(
+            hydraulic_conductivity_m_per_day=self.hydraulic_conductivity_m_per_day[0],
+            thickness_below_stream_m=saturated_thickness_m,
+            height_above_stream_m=np.zeros_like(saturated_thickness_m),
+            hillslope_length_m=flow_length_m,
+            cell_area_m2=self.grid.var.cell_area,
+            stream_wetted_perimeter_m=np.maximum(
+                np.nan_to_num(river_width_m, nan=0.0), STREAM_WETTED_PERIMETER_M
+            ).astype(np.float32),
+        ).astype(np.float64)
+        return conductance_m2_per_day
+
+    def update_drain_conductance(self, head_m: ArrayFloat64) -> None:
+        """Update the hourly drain conductance used in routing from the current head.
+
+        Args:
+            head_m: Groundwater head of the top layer (m).
+        """
+        self.drain_conductance_m2_per_hour: ArrayFloat64 = (
+            self.get_drainage_conductance(head_m).astype(np.float64) / 24.0
+        )
+
     def initalize_modflow_model(self) -> None:
         """Initialize the ModFlow groundwater simulation model."""
         boundary_heads: ThreeDArrayFloat64 = read_zarr(
@@ -153,11 +796,78 @@ class GroundWater(Module):
         boundary_layer_boundary_elevation: ThreeDArrayFloat64 = read_zarr(
             self.model.files["other"]["groundwater/boundary_layer_boundary_elevation"]
         ).values.astype(np.float64)
+        # same multiplier as the interior conductivity, so flow across the model
+        # boundary is consistent with the flow inside
         boundary_hydraulic_conductivity: ThreeDArrayFloat64 = read_zarr(
             self.model.files["other"]["groundwater/boundary_hydraulic_conductivity"]
-        ).values.astype(np.float64)
+        ).values.astype(np.float64) * np.float64(self.hydraulic_conductivity_multiplier)
+        # Lateral flow through the aquifer: conductivity decreasing with depth. The
+        # drains and the riverbed are at the surface and keep the full conductivity.
+        slope_m_per_m: ArrayFloat32 = self.hydrology.grid.load2d(
+            self.model.files["grid"]["landsurface/slope_m_per_m"]
+        )
+        lateral_hydraulic_conductivity_m_per_day = (
+            self.hydraulic_conductivity_m_per_day
+            * get_conductivity_depth_decay_factor(
+                self.grid.var.layer_boundary_elevation, slope_m_per_m
+            )
+        ).astype(np.float32)
+        # the cells around the model take the slope of the nearest cell of the model
+        slope_2d = np.pad(
+            self.hydrology.grid.decompress(slope_m_per_m, fillvalue=np.nan),
+            1,
+            constant_values=np.nan,
+        )
+        nearest_row, nearest_column = distance_transform_edt(
+            np.isnan(slope_2d), return_distances=False, return_indices=True
+        )
+        boundary_slope_m_per_m = slope_2d[nearest_row, nearest_column]
+        boundary_hydraulic_conductivity = (
+            boundary_hydraulic_conductivity
+            * get_conductivity_depth_decay_factor(
+                boundary_layer_boundary_elevation, boundary_slope_m_per_m
+            )
+        )
+        # The stream level of the cell, from which the head is measured.
+        self._stream_elevation_m: ArrayFloat32 = self.hydrology.grid.load2d(
+            self.model.files["grid"]["routing/river_surface_elevation_m"]
+        ).astype(np.float32)
+        zone_fraction: TwoDArrayFloat32 = self.hydrology.grid.load3d(
+            self.model.files["grid"]["landsurface/elevation_zone_fraction"]
+        ).astype(np.float32)
+        # The head is measured from the stream level of the cell, so the land of each
+        # zone is too: its mean height above that level (see
+        # get_zone_height_above_cell_stream_m), not above its nearest stream.
+        self._zone_height_above_stream_m: TwoDArrayFloat32 = (
+            self.hydrology.grid.compress(
+                get_zone_height_above_cell_stream_m(
+                    subgrid_elevation_m=read_grid(
+                        self.model.files["subgrid"]["landsurface/elevation"], ndim=2
+                    ).astype(np.float64),
+                    subgrid_zones=read_grid(
+                        self.model.files["subgrid"]["landsurface/elevation_zones"],
+                        ndim=2,
+                    ).astype(np.int16),
+                    stream_elevation_m=self.hydrology.grid.decompress(
+                        self._stream_elevation_m
+                    ).astype(np.float64),
+                    n_zones=zone_fraction.shape[0],
+                )
+            )
+        ).astype(np.float32)
+        # Position of each zone along the hillslope (zones ordered from the stream
+        # to the divide), as a fraction of the hillslope length
+        self._zone_position: TwoDArrayFloat32 = get_zone_position_along_hillslope(
+            zone_fraction
+        )
+        self.set_drain_geometry()
+        self.update_drain_conductance(self.grid.var.heads[0])
         self.modflow = ModFlowSimulation(
-            working_directory=self.model.simulation_root_spinup / "modflow_model",
+            # One MODFLOW directory per spinup/run, so parallel runs in one model folder do
+            # not overwrite each other's MODFLOW input files.
+            working_directory=Path(self.model.config["simulation_root"])
+            / self.model.run_name
+            / "modflow_model",
             modflow_bin_folder=self.model.bin_folder / "modflow",
             topography=self.grid.var.elevation,
             gt=self.model.hydrology.grid.gt,
@@ -165,7 +875,7 @@ class GroundWater(Module):
             specific_yield=self.grid.var.specific_yield,
             layer_boundary_elevation=self.grid.var.layer_boundary_elevation,
             basin_mask=self.model.hydrology.grid.mask,
-            hydraulic_conductivity=self.grid.var.groundwater_hydraulic_conductivity_m_per_day,
+            hydraulic_conductivity=lateral_hydraulic_conductivity_m_per_day,
             heads=self.grid.var.heads,
             heads_update_callback=self.heads_update_callback,
             logger=self.model.logger,
@@ -173,28 +883,41 @@ class GroundWater(Module):
             boundary_mask=boundary_mask,
             boundary_layer_boundary_elevation=boundary_layer_boundary_elevation,
             boundary_hydraulic_conductivity=boundary_hydraulic_conductivity,
+            # The drain to the river network is not in MODFLOW: it is computed hourly in
+            # routing (drain_groundwater_to_rivers), in step with the river water level.
             verbose=False,
         )
+        # MODFLOW's own cell area, so the hourly drainage matches its storage exactly
+        self.drain_storage_coefficient_m2: ArrayFloat64 = self.grid.var.specific_yield[
+            0
+        ].astype(np.float64) * self.modflow.area.astype(np.float64)
 
     def step(
         self,
         groundwater_recharge_m: ArrayFloat32,
         groundwater_abstraction_m3: ArrayFloat32,
         capillary_rise_m: ArrayFloat32,
-    ) -> ArrayFloat32:
+        river_seepage_m3: ArrayFloat64,
+        river_drainage_m3: ArrayFloat64,
+    ) -> None:
         """Perform a groundwater model step.
 
         Args:
             groundwater_recharge_m: Recharge to the groundwater (m/step).
             groundwater_abstraction_m3: Groundwater abstraction (m3/step).
             capillary_rise_m: Capillary rise drawn from groundwater (m/step).
-
-        Returns:
-            Baseflow to rivers (m/step).
+            river_seepage_m3: Riverbed seepage into the aquifer during the previous day's
+                routing (m3/step).
+            river_drainage_m3: Groundwater drained to the rivers during the previous day's
+                routing (hourly, see drain_groundwater_to_rivers) (m3/step). Seepage and
+                drainage are netted per cell: a surplus is recharge, a deficit is taken from
+                the aquifer, never more than what the hourly head drained above the drain
+                level.
 
         Raises:
             AssertionError: If total groundwater abstraction exceeds available groundwater storage by more than numerical tolerance.
         """
+        timer: TimingModule = TimingModule("Groundwater")
         assert (groundwater_abstraction_m3 + 1e-7 >= 0).all()
         groundwater_abstraction_m3[groundwater_abstraction_m3 < 0] = 0
         assert (groundwater_recharge_m >= 0).all()
@@ -211,29 +934,44 @@ class GroundWater(Module):
             np.float64
         ) * self.grid.var.cell_area.astype(np.float64)
 
+        net_river_exchange_m3: ArrayFloat64 = river_seepage_m3 - river_drainage_m3
+        net_recharge_m = net_recharge_m + (
+            np.maximum(net_river_exchange_m3, 0.0) / self.grid.var.cell_area
+        ).astype(np.float32)
+
         total_groundwater_abstraction_m3: ArrayFloat64 = (
-            groundwater_abstraction_m3.astype(np.float64) + excess_capillary_rise_m3
+            groundwater_abstraction_m3.astype(np.float64)
+            + excess_capillary_rise_m3
+            + np.maximum(-net_river_exchange_m3, 0.0)
         )
 
+        available_groundwater_m3: ArrayFloat64 = self.modflow.available_groundwater_m3
         excess_storage_m3: ArrayFloat64 = (
-            total_groundwater_abstraction_m3 - self.modflow.available_groundwater_m3
+            total_groundwater_abstraction_m3 - available_groundwater_m3
         )
         epsilon_m3: ArrayFloat64 = (
-            np.float64(1e-4) + np.float64(1e-5) * self.modflow.available_groundwater_m3
+            np.float64(1e-4) + np.float64(1e-5) * available_groundwater_m3
         )
         if (excess_storage_m3 > epsilon_m3).any():
-            max_excess: float = float(excess_storage_m3.max())
+            worst_cell: int = int((excess_storage_m3 - epsilon_m3).argmax())
             raise AssertionError(
                 "Total groundwater abstraction exceeds available groundwater storage by "
-                f"more than numerical tolerance ({max_excess} m3 > tolerance)."
+                f"more than numerical tolerance ({excess_storage_m3[worst_cell]} m3 > "
+                f"tolerance) in cell {worst_cell}: storage "
+                f"{available_groundwater_m3[worst_cell]} m3, wells "
+                f"{groundwater_abstraction_m3[worst_cell]} m3, capillary rise above "
+                f"recharge {excess_capillary_rise_m3[worst_cell]} m3, net river drainage "
+                f"{max(-net_river_exchange_m3[worst_cell], 0.0)} m3."
             )
 
         # Only correct minor floating-point inaccuracies within epsilon tolerance
         epsilon_mask: ArrayBool = excess_storage_m3 > 0
         if epsilon_mask.any():
-            total_groundwater_abstraction_m3[epsilon_mask] = (
-                self.modflow.available_groundwater_m3[epsilon_mask]
-            )
+            total_groundwater_abstraction_m3[epsilon_mask] = available_groundwater_m3[
+                epsilon_mask
+            ]
+
+        timer.finish_split("Recharge & abstraction")
 
         if __debug__:
             groundwater_storage_pre = self.modflow.groundwater_content_m3
@@ -242,7 +980,14 @@ class GroundWater(Module):
             (net_recharge_m * self.grid.var.cell_area).astype(np.float32)
         )
         self.modflow.set_groundwater_abstraction_m3(total_groundwater_abstraction_m3)
+        timer.finish_split("Set MODFLOW forcing")
+
         self.modflow.step()
+        timer.finish_split("MODFLOW solve")
+
+        # the water table above the stream level conducts water to the stream as well, so
+        # the drain conductance for the next day follows the new head
+        self.update_drain_conductance(self.modflow.heads[0])
 
         if __debug__:
             influxes: list[npt.NDArray[np.float64] | np.float64] = [
@@ -251,7 +996,6 @@ class GroundWater(Module):
             ]
             outfluxes: list[npt.NDArray[np.float64] | np.float64] = [
                 total_groundwater_abstraction_m3,
-                self.modflow.drainage_m3.astype(np.float64),
                 self.boundary_outflow_m3,
             ]
 
@@ -265,23 +1009,48 @@ class GroundWater(Module):
                 tolerance=groundwater_recharge_m.size,  # maximum of 1m3 per cell
             )
 
-        groundwater_drainage = self.modflow.drainage_m3 / self.grid.var.cell_area
+        timer.finish_split("Balance check")
 
-        # All groundwater drainage is discharged as baseflow to the river network
-        baseflow = groundwater_drainage.astype(np.float32)
+        # head of the top layer (m above sea level), e.g. for observation wells
+        groundwater_head_top_layer_m: ArrayFloat64 = self.modflow.heads[0]
 
         self.report(locals())
+        timer.finish_split("Reporting")
 
-        return baseflow
+        if self.model.timing:
+            self.model.logger.debug(timer)
 
     @property
-    def groundwater_content_m3(self) -> npt.NDArray[np.float32]:
+    def hydraulic_conductivity_multiplier(self) -> float:
+        """Multiplier on the aquifer hydraulic conductivity from the configuration (-)."""
+        return float(
+            self.model.config["hydrology"]["groundwater"][
+                "hydraulic_conductivity_multiplier"
+            ]
+        )
+
+    @property
+    def hydraulic_conductivity_m_per_day(self) -> npt.NDArray[np.float32]:
+        """Aquifer hydraulic conductivity per layer and cell, including the configured multiplier (m/day).
+
+        The grid variable stores the conductivity without the multiplier.
+        """
+        return (
+            self.grid.var.groundwater_hydraulic_conductivity_m_per_day
+            * np.float32(self.hydraulic_conductivity_multiplier)
+        ).astype(np.float32)
+
+    @property
+    def groundwater_content_m3(self) -> npt.NDArray[np.float64]:
         """Groundwater content in cubic meters.
+
+        Kept in float64: storage is large relative to daily fluxes, so a float32 copy
+        would lose the balance precision.
 
         Returns:
             Groundwater content in cubic meters in active grid cells.
         """
-        return self.modflow.groundwater_content_m3.astype(np.float32)
+        return self.modflow.groundwater_content_m3
 
     @property
     def boundary_inflow_m3(self) -> np.float64:
@@ -321,6 +1090,37 @@ class GroundWater(Module):
             Groundwater depth in active grid cells.
         """
         return self.modflow.groundwater_depth.astype(np.float32)
+
+    def get_groundwater_depth_per_zone(
+        self, HRU_to_grid: npt.NDArray[np.int32], elevation_zone: npt.NDArray[np.int32]
+    ) -> ArrayFloat32:
+        """Depth of the water table below the land surface of each HRU (m).
+
+        A grid cell has one groundwater head, but its land lies at different heights
+        above the streams: the valley bottom close to the water table, the slopes and
+        plateaus far above it. The groundwater of the whole cell is connected, with the
+        water table at the height of the head above the stream level of the cell. The
+        depth to the water table of an HRU is therefore the height of its elevation zone
+        above the stream level of the cell minus the height of the water table above
+        that level at the position of the zone on the hillslope.
+
+        Args:
+            HRU_to_grid: Grid cell of each HRU.
+            elevation_zone: Elevation zone of each HRU, counted from the stream upwards.
+
+        Returns:
+            Depth to the water table per HRU (m).
+        """
+        head_above_stream_m = (
+            self.modflow.heads[0].astype(np.float32) - self._stream_elevation_m
+        )
+        zone_height_m = self._zone_height_above_stream_m[elevation_zone, HRU_to_grid]
+        assert not np.isnan(zone_height_m).any()
+        return get_water_table_depth_per_zone(
+            head_above_stream_m=head_above_stream_m[HRU_to_grid],
+            zone_height_above_stream_m=zone_height_m,
+            zone_position=self._zone_position[elevation_zone, HRU_to_grid],
+        )
 
     def decompress(self, data: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
         """Decompress data from compressed grid format to full grid format.

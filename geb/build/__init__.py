@@ -32,7 +32,7 @@ from shapely.geometry import Point, box, shape
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
-from geb import GEB_PACKAGE_DIR
+from geb import GEB_PACKAGE_DIR, TILE_REQUEST_HEADERS
 from geb.build.data_catalog import DataCatalog
 from geb.build.methods import build_method
 from geb.build.version_updates import get_and_maybe_do_version_updates
@@ -50,6 +50,7 @@ from geb.workflows.raster import (
     create_temp_zarr,
     full_like,
     repeat_grid,
+    snap_to_grid,
 )
 
 from ..workflows.io import (
@@ -1274,7 +1275,8 @@ def create_cluster_visualization_map(
     ctx.add_basemap(
         ax,
         crs=cluster_outlines_mercator.crs,
-        source=ctx.providers.CartoDB.Positron,  # ty:ignore[unresolved-attribute]
+        source=ctx.providers.OpenStreetMap.Mapnik,  # ty:ignore[missing-attribute]
+        headers=TILE_REQUEST_HEADERS,
         alpha=0.5,
         zoom="auto",
     )
@@ -1347,7 +1349,6 @@ def create_multi_basin_configs(
     example_directory: Path = GEB_PACKAGE_DIR / "examples" / from_example
     example_model_config_path: Path = example_directory / "model.yml"
     example_build_config_path: Path = example_directory / "build.yml"
-    example_update_config_path: Path = example_directory / "update.yml"
     if not example_model_config_path.exists():
         raise FileNotFoundError(
             f"Example model.yml not found: {example_model_config_path}"
@@ -1356,14 +1357,10 @@ def create_multi_basin_configs(
         raise FileNotFoundError(
             f"Example build.yml not found: {example_build_config_path}"
         )
-    if not example_update_config_path.exists():
-        raise FileNotFoundError(
-            f"Example update.yml not found: {example_update_config_path}"
-        )
 
     top_level_config_path: Path = working_directory / "model.yml"
     top_level_build_config_path: Path = working_directory / "build.yml"
-    top_level_update_config_path: Path = working_directory / "update.yml"
+    top_level_region_config_path: Path = working_directory / "region.yml"
 
     print("Creating build.yml in main init multiple directory...")
     top_level_build_config_path.write_text(
@@ -1376,12 +1373,11 @@ def create_multi_basin_configs(
     top_level_config_path.write_text(example_model_config_path.read_text())
 
     print(f"Created model.yml in {working_directory}")
-    print("Creating update.yml in init_multiple_dir directory...")
-    top_level_update_config_path.write_text(
-        f'inherits: "{{GEB_PACKAGE_DIR}}/examples/{from_example}/update.yml"\n'
+    print("Creating region.yml in init_multiple_dir directory...")
+    top_level_region_config_path.write_text(
+        (example_directory / "region.yml").read_text()
     )
-
-    print(f"Created update.yml in {working_directory}")
+    print(f"Created region.yml in {working_directory}")
 
     print("Creating cluster directories and configuration files...")
     cluster_directories: list[Path] = []
@@ -1403,13 +1399,6 @@ def create_multi_basin_configs(
         base_build_config: dict[str, str] = {"inherits": relative_build_config}
         write_params(base_build_config, base_build_config_path)
 
-        relative_update_config: str = os.path.relpath(
-            top_level_update_config_path, base_dir
-        )
-        base_update_config_path: Path = base_dir / "update.yml"
-        base_update_config: dict[str, str] = {"inherits": relative_update_config}
-        write_params(base_update_config, base_update_config_path)
-
         relative_model_config: str = os.path.relpath(top_level_config_path, base_dir)
         base_model_config_path: Path = base_dir / "model.yml"
         cluster_subbasin_ids: list[int] = [int(subbasin_id) for subbasin_id in cluster]
@@ -1423,12 +1412,15 @@ def create_multi_basin_configs(
 
         model_config: dict[str, Any] = {
             "inherits": relative_model_config,
-            "general": {"region": {"subbasin": cluster_subbasin_ids}},
         }
         if total_basin_area_km2 is not None:
             model_config["basin"] = {"total_area_km2": round(total_basin_area_km2, 2)}
 
         write_params(model_config, base_model_config_path)
+
+        base_region_config_path: Path = base_dir / "region.yml"
+        region_config: dict[str, Any] = {"subbasin": cluster_subbasin_ids}
+        write_params(region_config, base_region_config_path)
 
         print(
             f"  Created configuration files in {base_dir.relative_to(working_directory)}"
@@ -1696,7 +1688,7 @@ def create_riverine_mask(
         ldd.values,
         ftype="d8",
         mask=riverine_mask.values,
-        transform=np.array(ldd.rio.transform(recalc=True)),
+        transform=ldd.rio.transform(recalc=True),
         latlon=True,  # hydrography is specified in latlon
     )
 
@@ -2041,7 +2033,7 @@ class GEBModel(
         ldd_network = pyflwdir.from_array(
             ldd.values,
             ftype="d8",
-            transform=np.array(ldd.rio.transform(recalc=True)),
+            transform=ldd.rio.transform(recalc=True),
             latlon=True,
         )
 
@@ -2067,8 +2059,8 @@ class GEBModel(
             ).tolist()
             subbasins_grid = ldd_network.basins(
                 xy=(
-                    [lon for lon, lat in outlet_lonlats],
-                    [lat for lon, lat in outlet_lonlats],
+                    np.array([lon for lon, lat in outlet_lonlats]),
+                    np.array([lat for lon, lat in outlet_lonlats]),
                 ),
                 ids=rivers_outlets_for_basins.index,
             ).astype(np.int32)
@@ -2162,6 +2154,9 @@ class GEBModel(
         )
 
         assert ldd_elevation.shape == ldd.shape == mask.shape
+        # Elevation and flow direction tiles can have coordinates that differ by
+        # floating-point noise, which makes the exact-join xr.where below fail.
+        ldd_elevation = snap_to_grid(ldd_elevation, ldd)
 
         ldd_elevation: xr.DataArray = xr.where(
             mask,
@@ -2212,7 +2207,7 @@ class GEBModel(
         flow_raster: pyflwdir.FlwdirRaster = pyflwdir.from_array(
             ldd.values,
             ftype="d8",
-            transform=np.array(ldd.rio.transform(recalc=True)),
+            transform=ldd.rio.transform(recalc=True),
             latlon=True,
         )
 
@@ -2381,7 +2376,7 @@ class GEBModel(
         flow_raster = pyflwdir.from_array(
             d8_original_data,
             ftype="d8",
-            transform=np.array(transform),
+            transform=transform,
             latlon=True,  # hydrography is specified in latlon
             mask=d8_original_data
             != d8_original.attrs["_FillValue"],  # this mask is True within study area

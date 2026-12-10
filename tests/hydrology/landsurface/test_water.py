@@ -1,34 +1,43 @@
 """Tests for scalar soil water functions in GEB."""
 
+import math
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pytest
 
 from geb.geb_types import ArrayFloat32
 from geb.hydrology.landcovers import (
+    FOREST,
+    GRASSLAND_LIKE,
     NON_PADDY_IRRIGATED,
     OPEN_WATER,
     PADDY_IRRIGATED,
     SEALED,
 )
+from geb.hydrology.landsurface.energy import (
+    get_temperature_and_frozen_fraction_from_enthalpy_scalar,
+)
 from geb.hydrology.landsurface.water import (
     FORCING_SOURCE_SIGMA_DEFAULTS,
     add_water_to_topwater_and_evaporate_open_water,
     calculate_depression_spillover_runoff,
-    calculate_variable_source_area_fraction,
+    calculate_hillslope_saturated_area_fraction,
     generate_rainfall_lookup_table,
     get_bubbling_pressure_m_positive,
+    get_bulk_density_with_organic_matter,
+    get_field_capacity_saturation,
+    get_hillslope_store_filling,
+    get_macropore_conductivity_jarvis,
     get_pore_size_index_brakensiek,
-    get_pore_size_index_wosten,
     get_soil_moisture_at_pressure,
+    get_surface_crust_factor,
     infiltration,
     kv_brakensiek,
-    kv_cosby,
-    kv_wosten,
+    set_specific_retention,
     thetar_brakensiek,
     thetas_toth,
-    thetas_wosten,
 )
 
 from ...testconfig import output_folder
@@ -37,6 +46,42 @@ output_folder_water: Path = output_folder / "water"
 output_folder_water.mkdir(exist_ok=True, parents=True)
 
 DEFAULT_TEST_LUT = generate_rainfall_lookup_table(sigma=0.8)
+
+
+def field_capacity_m(
+    ws: ArrayFloat32,
+    wres: ArrayFloat32,
+    saturated_hydraulic_conductivity_m_per_s: ArrayFloat32,
+    lambda_pore_size_distribution: ArrayFloat32,
+) -> ArrayFloat32:
+    """Water content at field capacity per layer, from the drainage flux criterion.
+
+    As the land surface model sets it (get_field_capacity_saturation), without the
+    wilting-point floor, so the tests see the same field capacity as before
+    infiltration took it as an input.
+
+    Args:
+        ws: Saturated water content per layer (m).
+        wres: Residual water content per layer (m).
+        saturated_hydraulic_conductivity_m_per_s: Saturated conductivity per layer
+            (m/s).
+        lambda_pore_size_distribution: Brooks-Corey pore size index per layer (-).
+
+    Returns:
+        Water content at field capacity per layer (m).
+    """
+    ws = np.asarray(ws, dtype=np.float32)
+    wres = np.asarray(wres, dtype=np.float32)
+    saturation: ArrayFloat32 = get_field_capacity_saturation(
+        saturated_hydraulic_conductivity_m_per_s=np.broadcast_to(
+            np.asarray(saturated_hydraulic_conductivity_m_per_s, dtype=np.float32),
+            ws.shape,
+        ),
+        lambda_=np.broadcast_to(
+            np.asarray(lambda_pore_size_distribution, dtype=np.float32), ws.shape
+        ),
+    )
+    return (wres + saturation * (ws - wres)).astype(np.float32)
 
 
 def test_calculate_depression_spillover_runoff() -> None:
@@ -205,12 +250,16 @@ def test_infiltration() -> None:
         _,
         _,
         updated_enthalpy,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         np.zeros_like(ws),
+        field_capacity_m(
+            ws, np.zeros_like(ws), saturated_hydraulic_conductivity_m_per_s, lam_arr
+        ),
         saturated_hydraulic_conductivity_m_per_s,
-        np.float32(0.0),  # groundwater_toplayer_conductivity_m_per_s
+        np.float32(0.0),  # substrate_conductivity_m_per_s
         land_use_type,
         w,
         topwater,
@@ -222,11 +271,20 @@ def test_infiltration() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=initial_enthalpy,
-        solid_heat_capacity_top_layer_J_per_m2_K=np.float32(100000.0),
+        soil_enthalpy_J_per_m2=np.full(len(w), initial_enthalpy, dtype=np.float32),
+        solid_heat_capacity_J_per_m2_K=np.full(len(w), 100000.0, dtype=np.float32),
         rain_temperature_C=rain_temp,
         new_surface_water_input_m=topwater,
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     # Check that some water was infiltrated
@@ -252,14 +310,14 @@ def test_infiltration() -> None:
     assert np.all(w >= 0.0)
     assert np.all(w <= ws)
 
-    # Test case 2: Fully frozen top layer with no new liquid heat input.
-    # Use an enthalpy state that is consistent with a fully frozen thin top layer,
-    # otherwise the default zero-enthalpy fallback represents unfrozen conditions.
-    w = np.array([0.002, 0.1, 0.1, 0.1, 0.1, 0.1], dtype=np.float32)
+    # Test case 2: Top layer frozen when (nearly) saturated, with no new liquid heat input:
+    # ice fills its pores (frost table). Use an enthalpy state that freezes all water in
+    # every layer, otherwise the default zero-enthalpy fallback represents unfrozen conditions.
+    w = np.array([0.297, 0.1, 0.1, 0.1, 0.1, 0.1], dtype=np.float32)
     topwater = np.float32(0.005)
     frozen_fraction_top_layer = np.float32(1.0)
     topwater_pre = topwater
-    soil_enthalpy_top_layer_J_per_m2 = np.float32(-700000.0)
+    soil_enthalpy_top_layer_J_per_m2 = np.float32(-0.297 * 1000.0 * 334000.0 - 500000.0)
     solid_heat_capacity_top_layer_J_per_m2_K = np.float32(100000.0)
 
     (
@@ -272,12 +330,16 @@ def test_infiltration() -> None:
         _,
         _,
         _,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         np.zeros_like(ws),
+        field_capacity_m(
+            ws, np.zeros_like(ws), saturated_hydraulic_conductivity_m_per_s, lam_arr
+        ),
         saturated_hydraulic_conductivity_m_per_s,
-        np.float32(0.0),  # groundwater_toplayer_conductivity_m_per_s
+        np.float32(0.0),  # substrate_conductivity_m_per_s
         land_use_type,
         w,
         topwater,
@@ -289,14 +351,27 @@ def test_infiltration() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=soil_enthalpy_top_layer_J_per_m2,
-        solid_heat_capacity_top_layer_J_per_m2_K=solid_heat_capacity_top_layer_J_per_m2_K,
+        soil_enthalpy_J_per_m2=np.full(
+            len(w), soil_enthalpy_top_layer_J_per_m2, dtype=np.float32
+        ),
+        solid_heat_capacity_J_per_m2_K=np.full(
+            len(w), solid_heat_capacity_top_layer_J_per_m2_K, dtype=np.float32
+        ),
         rain_temperature_C=np.float32(0.0),
         new_surface_water_input_m=np.float32(0.0),
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
-    # No infiltration on a fully frozen top layer without advected heat input.
+    # No infiltration into an ice-filled top layer without advected heat input.
     assert infiltration_amount < np.float32(1e-8)
     assert groundwater_recharge == 0.0
     # All water should go to direct runoff
@@ -320,12 +395,16 @@ def test_infiltration() -> None:
         _,
         _,
         _,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         np.zeros_like(ws),
+        field_capacity_m(
+            ws, np.zeros_like(ws), saturated_hydraulic_conductivity_m_per_s, lam_arr
+        ),
         saturated_hydraulic_conductivity_m_per_s,
-        np.float32(0.0),  # groundwater_toplayer_conductivity_m_per_s
+        np.float32(0.0),  # substrate_conductivity_m_per_s
         land_use_type,
         w,
         topwater,
@@ -337,11 +416,24 @@ def test_infiltration() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=soil_enthalpy_top_layer_J_per_m2,
-        solid_heat_capacity_top_layer_J_per_m2_K=solid_heat_capacity_top_layer_J_per_m2_K,
+        soil_enthalpy_J_per_m2=np.full(
+            len(w), soil_enthalpy_top_layer_J_per_m2, dtype=np.float32
+        ),
+        solid_heat_capacity_J_per_m2_K=np.full(
+            len(w), solid_heat_capacity_top_layer_J_per_m2_K, dtype=np.float32
+        ),
         rain_temperature_C=np.float32(0.0),
         new_surface_water_input_m=np.float32(0.0),
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     assert infiltration_amount > 0.0
@@ -371,10 +463,14 @@ def test_infiltration() -> None:
         _,
         _,
         updated_soil_enthalpy_top_layer_J_per_m2,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         np.zeros_like(ws),
+        field_capacity_m(
+            ws, np.zeros_like(ws), saturated_hydraulic_conductivity_m_per_s, lam_arr
+        ),
         saturated_hydraulic_conductivity_m_per_s,
         np.float32(0.0),
         np.int32(NON_PADDY_IRRIGATED),
@@ -388,11 +484,24 @@ def test_infiltration() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=soil_enthalpy_top_layer_J_per_m2,
-        solid_heat_capacity_top_layer_J_per_m2_K=solid_heat_capacity_top_layer_J_per_m2_K,
+        soil_enthalpy_J_per_m2=np.full(
+            len(w), soil_enthalpy_top_layer_J_per_m2, dtype=np.float32
+        ),
+        solid_heat_capacity_J_per_m2_K=np.full(
+            len(w), solid_heat_capacity_top_layer_J_per_m2_K, dtype=np.float32
+        ),
         rain_temperature_C=np.float32(20.0),
         new_surface_water_input_m=topwater,
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     assert infiltration_amount > 0.0
@@ -415,10 +524,14 @@ def test_infiltration() -> None:
         _,
         _,
         updated_enthalpy_without_new_input_J_per_m2,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         np.zeros_like(ws),
+        field_capacity_m(
+            ws, np.zeros_like(ws), saturated_hydraulic_conductivity_m_per_s, lam_arr
+        ),
         saturated_hydraulic_conductivity_m_per_s,
         np.float32(0.0),
         np.int32(NON_PADDY_IRRIGATED),
@@ -432,11 +545,24 @@ def test_infiltration() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=initial_enthalpy_J_per_m2,
-        solid_heat_capacity_top_layer_J_per_m2_K=solid_heat_capacity_top_layer_J_per_m2_K,
+        soil_enthalpy_J_per_m2=np.full(
+            len(w), initial_enthalpy_J_per_m2, dtype=np.float32
+        ),
+        solid_heat_capacity_J_per_m2_K=np.full(
+            len(w), solid_heat_capacity_top_layer_J_per_m2_K, dtype=np.float32
+        ),
         rain_temperature_C=np.float32(20.0),
         new_surface_water_input_m=np.float32(0.0),
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     assert updated_enthalpy_without_new_input_J_per_m2 == initial_enthalpy_J_per_m2
@@ -458,12 +584,16 @@ def test_infiltration() -> None:
         _,
         _,
         _,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         np.zeros_like(ws),
+        field_capacity_m(
+            ws, np.zeros_like(ws), saturated_hydraulic_conductivity_m_per_s, lam_arr
+        ),
         saturated_hydraulic_conductivity_m_per_s,
-        np.float32(0.0),  # groundwater_toplayer_conductivity_m_per_s
+        np.float32(0.0),  # substrate_conductivity_m_per_s
         land_use_type,
         w,
         topwater,
@@ -475,11 +605,20 @@ def test_infiltration() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=np.float32(0.0),
-        solid_heat_capacity_top_layer_J_per_m2_K=np.float32(100000.0),
+        soil_enthalpy_J_per_m2=np.zeros(len(w), dtype=np.float32),
+        solid_heat_capacity_J_per_m2_K=np.full(len(w), 100000.0, dtype=np.float32),
         rain_temperature_C=np.float32(0.0),
         new_surface_water_input_m=np.float32(0.0),
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     # No infiltration on open water; topwater becomes direct runoff.
@@ -500,10 +639,14 @@ def test_infiltration() -> None:
         _,
         _,
         _,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         np.zeros_like(ws),
+        field_capacity_m(
+            ws, np.zeros_like(ws), saturated_hydraulic_conductivity_m_per_s, lam_arr
+        ),
         saturated_hydraulic_conductivity_m_per_s,
         np.float32(0.0),
         land_use_type,
@@ -517,11 +660,20 @@ def test_infiltration() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=np.float32(0.0),
-        solid_heat_capacity_top_layer_J_per_m2_K=np.float32(100000.0),
+        soil_enthalpy_J_per_m2=np.zeros(len(w), dtype=np.float32),
+        solid_heat_capacity_J_per_m2_K=np.full(len(w), 100000.0, dtype=np.float32),
         rain_temperature_C=np.float32(0.0),
         new_surface_water_input_m=np.float32(0.0),
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
     assert infiltration_amount > 0.0
 
@@ -541,12 +693,16 @@ def test_infiltration() -> None:
         _,
         _,
         _,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         np.zeros_like(ws),
+        field_capacity_m(
+            ws, np.zeros_like(ws), saturated_hydraulic_conductivity_m_per_s, lam_arr
+        ),
         saturated_hydraulic_conductivity_m_per_s,
-        np.float32(0.0),  # groundwater_toplayer_conductivity_m_per_s
+        np.float32(0.0),  # substrate_conductivity_m_per_s
         land_use_type,
         w,
         topwater,
@@ -558,11 +714,20 @@ def test_infiltration() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=np.float32(0.0),
-        solid_heat_capacity_top_layer_J_per_m2_K=np.float32(100000.0),
+        soil_enthalpy_J_per_m2=np.zeros(len(w), dtype=np.float32),
+        solid_heat_capacity_J_per_m2_K=np.full(len(w), 100000.0, dtype=np.float32),
         rain_temperature_C=np.float32(0.0),
         new_surface_water_input_m=np.float32(0.0),
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     # No infiltration possible
@@ -589,12 +754,16 @@ def test_infiltration() -> None:
         _,
         _,
         _,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         np.zeros_like(ws),
+        field_capacity_m(
+            ws, np.zeros_like(ws), saturated_hydraulic_conductivity_m_per_s, lam_arr
+        ),
         saturated_hydraulic_conductivity_m_per_s,
-        np.float32(0.0),  # groundwater_toplayer_conductivity_m_per_s
+        np.float32(0.0),  # substrate_conductivity_m_per_s
         land_use_type,
         w,
         topwater,
@@ -606,11 +775,20 @@ def test_infiltration() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=np.float32(0.0),
-        solid_heat_capacity_top_layer_J_per_m2_K=np.float32(100000.0),
+        soil_enthalpy_J_per_m2=np.zeros(len(w), dtype=np.float32),
+        solid_heat_capacity_J_per_m2_K=np.full(len(w), 100000.0, dtype=np.float32),
         rain_temperature_C=np.float32(0.0),
         new_surface_water_input_m=np.float32(0.0),
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     # No infiltration on open water; remaining topwater becomes direct runoff.
@@ -635,12 +813,16 @@ def test_infiltration() -> None:
         _,
         _,
         _,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         np.zeros_like(ws),
+        field_capacity_m(
+            ws, np.zeros_like(ws), saturated_hydraulic_conductivity_m_per_s, lam_arr
+        ),
         saturated_hydraulic_conductivity_m_per_s,
-        np.float32(0.0),  # groundwater_toplayer_conductivity_m_per_s
+        np.float32(0.0),  # substrate_conductivity_m_per_s
         land_use_type,
         w,
         topwater,
@@ -652,11 +834,20 @@ def test_infiltration() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=np.float32(0.0),
-        solid_heat_capacity_top_layer_J_per_m2_K=np.float32(100000.0),
+        soil_enthalpy_J_per_m2=np.zeros(len(w), dtype=np.float32),
+        solid_heat_capacity_J_per_m2_K=np.full(len(w), 100000.0, dtype=np.float32),
         rain_temperature_C=np.float32(0.0),
         new_surface_water_input_m=np.float32(0.0),
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     # Should infiltrate up to capacity, then pond up to 0.05m before runoff
@@ -687,12 +878,16 @@ def test_infiltration() -> None:
         _,
         _,
         _,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         np.zeros_like(ws),
+        field_capacity_m(
+            ws, np.zeros_like(ws), saturated_hydraulic_conductivity_m_per_s, lam_arr
+        ),
         saturated_hydraulic_conductivity_m_per_s,
-        np.float32(0.0),  # groundwater_toplayer_conductivity_m_per_s
+        np.float32(0.0),  # substrate_conductivity_m_per_s
         land_use_type,
         w,
         topwater,
@@ -704,11 +899,20 @@ def test_infiltration() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=np.float32(0.0),
-        solid_heat_capacity_top_layer_J_per_m2_K=np.float32(100000.0),
+        soil_enthalpy_J_per_m2=np.zeros(len(w), dtype=np.float32),
+        solid_heat_capacity_J_per_m2_K=np.full(len(w), 100000.0, dtype=np.float32),
         rain_temperature_C=np.float32(0.0),
         new_surface_water_input_m=np.float32(0.0),
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     # Infiltration should happen into lower unsaturated layers
@@ -719,7 +923,7 @@ def test_infiltration() -> None:
 def test_infiltration_groundwater_recharge_is_capped_by_groundwater_conductivity() -> (
     None
 ):
-    """Test that infiltration() computes groundwater recharge with a conductivity cap.
+    """Test that infiltration( karst_bypass_fraction=np.float32(0.0)) computes groundwater recharge with a conductivity cap.
 
     Notes:
         This checks only the bottom-layer drainage component implemented in
@@ -740,7 +944,7 @@ def test_infiltration_groundwater_recharge_is_capped_by_groundwater_conductivity
     # so incoming topwater can only pass to groundwater (capped) or become runoff.
     w = ws.copy()
     topwater_m = np.float32(0.06)
-    groundwater_toplayer_conductivity_m_per_s = np.float32(0.02 / 3600.0)
+    substrate_conductivity_m_per_s = np.float32(0.02 / 3600.0)
     total_soil_depth_m = np.float32(np.sum(soil_layer_height_m))
 
     very_high_topwater = topwater_m * 10
@@ -754,12 +958,16 @@ def test_infiltration_groundwater_recharge_is_capped_by_groundwater_conductivity
         _,
         _,
         _,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         wres,
+        field_capacity_m(
+            ws, wres, saturated_hydraulic_conductivity_m_per_s * 1000, lambda_param
+        ),
         saturated_hydraulic_conductivity_m_per_s * 1000,  # very high soil conductivity
-        groundwater_toplayer_conductivity_m_per_s,
+        substrate_conductivity_m_per_s,
         np.int32(NON_PADDY_IRRIGATED),
         w,
         very_high_topwater,  # very high topwater
@@ -771,19 +979,25 @@ def test_infiltration_groundwater_recharge_is_capped_by_groundwater_conductivity
         bubbling_pressure_m_positive,
         soil_layer_height_m,
         lambda_param,
-        np.float32(0.0),
-        np.float32(100000.0),
+        np.zeros(len(ws), dtype=np.float32),
+        np.full(len(ws), 100000.0, dtype=np.float32),
         np.float32(0.0),
         very_high_topwater,  # new_surface_water_input_m
         rainfall_lookup_table=DEFAULT_TEST_LUT,
         distribute_rainfall_lognormally=False,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     assert infiltration_amount == 0.0
-    assert (
-        abs(groundwater_recharge - groundwater_toplayer_conductivity_m_per_s * 3600)
-        < 1e-6
-    )
+    assert abs(groundwater_recharge - substrate_conductivity_m_per_s * 3600) < 1e-6
     assert (
         abs(
             direct_runoff
@@ -804,6 +1018,9 @@ def test_infiltration_groundwater_recharge_is_capped_by_groundwater_conductivity
         np.int64(42),
         ws,
         wres,
+        field_capacity_m(
+            ws, wres, saturated_hydraulic_conductivity_m_per_s, lambda_param
+        ),
         saturated_hydraulic_conductivity_m_per_s,
         gw_ksat_high,
         np.int32(NON_PADDY_IRRIGATED),
@@ -817,12 +1034,21 @@ def test_infiltration_groundwater_recharge_is_capped_by_groundwater_conductivity
         bubbling_pressure_m_positive,
         soil_layer_height_m,
         lambda_param,
-        np.float32(0.0),
-        np.float32(100000.0),
+        np.zeros(len(ws), dtype=np.float32),
+        np.full(len(ws), 100000.0, dtype=np.float32),
         np.float32(0.0),
         np.float32(0.0),
         rainfall_lookup_table=DEFAULT_TEST_LUT,
         distribute_rainfall_lognormally=False,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
     runoff_high = res_high[1]
     recharge_high = res_high[2]
@@ -833,6 +1059,9 @@ def test_infiltration_groundwater_recharge_is_capped_by_groundwater_conductivity
         np.int64(42),
         ws,
         wres,
+        field_capacity_m(
+            ws, wres, saturated_hydraulic_conductivity_m_per_s, lambda_param
+        ),
         saturated_hydraulic_conductivity_m_per_s,
         gw_ksat_low,
         np.int32(NON_PADDY_IRRIGATED),
@@ -846,11 +1075,20 @@ def test_infiltration_groundwater_recharge_is_capped_by_groundwater_conductivity
         bubbling_pressure_m_positive,
         soil_layer_height_m,
         lambda_param,
-        np.float32(0.0),
-        np.float32(100000.0),
+        np.zeros(len(ws), dtype=np.float32),
+        np.full(len(ws), 100000.0, dtype=np.float32),
         np.float32(0.0),
         np.float32(0.0),
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
     runoff_low = res_low[1]
     recharge_low = res_low[2]
@@ -957,10 +1195,13 @@ def test_infiltration_variable_runoff_integration() -> None:
     h_arr = np.full_like(ws, 0.1)  # Assume layer height
     lam_arr = np.full_like(ws, 0.5)
 
-    topwater_rem, runoff_variable, _, infil_variable, _, _, _, _, _ = infiltration(
+    topwater_rem, runoff_variable, _, infil_variable, _, _, _, _, _, _ = infiltration(
         np.int64(42),
         ws,
         np.zeros_like(ws),
+        field_capacity_m(
+            ws, np.zeros_like(ws), saturated_hydraulic_conductivity_m_per_s, lam_arr
+        ),
         saturated_hydraulic_conductivity_m_per_s,
         np.float32(0.0),
         land_use_type,
@@ -974,11 +1215,20 @@ def test_infiltration_variable_runoff_integration() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        np.float32(0.0),
-        np.float32(100000.0),
+        np.zeros(len(ws), dtype=np.float32),
+        np.full(len(ws), 100000.0, dtype=np.float32),
         np.float32(0.0),
         topwater,
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     # Variable runoff is enabled, so runoff expected given spatial variability
@@ -1011,10 +1261,16 @@ def test_infiltration_variable_runoff_plot() -> None:
         runoff_results = []
         infiltration_results = []
         for rainfall_amount in rainfall_amounts_m:
-            _, direct_runoff, _, infiltration_amount, _, _, _, _, _ = infiltration(
+            _, direct_runoff, _, infiltration_amount, _, _, _, _, _, _ = infiltration(
                 np.int64(42),
                 ws,
                 np.zeros_like(ws),
+                field_capacity_m(
+                    ws,
+                    np.zeros_like(ws),
+                    saturated_hydraulic_conductivity_m_per_s,
+                    lam_arr,
+                ),
                 saturated_hydraulic_conductivity_m_per_s,
                 np.float32(0.0),
                 land_use_type,
@@ -1028,11 +1284,20 @@ def test_infiltration_variable_runoff_plot() -> None:
                 bub_arr,
                 soil_layer_height,
                 lam_arr,
-                np.float32(0.0),
-                np.float32(100000.0),
+                np.zeros(len(ws), dtype=np.float32),
+                np.full(len(ws), 100000.0, dtype=np.float32),
                 np.float32(0.0),
                 np.float32(rainfall_amount),
                 rainfall_lookup_table=DEFAULT_TEST_LUT,
+                dunne_effective_saturation=np.float32(0.0),
+                surface_crust_factor=np.float32(0.2),
+                macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+                karst_bypass_fraction=np.float32(0.0),
+                macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+                macropore_storage_m=np.zeros(1, dtype=np.float32),
+                macropore_capacity_m=np.float32(1.0),
+                structural_depth_m=np.float32(2.0),
+                structure_reaches_regolith=True,
             )
             runoff_results.append(direct_runoff * 1000)  # Convert to mm for plotting
             infiltration_results.append(
@@ -1064,7 +1329,7 @@ def test_infiltration_variable_runoff_plot() -> None:
 
 
 def test_pedotransfer_functions_consistency() -> None:
-    """Test consistency between different pedotransfer functions for typical soils."""
+    """Test the pedotransfer functions for typical soils."""
     # Define typical soil types with their properties
     # Composition: sand, clay, silt (must sum to 100)
     # Other props: bulk_density (g/cm3), organic_carbon (%)
@@ -1129,7 +1394,7 @@ def test_pedotransfer_functions_consistency() -> None:
 
     print()
     print(
-        f"{'Soil Type':<15} | {'Kv Brakensiek':<15} | {'Kv Wosten':<15} | {'Kv Cosby':<15} | {'Thetas Toth':<15} | {'Thetas Wosten':<15} | {'Thetar':<15} | {'Bubbling P':<15} | {'Psi Index B':<15} | {'Psi Index W':<15}"
+        f"{'Soil Type':<15} | {'Kv Brakensiek':<15} | {'Thetas Toth':<15} | {'Thetar':<15} | {'Bubbling P':<15} | {'Psi Index B':<15}"
     )
     print("-" * 160)
 
@@ -1156,36 +1421,15 @@ def test_pedotransfer_functions_consistency() -> None:
             silt=silt,
         )
 
-        thetas_val_wosten = thetas_wosten(
-            clay=clay,
-            bulk_density_kg_per_dm3=bulk_density_kg_per_dm3,
-            silt=silt,
-            organic_carbon_percentage=organic_carbon_percentage,
-            is_topsoil=is_top_soil,
-        )
-
         # Check if Thetas values are reasonable (0 to 1)
         assert 0.3 < thetas_val_toth[0] < 0.8, (
             f"Thetas Toth out of range for {name}: {thetas_val_toth[0]}"
         )
-        assert 0.3 < thetas_val_wosten[0] < 0.8, (
-            f"Thetas Wosten out of range for {name}: {thetas_val_wosten[0]}"
-        )
 
         # Calculate Hydraulic Conductivity (Kv)
         kv_b = kv_brakensiek(thetas=thetas_val_toth, clay=clay, sand=sand)
-        kv_w = kv_wosten(
-            silt=silt,
-            clay=clay,
-            bulk_density_kg_per_dm3=bulk_density_kg_per_dm3,
-            organic_carbon_percentage=organic_carbon_percentage,
-            is_topsoil=is_top_soil,
-        )
-        kv_c = kv_cosby(sand=sand, clay=clay)
 
         val_b = kv_b[0]
-        val_w = kv_w[0]
-        val_c = kv_c[0]
 
         # Additional parameters
         thetar = thetar_brakensiek(sand=sand, clay=clay, thetas=thetas_val_toth)
@@ -1195,58 +1439,22 @@ def test_pedotransfer_functions_consistency() -> None:
         psi_index_b = get_pore_size_index_brakensiek(
             sand=sand, thetas=thetas_val_toth, clay=clay
         )
-        psi_index_w = get_pore_size_index_wosten(
-            clay=clay,
-            silt=silt,
-            organic_carbon_percentage=organic_carbon_percentage,
-            bulk_density_kg_per_dm3=bulk_density_kg_per_dm3,
-            is_top_soil=is_top_soil,
-        )
 
         print(
-            f"{name:<15} | {val_b:.2e}        | {val_w:.2e}        | {val_c:.2e}        | {thetas_val_toth[0]:.4f}          | {thetas_val_wosten[0]:.4f}          | {thetar[0]:.4f}          | {bubbling_pressure_m_positive[0]:.2f}           | {psi_index_b[0]:.4f}          | {psi_index_w[0]:.4f}"
+            f"{name:<15} | {val_b:.2e}        | {thetas_val_toth[0]:.4f}          | {thetar[0]:.4f}          | {bubbling_pressure_m_positive[0]:.2f}           | {psi_index_b[0]:.4f}"
         )
 
         # Store results for cross-soil comparison
         results[name] = {
             "kv_b": val_b,
-            "kv_w": val_w,
-            "kv_c": val_c,
             "thetar": thetar[0],
             "thetas_toth": thetas_val_toth[0],
-            "thetas_wosten": thetas_val_wosten[0],
             "bubbling_pressure": bubbling_pressure_m_positive[0],
             "psi_index_b": psi_index_b[0],
-            "psi_index_w": psi_index_w[0],
         }
 
         # Check if Kv values are positive
         assert val_b > 0
-        assert val_w > 0
-        assert val_c > 0
-
-        # Check order of magnitude consistency
-        # We allow for some deviation, e.g., 1-2 orders of magnitude, as these are empirical functions
-        # and can vary significantly. However, they shouldn't be wildly different (e.g. 1e-5 vs 1e-9).
-
-        # Using log10 to compare orders of magnitude
-        log_b = np.log10(val_b)
-        log_w = np.log10(val_w)
-        log_c = np.log10(val_c)
-
-        # For clayey soils, allow larger tolerance due to known discrepancies between Brakensiek and others
-        # Brakensiek is known to give lower Kv for clays
-        if name == "Clay" or name == "Clay Loam":
-            brakensiek_tollerance = 2.5
-        else:
-            brakensiek_tollerance = 1.0
-        assert abs(log_b - log_w) < brakensiek_tollerance, (
-            f"Kv mismatch Brakensiek vs Wosten for {name}"
-        )
-        assert abs(log_b - log_c) < brakensiek_tollerance, (
-            f"Kv mismatch Brakensiek vs Cosby for {name}"
-        )
-        assert abs(log_w - log_c) < 1.0, f"Kv mismatch Wosten vs Cosby for {name}"
 
         # Additional checks for other parameters
         assert 0 < thetar[0] < thetas_val_toth[0], f"Thetar invalid for {name}"
@@ -1254,18 +1462,11 @@ def test_pedotransfer_functions_consistency() -> None:
             f"Bubbling pressure invalid for {name}"
         )
         assert psi_index_b[0] > 0, f"Pore size index Brakensiek invalid for {name}"
-        assert psi_index_w[0] > 0, f"Pore size index Wosten invalid for {name}"
 
     # Cross-soil consistency checks
     # Sand should have higher conductivity than Clay
     assert results["Sand"]["kv_b"] > results["Clay"]["kv_b"], (
         "Sand should be more conductive than Clay (Brakensiek)"
-    )
-    assert results["Sand"]["kv_w"] > results["Clay"]["kv_w"], (
-        "Sand should be more conductive than Clay (Wosten)"
-    )
-    assert results["Sand"]["kv_c"] > results["Clay"]["kv_c"], (
-        "Sand should be more conductive than Clay (Cosby)"
     )
 
     # Clay should have higher bubbling pressure (suction) than Sand
@@ -1287,9 +1488,6 @@ def test_pedotransfer_functions_consistency() -> None:
     # (Due to lower bulk density and structure)
     assert results["Clay"]["thetas_toth"] > results["Sand"]["thetas_toth"], (
         "Clay should have higher Thetas than Sand (Toth)"
-    )
-    assert results["Clay"]["thetas_wosten"] > results["Sand"]["thetas_wosten"], (
-        "Clay should have higher Thetas than Sand (Wosten)"
     )
 
 
@@ -1338,10 +1536,12 @@ def test_infiltration_with_custom_lookup_table() -> None:
         _,
         _,
         updated_enthalpy,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         np.int64(42),
         ws,
         wres,
+        field_capacity_m(ws, wres, ksat, lam_arr),
         ksat,
         np.float32(0.0),
         np.int32(1),
@@ -1355,11 +1555,20 @@ def test_infiltration_with_custom_lookup_table() -> None:
         bub_arr,
         h_arr,
         lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=np.float32(50000.0),
-        solid_heat_capacity_top_layer_J_per_m2_K=np.float32(100000.0),
+        soil_enthalpy_J_per_m2=np.full(len(w), 50000.0, dtype=np.float32),
+        solid_heat_capacity_J_per_m2_K=np.full(len(w), 100000.0, dtype=np.float32),
         rain_temperature_C=np.float32(15.0),
         new_surface_water_input_m=np.float32(0.01),
         rainfall_lookup_table=table_custom,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     assert infiltration_amount > 0.0
@@ -1399,12 +1608,14 @@ def test_infiltration_burst_storm_runoff_and_depression_storage() -> None:
         _,
         _,
         updated_enthalpy,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         seed=np.int64(123),
         ws=ws,
         wres=wres,
+        wfc=field_capacity_m(ws, wres, ksat_m_per_s, lambda_pore),
         saturated_hydraulic_conductivity_m_per_s=ksat_m_per_s,
-        groundwater_toplayer_conductivity_m_per_s=np.float32(0.0),
+        substrate_conductivity_m_per_s=np.float32(0.0),
         land_use_type=np.int32(NON_PADDY_IRRIGATED),
         w=w,
         topwater_m=total_water_input_m,
@@ -1416,13 +1627,22 @@ def test_infiltration_burst_storm_runoff_and_depression_storage() -> None:
         bubbling_pressure_m_positive=bubbling_m,
         soil_layer_height_m=layer_heights_m,
         lambda_pore_size_distribution=lambda_pore,
-        soil_enthalpy_top_layer_J_per_m2=np.float32(100000.0),
-        solid_heat_capacity_top_layer_J_per_m2_K=np.float32(100000.0),
+        soil_enthalpy_J_per_m2=np.full(len(w), 100000.0, dtype=np.float32),
+        solid_heat_capacity_J_per_m2_K=np.full(len(w), 100000.0, dtype=np.float32),
         rain_temperature_C=np.float32(18.0),
         new_surface_water_input_m=storm_rain_m,
         rainfall_lookup_table=table_custom,
         distribute_rainfall_lognormally=True,
         slope_m_per_m=np.float32(0.02),
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
 
     # 1. Infiltration excess from the burst storm must generate direct runoff
@@ -1436,55 +1656,6 @@ def test_infiltration_burst_storm_runoff_and_depression_storage() -> None:
         topwater_rem_m + direct_runoff_m + groundwater_recharge_m + infiltration_m
     )
     assert abs(total_water_out_m - total_water_input_m) < 1e-6
-
-
-def test_calculate_variable_source_area_fraction() -> None:
-    """Test variable source area fraction calculation for Dunne runoff across boundary conditions."""
-    # 1. Zero or negative shape parameter means homogeneous cell (no variable source area)
-    assert calculate_variable_source_area_fraction(
-        np.float32(0.5), np.float32(0.0)
-    ) == np.float32(0.0)
-    assert calculate_variable_source_area_fraction(
-        np.float32(0.5), np.float32(-0.5)
-    ) == np.float32(0.0)
-
-    # 2. Completely dry soil produces zero saturated area
-    assert calculate_variable_source_area_fraction(
-        np.float32(0.0), np.float32(0.4)
-    ) == np.float32(0.0)
-    assert calculate_variable_source_area_fraction(
-        np.float32(-0.1), np.float32(0.4)
-    ) == np.float32(0.0)
-
-    # 3. Fully saturated soil produces 100% saturated area
-    assert calculate_variable_source_area_fraction(
-        np.float32(1.0), np.float32(0.4)
-    ) == np.float32(1.0)
-    assert calculate_variable_source_area_fraction(
-        np.float32(1.2), np.float32(0.4)
-    ) == np.float32(1.0)
-
-    # 4. Monotonically increasing with soil saturation
-    sats: list[float] = [0.1, 0.3, 0.5, 0.7, 0.9]
-    fractions: list[float] = [
-        float(calculate_variable_source_area_fraction(np.float32(s), np.float32(0.5)))
-        for s in sats
-    ]
-    for i in range(len(fractions) - 1):
-        assert fractions[i] < fractions[i + 1], (
-            "Saturated fraction must increase with soil saturation"
-        )
-
-    # 5. Monotonically increasing with shape parameter beta
-    betas: list[float] = [0.1, 0.3, 0.6, 1.0]
-    fracs_beta: list[float] = [
-        float(calculate_variable_source_area_fraction(np.float32(0.6), np.float32(b)))
-        for b in betas
-    ]
-    for i in range(len(fracs_beta) - 1):
-        assert fracs_beta[i] < fracs_beta[i + 1], (
-            "Saturated fraction must increase with beta"
-        )
 
 
 def test_infiltration_pre_existing_puddle_dry_timestep() -> None:
@@ -1514,12 +1685,14 @@ def test_infiltration_pre_existing_puddle_dry_timestep() -> None:
         _,
         _,
         _,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         seed=np.int64(42),
         ws=ws,
         wres=np.zeros_like(ws),
+        wfc=field_capacity_m(ws, np.zeros_like(ws), ksat, lam_arr),
         saturated_hydraulic_conductivity_m_per_s=ksat,
-        groundwater_toplayer_conductivity_m_per_s=np.float32(0.0),
+        substrate_conductivity_m_per_s=np.float32(0.0),
         land_use_type=np.int32(NON_PADDY_IRRIGATED),
         w=w.copy(),
         topwater_m=topwater_puddle,
@@ -1531,11 +1704,20 @@ def test_infiltration_pre_existing_puddle_dry_timestep() -> None:
         bubbling_pressure_m_positive=bub_arr,
         soil_layer_height_m=h_arr,
         lambda_pore_size_distribution=lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=np.float32(100000.0),
-        solid_heat_capacity_top_layer_J_per_m2_K=np.float32(100000.0),
+        soil_enthalpy_J_per_m2=np.full(len(w), 100000.0, dtype=np.float32),
+        solid_heat_capacity_J_per_m2_K=np.full(len(w), 100000.0, dtype=np.float32),
         rain_temperature_C=np.float32(15.0),
         new_surface_water_input_m=np.float32(0.0),  # Dry hour!
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
     # The pre-existing puddle should infiltrate into the unsaturated soil
     assert infiltration_amount > np.float32(0.0)
@@ -1556,12 +1738,14 @@ def test_infiltration_pre_existing_puddle_dry_timestep() -> None:
         _,
         _,
         _,
+        _karst_bypass_recharge_m,
     ) = infiltration(
         seed=np.int64(42),
         ws=ws,
         wres=np.zeros_like(ws),
+        wfc=field_capacity_m(ws, np.zeros_like(ws), ksat, lam_arr),
         saturated_hydraulic_conductivity_m_per_s=ksat,
-        groundwater_toplayer_conductivity_m_per_s=np.float32(0.0),
+        substrate_conductivity_m_per_s=np.float32(0.0),
         land_use_type=np.int32(SEALED),
         w=w.copy(),
         topwater_m=topwater_puddle,
@@ -1573,11 +1757,20 @@ def test_infiltration_pre_existing_puddle_dry_timestep() -> None:
         bubbling_pressure_m_positive=bub_arr,
         soil_layer_height_m=h_arr,
         lambda_pore_size_distribution=lam_arr,
-        soil_enthalpy_top_layer_J_per_m2=np.float32(100000.0),
-        solid_heat_capacity_top_layer_J_per_m2_K=np.float32(100000.0),
+        soil_enthalpy_J_per_m2=np.full(len(w), 100000.0, dtype=np.float32),
+        solid_heat_capacity_J_per_m2_K=np.full(len(w), 100000.0, dtype=np.float32),
         rain_temperature_C=np.float32(15.0),
         new_surface_water_input_m=np.float32(0.0),  # Dry hour!
         rainfall_lookup_table=DEFAULT_TEST_LUT,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
     )
     # Pre-existing puddle on sealed surfaces can spill or infiltrate, but impervious direct
     # runoff from incoming rain (35% = 0.7mm) must not occur.
@@ -1591,3 +1784,1314 @@ def test_infiltration_pre_existing_puddle_dry_timestep() -> None:
         )
         < 1e-6
     )
+
+
+def _rain_on_thawed_soil_over_frozen_subsoil(
+    subsoil_saturation: float,
+) -> tuple[np.float32, np.float32, np.float32, np.float32, np.float32, np.float32]:
+    """30 mm of rain in an hour on a thawed top layer over a frozen subsoil (-5 C).
+
+    Args:
+        subsoil_saturation: Water (all frozen) in layers 1-3 relative to their pore volume (-).
+
+    Returns:
+        Remaining topwater, direct runoff, groundwater recharge, infiltration, wetting front
+        depth and the rainfall (all m).
+    """
+    ws: ArrayFloat32 = np.array([0.02, 0.04, 0.08, 0.16], dtype=np.float32)
+    wres: ArrayFloat32 = np.zeros_like(ws)
+    layer_heights_m: ArrayFloat32 = np.array([0.05, 0.10, 0.20, 0.40], dtype=np.float32)
+    ksat_m_per_s: ArrayFloat32 = np.full_like(ws, np.float32(0.05 / 3600.0))
+    bub_arr: ArrayFloat32 = np.full_like(ws, 0.2)
+    lam_arr: ArrayFloat32 = np.full_like(ws, 0.5)
+
+    # Layer 0 has 10 mm moisture (capacity 20 mm -> 10 mm free space).
+    w: ArrayFloat32 = ws * np.float32(subsoil_saturation)
+    w[0] = np.float32(0.010)
+
+    solid_heat_capacity_J_per_m2_K: ArrayFloat32 = np.full(
+        len(ws), 100000.0, dtype=np.float32
+    )
+    # Layer 0 is thawed (+0.5 C); layers 1-3 are frozen solid at -5 C: all their water is
+    # ice (enthalpy = -latent heat of the water - sensible heat of the solids).
+    soil_enthalpy_J_per_m2: ArrayFloat32 = (
+        -w * np.float32(1000.0 * 334000.0)
+        - np.float32(5.0) * solid_heat_capacity_J_per_m2_K
+    ).astype(np.float32)
+    soil_enthalpy_J_per_m2[0] = np.float32(50000.0)
+
+    rainfall_input_m: np.float32 = np.float32(0.030)
+
+    (
+        topwater_rem,
+        direct_runoff,
+        groundwater_recharge,
+        infiltration_amount,
+        wetting_front_depth,
+        _,
+        _,
+        _,
+        _,
+        _karst_bypass_recharge_m,
+    ) = infiltration(
+        seed=np.int64(42),
+        ws=ws,
+        wres=wres,
+        wfc=field_capacity_m(ws, wres, ksat_m_per_s, lam_arr),
+        saturated_hydraulic_conductivity_m_per_s=ksat_m_per_s,
+        substrate_conductivity_m_per_s=np.float32(0.01 / 3600.0),
+        land_use_type=np.int32(NON_PADDY_IRRIGATED),
+        w=w.copy(),
+        topwater_m=rainfall_input_m,
+        wetting_front_depth_m=np.float32(0.0),
+        wetting_front_suction_head_m=np.float32(0.1),
+        wetting_front_moisture_deficit=np.float32(0.1),
+        green_ampt_active_layer_idx=np.int32(0),
+        variable_runoff_shape_beta=np.float32(0.0),
+        bubbling_pressure_m_positive=bub_arr,
+        soil_layer_height_m=layer_heights_m,
+        lambda_pore_size_distribution=lam_arr,
+        soil_enthalpy_J_per_m2=soil_enthalpy_J_per_m2,
+        solid_heat_capacity_J_per_m2_K=solid_heat_capacity_J_per_m2_K,
+        rain_temperature_C=np.float32(8.0),
+        new_surface_water_input_m=rainfall_input_m,
+        rainfall_lookup_table=DEFAULT_TEST_LUT,
+        distribute_rainfall_lognormally=False,
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        macropore_infiltration_capacity_m_per_s=np.float32(0.0),
+        karst_bypass_fraction=np.float32(0.0),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=np.zeros(1, dtype=np.float32),
+        macropore_capacity_m=np.float32(1.0),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
+    )
+    # Total mass balance must be strictly conserved
+    assert (
+        abs(
+            topwater_rem
+            + direct_runoff
+            + groundwater_recharge
+            + infiltration_amount
+            - rainfall_input_m
+        )
+        < 1e-6
+    )
+    return (
+        topwater_rem,
+        direct_runoff,
+        groundwater_recharge,
+        infiltration_amount,
+        wetting_front_depth,
+        rainfall_input_m,
+    )
+
+
+def test_infiltration_frozen_subsoil_blocks_percolation() -> None:
+    """A subsoil whose pores are filled with ice acts as an impermeable frost table.
+
+    When the surface layer has thawed but the subsoil froze when (nearly) saturated (e.g.
+    a rain-on-snow event after a prolonged freeze), infiltration is confined to the pore
+    space above the frost table; once layer 0 is full the rest runs off.
+    """
+    (
+        _,
+        direct_runoff,
+        groundwater_recharge,
+        infiltration_amount,
+        wetting_front_depth,
+        _,
+    ) = _rain_on_thawed_soil_over_frozen_subsoil(subsoil_saturation=0.99)
+    # Layer 0 can only take (0.020 - 0.010) = 0.010 m of water.
+    assert infiltration_amount <= np.float32(0.010 + 1e-6)
+    # Wetting front depth must not advance past layer 0 (0.05 m)
+    assert wetting_front_depth <= np.float32(0.05 + 1e-4)
+    # No recharge through the frost table
+    assert groundwater_recharge == np.float32(0.0)
+    # Excess rainfall (30 mm - 10 mm infil - depression storage) must become direct runoff
+    assert direct_runoff > np.float32(0.015)
+
+
+def test_infiltration_dry_frozen_subsoil_stays_permeable() -> None:
+    """A subsoil that froze when half saturated keeps its air-filled pores open.
+
+    Ice fills only the pores that held water, so water still enters the frozen subsoil
+    (Zhao and Gray, 1999; Niu and Yang, 2006) instead of running off at its surface.
+    """
+    _, direct_runoff_dry, _, infiltration_dry, _, _ = (
+        _rain_on_thawed_soil_over_frozen_subsoil(subsoil_saturation=0.5)
+    )
+    _, direct_runoff_ice, _, infiltration_ice, _, _ = (
+        _rain_on_thawed_soil_over_frozen_subsoil(subsoil_saturation=0.99)
+    )
+    # More than the 10 mm of free space in layer 0 infiltrates.
+    assert infiltration_dry > np.float32(0.010 + 1e-4)
+    assert infiltration_dry > infiltration_ice
+    assert direct_runoff_dry < direct_runoff_ice
+
+
+def test_frozen_soil_permeable_fraction() -> None:
+    """Permeable fraction of Niu and Yang (2006): 1 without ice, 0 with ice-filled pores."""
+    from geb.hydrology.landsurface.water import get_frozen_soil_permeable_fraction
+
+    pores = np.float32(0.3)
+    assert get_frozen_soil_permeable_fraction(np.float32(0.0), pores) == np.float32(1.0)
+    assert get_frozen_soil_permeable_fraction(pores, pores) == np.float32(0.0)
+    # Half of the pores filled with ice: (exp(-1.5) - exp(-3)) / (1 - exp(-3)) impermeable.
+    expected = 1.0 - (np.exp(-1.5) - np.exp(-3.0)) / (1.0 - np.exp(-3.0))
+    np.testing.assert_allclose(
+        get_frozen_soil_permeable_fraction(np.float32(0.15), pores), expected, rtol=1e-5
+    )
+    # More ice, less permeable.
+    assert get_frozen_soil_permeable_fraction(
+        np.float32(0.25), pores
+    ) < get_frozen_soil_permeable_fraction(np.float32(0.1), pores)
+
+
+def test_infiltration_macropores_bypass_matrix() -> None:
+    """Macropores take ponded water that the matrix cannot take.
+
+    The water goes to the layer below the surface layer first; water and heat are conserved.
+    """
+
+    def run(macropore_capacity_mm_per_h: float) -> tuple:
+        n_layers = 6
+        ws = np.full(n_layers, 0.4, dtype=np.float32) * np.float32(0.3)
+        w = np.full(n_layers, 0.15, dtype=np.float32) * np.float32(0.3)
+        enthalpy = np.full(n_layers, 1.0e6, dtype=np.float32)
+        rain_m = np.float32(0.03)  # 30 mm in one hour, far above the matrix capacity
+        result = infiltration(
+            np.int64(42),
+            ws,
+            np.zeros_like(ws),
+            field_capacity_m(
+                ws,
+                np.zeros_like(ws),
+                np.full(n_layers, np.float32(0.001 / 3600.0)),
+                np.full(n_layers, 0.5, dtype=np.float32),
+            ),
+            np.full(n_layers, np.float32(0.001 / 3600.0)),  # 1 mm/h matrix conductivity
+            np.float32(0.0),
+            np.int32(FOREST),
+            w,
+            rain_m,
+            np.float32(0.0),
+            np.float32(0.1),
+            np.float32(0.1),
+            np.int32(0),
+            np.float32(0.1),
+            np.full(n_layers, 0.1, dtype=np.float32),
+            np.full(n_layers, 0.3, dtype=np.float32),
+            np.full(n_layers, 0.5, dtype=np.float32),
+            soil_enthalpy_J_per_m2=enthalpy,
+            solid_heat_capacity_J_per_m2_K=np.full(n_layers, 1.0e6, dtype=np.float32),
+            rain_temperature_C=np.float32(10.0),
+            new_surface_water_input_m=rain_m,
+            rainfall_lookup_table=DEFAULT_TEST_LUT,
+            macropore_infiltration_capacity_m_per_s=np.float32(
+                macropore_capacity_mm_per_h / 1000.0 / 3600.0
+            ),
+            dunne_effective_saturation=np.float32(0.0),
+            surface_crust_factor=np.float32(0.2),
+            karst_bypass_fraction=np.float32(0.0),
+            macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+            macropore_storage_m=np.zeros(1, dtype=np.float32),
+            macropore_capacity_m=np.float32(1.0),
+            structural_depth_m=np.float32(2.0),
+            structure_reaches_regolith=True,
+        )
+        topwater, direct_runoff, recharge, infiltrated = result[:4]
+        # Water balance: rain = soil gain + surface water + runoff + recharge.
+        soil_gain = float(np.sum(w) - 0.15 * 0.3 * n_layers)
+        assert soil_gain + topwater + direct_runoff + recharge == pytest.approx(
+            float(rain_m), abs=1e-6
+        )
+        assert infiltrated == pytest.approx(soil_gain, abs=1e-6)
+        return w, direct_runoff + topwater, infiltrated, enthalpy
+
+    w_matrix, surface_matrix, infiltrated_matrix, _ = run(0.0)
+    w_macro, surface_macro, infiltrated_macro, enthalpy_macro = run(20.0)
+    assert infiltrated_macro > infiltrated_matrix
+    assert surface_macro < surface_matrix
+    # The bypassed water ends up below the surface layer, mostly in the upper layers:
+    # the walls take up less as the storm goes on, so some reaches the soil base.
+    assert w_macro[1] > w_matrix[1]
+    assert w_macro[-1] - w_matrix[-1] < w_macro[1] - w_matrix[1]
+    # Its heat moved with it from the top layer.
+    assert enthalpy_macro[1] > 1.0e6
+
+
+def test_infiltration_karst_bypass_passes_the_soil() -> None:
+    """On karst the macropore water passes the soil column into the rock as recharge.
+
+    With a bypass share of 1 the macropore water leaves as recharge instead of filling
+    the layers below the surface layer; water is conserved.
+    """
+
+    def run(bypass: float) -> tuple:
+        n_layers = 6
+        ws = np.full(n_layers, 0.4, dtype=np.float32) * np.float32(0.3)
+        w = np.full(n_layers, 0.15, dtype=np.float32) * np.float32(0.3)
+        enthalpy = np.full(n_layers, 1.0e6, dtype=np.float32)
+        rain_m = np.float32(0.03)
+        result = infiltration(
+            np.int64(42),
+            ws,
+            np.zeros_like(ws),
+            field_capacity_m(
+                ws,
+                np.zeros_like(ws),
+                np.full(n_layers, np.float32(0.001 / 3600.0)),
+                np.full(n_layers, 0.5, dtype=np.float32),
+            ),
+            np.full(n_layers, np.float32(0.001 / 3600.0)),
+            np.float32(0.0),
+            np.int32(FOREST),
+            w,
+            rain_m,
+            np.float32(0.0),
+            np.float32(0.1),
+            np.float32(0.1),
+            np.int32(0),
+            np.float32(0.1),
+            np.full(n_layers, 0.1, dtype=np.float32),
+            np.full(n_layers, 0.3, dtype=np.float32),
+            np.full(n_layers, 0.5, dtype=np.float32),
+            soil_enthalpy_J_per_m2=enthalpy,
+            solid_heat_capacity_J_per_m2_K=np.full(n_layers, 1.0e6, dtype=np.float32),
+            rain_temperature_C=np.float32(10.0),
+            new_surface_water_input_m=rain_m,
+            rainfall_lookup_table=DEFAULT_TEST_LUT,
+            macropore_infiltration_capacity_m_per_s=np.float32(20.0 / 1000.0 / 3600.0),
+            karst_bypass_fraction=np.float32(bypass),
+            macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+            macropore_storage_m=np.zeros(1, dtype=np.float32),
+            macropore_capacity_m=np.float32(1.0),
+            structural_depth_m=np.float32(2.0),
+            structure_reaches_regolith=True,
+            dunne_effective_saturation=np.float32(0.0),
+            surface_crust_factor=np.float32(0.2),
+        )
+        topwater, direct_runoff, recharge, _ = result[:4]
+        soil_gain = float(np.sum(w) - 0.15 * 0.3 * n_layers)
+        assert soil_gain + topwater + direct_runoff + recharge == pytest.approx(
+            float(rain_m), abs=1e-6
+        )
+        return w, recharge
+
+    w_soil, recharge_soil = run(0.0)
+    w_karst, recharge_karst = run(1.0)
+    # the macropore water no longer fills the layer below the surface layer
+    assert w_karst[1] < w_soil[1]
+    # it leaves as recharge into the rock
+    assert recharge_karst > recharge_soil + 1e-4
+
+
+def test_calculate_hillslope_saturated_area_fraction() -> None:
+    """The saturated wedge reaches the surface once the store is more than half full."""
+    for saturation, expected in (
+        (0.0, 0.0),
+        (0.3, 0.0),
+        (0.5, 0.0),
+        (0.75, 0.5),
+        (1.0, 1.0),
+        (1.2, 1.0),
+    ):
+        assert float(
+            calculate_hillslope_saturated_area_fraction(np.float32(saturation))
+        ) == pytest.approx(expected, abs=1e-6)
+
+
+def test_get_hillslope_store_filling() -> None:
+    """Free water counts for the saturated zone only where it rests on filled layers."""
+    height = np.array([0.05, 0.10, 0.15, 0.30, 0.40, 1.00, 2.00], dtype=np.float32)
+    fc = (0.25 * height).astype(np.float32)
+    ws = (0.45 * height).astype(np.float32)
+
+    def filling(free_fraction: list[float], groundwater_depth: float = 100.0) -> float:
+        water = (fc + np.array(free_fraction, dtype=np.float32) * (ws - fc)).astype(
+            np.float32
+        )
+        return float(
+            get_hillslope_store_filling(
+                water,
+                fc,
+                ws,
+                height,
+                np.float32(groundwater_depth),
+                base_perched_fraction=np.float32(1.0),
+            )
+        )
+
+    # nothing above field capacity: empty store
+    assert filling([0, 0, 0, 0, 0, 0, 0]) == 0.0
+    # a wet topsoil over a subsoil that still takes up water: the water is on its way
+    # down, only the layers that rest on a filled layer are perched
+    assert filling([1, 1, 1, 0, 0, 0, 0]) == pytest.approx(
+        (0.05 + 0.10) / 4.0, abs=1e-6
+    )
+    assert filling([1, 0, 0, 0, 0, 0, 0]) == 0.0
+    # the whole soil full: the store is full
+    assert filling([1, 1, 1, 1, 1, 1, 1]) == pytest.approx(1.0)
+    # full to 2 m, the lowest layer still empty: the layer above it is not perched
+    assert filling([1, 1, 1, 1, 1, 1, 0]) == pytest.approx(1.0 / 4.0, abs=1e-6)
+    # filled from below: the lowest layer rests on the rock and counts fully, the
+    # layer above it in proportion to the filling of the lowest layer
+    assert filling([0, 0, 0, 0, 0, 1, 0.5]) == pytest.approx(
+        (1.0 * 0.5 + 2.0 * 0.5) / 4.0, abs=1e-6
+    )
+    # a water table at 2 m: the layer below it is groundwater and not part of the
+    # store, so the same water above it fills the store completely
+    assert filling([1, 1, 1, 1, 1, 1, 1], groundwater_depth=2.0) == pytest.approx(1.0)
+    assert filling([0, 0, 0, 0, 0, 1, 1], groundwater_depth=2.0) == pytest.approx(
+        0.5, abs=1e-6
+    )
+    # a water table at the surface: no drainable pore space left, the store is full
+    assert filling([1, 1, 1, 1, 1, 1, 1], groundwater_depth=0.0) == pytest.approx(1.0)
+
+
+def test_get_soil_moisture_at_pressure_is_brooks_corey() -> None:
+    """Value check of the Brooks-Corey curve: S = (psi_b / psi)^lambda, 1 below air entry."""
+    bubbling_pressure = np.array([0.5, 0.5, 0.5], dtype=np.float32)
+    thetas = np.full(3, 0.45, dtype=np.float32)
+    thetar = np.full(3, 0.05, dtype=np.float32)
+    lambda_ = np.full(3, 0.25, dtype=np.float32)
+    theta = get_soil_moisture_at_pressure(
+        np.array([-0.3, -0.5, -8.0], dtype=np.float32),
+        bubbling_pressure,
+        thetas,
+        thetar,
+        lambda_,
+    )
+    # below and at the bubbling pressure the soil is saturated
+    assert theta[0] == pytest.approx(0.45)
+    assert theta[1] == pytest.approx(0.45)
+    # (0.5 / 8)^0.25 = 0.5: half of the pore space above the residual water content
+    assert theta[2] == pytest.approx(0.05 + 0.5 * 0.40, abs=1e-6)
+
+
+def test_get_field_capacity_saturation() -> None:
+    """Field capacity from the negligible drainage flux (Twarakavi et al., 2009, eq. 1)."""
+    flux_m_per_s = 1.0e-4 / 86400.0  # 0.01 cm/day
+    conductivity = np.array([1.0, 0.1, 1.0, 1.0e-4, 1.0e-6], dtype=np.float32) / 86400.0
+    lambda_ = np.array([0.25, 0.25, 0.5, 0.25, 0.25], dtype=np.float32)
+    saturation = get_field_capacity_saturation(conductivity, lambda_)
+    # (q / Ks)^(lambda / (2 + 3 lambda)): Ks = 1 m/day, lambda = 0.25: 1e-4^(1/11)
+    assert saturation[0] == pytest.approx(1.0e-4 ** (1.0 / 11.0), rel=1e-4)
+    # a less conductive soil holds more water at field capacity
+    assert saturation[1] == pytest.approx(1.0e-3 ** (1.0 / 11.0), rel=1e-4)
+    assert saturation[1] > saturation[0]
+    # a wider pore size distribution (sand): lower saturation at field capacity
+    assert saturation[2] == pytest.approx(1.0e-4 ** (0.5 / 3.5), rel=1e-4)
+    assert saturation[2] < saturation[0]
+    # the conductivity curve gives exactly the negligible flux at field capacity
+    exponent = 3.0 + 2.0 / 0.25
+    assert conductivity[0] * saturation[0] ** exponent == pytest.approx(
+        flux_m_per_s, rel=1e-3
+    )
+    # a soil that conducts no more than the negligible flux: 5 % still drains
+    assert saturation[3] == pytest.approx(0.95)
+    assert saturation[4] == pytest.approx(0.95)
+
+
+def test_set_specific_retention() -> None:
+    """The specific retention is the Brooks-Corey water content at half the soil depth."""
+    height = np.array([0.05, 0.10, 0.15, 0.30, 0.40, 1.00, 2.00], dtype=np.float32)
+    residual = (0.05 * height).astype(np.float32)
+    saturated = (0.45 * height).astype(np.float32)
+    field_capacity = (0.20 * height).astype(np.float32)
+    lambda_ = np.full(7, 0.25, dtype=np.float32)
+
+    def retention(
+        bubbling_pressure_m: float, layer_height: np.ndarray = height
+    ) -> np.ndarray:
+        out = np.zeros(7, dtype=np.float32)
+        set_specific_retention(
+            residual * layer_height / height,
+            saturated * layer_height / height,
+            field_capacity * layer_height / height,
+            layer_height,
+            np.full(7, bubbling_pressure_m, dtype=np.float32),
+            lambda_,
+            out,
+        )
+        return out / layer_height
+
+    # soil of 4 m: suction 2 m; (0.5 / 2)^0.25 = 0.7071
+    np.testing.assert_allclose(retention(0.5), 0.05 + 0.7071 * 0.40, atol=1e-4)
+    # a thinner soil (2 m: suction 1 m) keeps more water against gravity
+    np.testing.assert_allclose(
+        retention(0.5, height / 2), 0.05 + 0.5**0.25 * 0.40, atol=1e-4
+    )
+    assert (retention(0.5, height / 2) > retention(0.5)).all()
+    # bubbling pressure above the suction: 5 % of the pore space still drains
+    np.testing.assert_allclose(retention(3.0), 0.05 + 0.95 * 0.40, atol=1e-5)
+    # never below field capacity
+    np.testing.assert_allclose(retention(1e-4), 0.20, atol=1e-6)
+
+
+def test_get_bulk_density_with_organic_matter() -> None:
+    """The forest topsoil gets the density of the mixing rule of Adams (1973)."""
+    # 0-5, 5-15, 15-30 cm and one deeper layer; two columns with the same soil
+    bulk_density = np.array([[1.2, 1.3, 1.4, 1.5]] * 2, dtype=np.float32)
+    organic_matter = np.array([[14.0, 7.0, 3.5, 1.0]] * 2, dtype=np.float32)
+    out = get_bulk_density_with_organic_matter(
+        bulk_density, organic_matter, np.array([True, False])
+    )
+    # mineral density from the 15-30 cm layer: (1 - f) / (1 / BD - f / 0.223)
+    mineral = (1 - 0.035) / (1 / 1.4 - 0.035 / 0.223)
+    assert mineral == pytest.approx(1.731, abs=1e-3)
+    for layer, fraction in ((0, 0.14), (1, 0.07)):
+        expected = 1 / (fraction / 0.223 + (1 - fraction) / mineral)
+        assert out[0, layer] == pytest.approx(expected, rel=1e-5)
+        assert out[0, layer] < bulk_density[0, layer]
+    assert out[0, 0] == pytest.approx(0.889, abs=1e-3)
+    # deeper layers and land that is not forest keep the mapped density
+    np.testing.assert_array_equal(out[0, 2:], bulk_density[0, 2:])
+    np.testing.assert_array_equal(out[1], bulk_density[1])
+    # a mapped density below that of the rule is kept
+    loose = bulk_density.copy()
+    loose[0, 0] = 0.7
+    assert get_bulk_density_with_organic_matter(
+        loose, organic_matter, np.array([True, False])
+    )[0, 0] == pytest.approx(0.7)
+    # the input is not changed
+    assert bulk_density[0, 0] == pytest.approx(1.2)
+
+
+def test_get_macropore_conductivity_jarvis() -> None:
+    """Value check of Table 7 of Jarvis et al. (2013), and the effect of tillage."""
+    conductivity_mm_per_h = (
+        get_macropore_conductivity_jarvis(
+            clay_percentage=np.array([20.0, 20.0, 40.0], dtype=np.float32),
+            bulk_density_kg_per_dm3=np.array([1.3, 1.3, 1.3], dtype=np.float32),
+            is_arable=np.array([False, True, False]),
+            crack_open_fraction=np.ones(3, dtype=np.float32),
+        )
+        * 3.6e6
+    )
+    # 10^(3.206 + 1.736 x 0.2 - 1.100 x 1.3) = 10^2.1232
+    assert conductivity_mm_per_h[0] == pytest.approx(10**2.1232, rel=1e-4)
+    # arable land: 10^-0.372 = 0.42 of that
+    assert conductivity_mm_per_h[1] / conductivity_mm_per_h[0] == pytest.approx(
+        10**-0.372, rel=1e-4
+    )
+    # more clay: more of the conductivity is in the macropores
+    assert conductivity_mm_per_h[2] > conductivity_mm_per_h[0]
+
+
+def test_macropore_cracks_of_clay_close_when_wet() -> None:
+    """Wet clay keeps only the channels of a soil without clay; dry clay its cracks."""
+    from geb.hydrology.landsurface.water import get_crack_open_fraction
+
+    def conductivity(clay: float, open_fraction: float) -> float:
+        return float(
+            get_macropore_conductivity_jarvis(
+                clay_percentage=np.array([clay], dtype=np.float32),
+                bulk_density_kg_per_dm3=np.array([1.3], dtype=np.float32),
+                is_arable=np.array([False]),
+                crack_open_fraction=np.array([open_fraction], dtype=np.float32),
+            )[0]
+        )
+
+    # closed cracks: clay makes no difference
+    assert conductivity(45.0, 0.0) == pytest.approx(conductivity(5.0, 0.0), rel=1e-5)
+    assert conductivity(45.0, 0.0) == pytest.approx(conductivity(0.0, 1.0), rel=1e-5)
+    # opening the cracks raises it, linearly with the open fraction
+    closed, half, full = (conductivity(45.0, f) for f in (0.0, 0.5, 1.0))
+    assert full > half > closed
+    assert half == pytest.approx((closed + full) / 2, rel=1e-5)
+
+    open_fraction = get_crack_open_fraction(
+        water_content_m=np.array([0.12, 0.09, 0.06, 0.03, 0.15], dtype=np.float32),
+        water_content_field_capacity_m=np.full(5, 0.12, dtype=np.float32),
+        water_content_wilting_point_m=np.full(5, 0.06, dtype=np.float32),
+    )
+    np.testing.assert_allclose(open_fraction, [0.0, 0.5, 1.0, 1.0, 0.0], atol=1e-6)
+
+
+def test_brakensiek_conductivity_falls_with_clay_beyond_its_range() -> None:
+    """With the porosity of the clipped texture, Ks does not rise again above 60 % clay."""
+    from geb.hydrology.landsurface.water import (
+        clip_brakensiek,
+        kv_brakensiek,
+        thetas_toth,
+    )
+
+    clay = np.array([50.0, 60.0, 70.0, 80.0], dtype=np.float32)
+    sand = np.full(4, 10.0, dtype=np.float32)
+    silt = (100.0 - clay - sand).astype(np.float32)
+    clipped_clay, clipped_sand = clip_brakensiek(clay, sand)
+    thetas = thetas_toth(
+        organic_carbon_percentage=np.ones(4, dtype=np.float32),
+        bulk_density_kg_per_dm3=np.full(4, 1.3, dtype=np.float32),
+        is_top_soil=np.zeros(4, dtype=bool),
+        clay=clipped_clay,
+        silt=silt + (clay - clipped_clay) + (sand - clipped_sand),
+    )
+    conductivity = kv_brakensiek(thetas=thetas, clay=clay, sand=sand)
+    assert np.all(np.diff(conductivity) <= 0.0)
+
+
+def test_get_base_perched_fraction_follows_the_substrate() -> None:
+    """Free water perches on the substrate only as far as it conducts less than the soil."""
+    from geb.hydrology.landsurface.water import get_base_perched_fraction
+
+    soil_k = np.float32(1e-5)
+    # water table in the soil: the base is saturated
+    assert (
+        get_base_perched_fraction(
+            np.float32(1.0), np.float32(2.0), np.float32(1e-4), soil_k
+        )
+        == 1.0
+    )
+    # deep water table over permeable substrate: no perching
+    assert (
+        get_base_perched_fraction(
+            np.float32(20.0), np.float32(2.0), np.float32(1e-4), soil_k
+        )
+        == 0.0
+    )
+    # tight rock: almost all perches
+    assert np.isclose(
+        get_base_perched_fraction(
+            np.float32(20.0), np.float32(2.0), np.float32(1e-7), soil_k
+        ),
+        0.99,
+    )
+    # substrate conducting a quarter of the soil
+    assert np.isclose(
+        get_base_perched_fraction(
+            np.float32(20.0), np.float32(2.0), np.float32(2.5e-6), soil_k
+        ),
+        0.75,
+    )
+
+
+def test_hillslope_store_lowest_layer_uses_base_perched_fraction() -> None:
+    """The free water of the lowest layer counts as perched in proportion to the base fraction."""
+    from geb.hydrology.landsurface.constants import N_SOIL_LAYERS
+
+    n = N_SOIL_LAYERS
+    wc = np.full(n, 0.2, dtype=np.float32)
+    retention = np.full(n, 0.1, dtype=np.float32)
+    saturated = np.full(n, 0.4, dtype=np.float32)
+    heights = np.full(n, 0.5, dtype=np.float32)
+    full = get_hillslope_store_filling(
+        wc,
+        retention,
+        saturated,
+        heights,
+        np.float32(100.0),
+        base_perched_fraction=np.float32(1.0),
+    )
+    none = get_hillslope_store_filling(
+        wc, retention, saturated, heights, np.float32(100.0), np.float32(0.0)
+    )
+    half = get_hillslope_store_filling(
+        wc, retention, saturated, heights, np.float32(100.0), np.float32(0.5)
+    )
+    assert full > half > none
+
+
+def test_get_substrate_conductivity_regolith_or_rock() -> None:
+    """Below a full regolith layer lies more regolith; below a thinner one the rock."""
+    from geb.hydrology.landsurface.constants import REGOLITH_LAYER_MAX_THICKNESS_M
+    from geb.hydrology.landsurface.water import get_substrate_conductivity
+
+    regolith_k = np.float32(1e-5)
+    rock_k = np.float32(1e-7)
+    assert (
+        get_substrate_conductivity(REGOLITH_LAYER_MAX_THICKNESS_M, regolith_k, rock_k)
+        == regolith_k
+    )
+    assert get_substrate_conductivity(np.float32(0.5), regolith_k, rock_k) == rock_k
+
+
+def test_get_weathered_rock_conductivity_m_per_s() -> None:
+    """Slate/shale gives about 1e-8 m/s at 3 m; carbonate far above soil values."""
+    from geb.hydrology.landsurface.water import get_weathered_rock_conductivity_m_per_s
+
+    k = get_weathered_rock_conductivity_m_per_s(
+        np.array([-16.5, -15.2, -14.1, -11.8], dtype=np.float32),
+        np.full(4, 3.0, dtype=np.float32),
+    )
+    np.testing.assert_allclose(k[0], 3.16e-17 * 9.81e6 * (34 / 3) ** 1.5, rtol=1e-3)
+    assert 5e-9 < k[0] < 3e-8
+    assert 1e-7 < k[1] < 5e-7
+    assert 1e-6 < k[2] < 1e-5
+    assert k[3] > 1e-4
+
+
+def test_macropore_wall_uptake_does_not_restart_each_substep() -> None:
+    """Two hours of macropore water: the second hour takes up less than the first.
+
+    The sorptivity term of the uptake through the macropore walls runs from the moment
+    the macropores started to carry water (Philip), so it does not restart every
+    substep or every hour.
+    """
+    n_layers = 6
+    ws = np.full(n_layers, 0.45 * 0.3, dtype=np.float32)
+
+    def hour(w: np.ndarray, contact_time: np.ndarray) -> float:
+        before = float(w.sum())
+        infiltration(
+            np.int64(42),
+            ws,
+            np.zeros_like(ws),
+            field_capacity_m(
+                ws,
+                np.zeros_like(ws),
+                np.full(n_layers, np.float32(0.1 / 1000.0 / 3600.0)),
+                np.full(n_layers, 0.2, dtype=np.float32),
+            ),
+            np.full(n_layers, np.float32(0.1 / 1000.0 / 3600.0)),
+            np.float32(0.0),
+            np.int32(FOREST),
+            w,
+            np.float32(0.05),
+            np.float32(0.0),
+            np.float32(0.1),
+            np.float32(0.1),
+            np.int32(0),
+            np.float32(0.1),
+            # a small suction (bubbling pressure 1 cm), so that the macropore walls
+            # cannot take all the water within a substep
+            np.full(n_layers, 0.01, dtype=np.float32),
+            np.full(n_layers, 0.3, dtype=np.float32),
+            np.full(n_layers, 0.2, dtype=np.float32),
+            soil_enthalpy_J_per_m2=np.full(n_layers, 1.0e6, dtype=np.float32),
+            solid_heat_capacity_J_per_m2_K=np.full(n_layers, 1.0e6, dtype=np.float32),
+            rain_temperature_C=np.float32(10.0),
+            new_surface_water_input_m=np.float32(0.05),
+            rainfall_lookup_table=DEFAULT_TEST_LUT,
+            macropore_infiltration_capacity_m_per_s=np.float32(100.0 / 1000.0 / 3600.0),
+            dunne_effective_saturation=np.float32(0.0),
+            surface_crust_factor=np.float32(1.0),
+            karst_bypass_fraction=np.float32(0.0),
+            macropore_contact_time_s=contact_time,
+            macropore_storage_m=np.zeros(1, dtype=np.float32),
+            macropore_capacity_m=np.float32(1.0),
+            structural_depth_m=np.float32(2.0),
+            structure_reaches_regolith=True,
+        )
+        return float(w.sum()) - before
+
+    contact_time = np.zeros(1, dtype=np.float32)
+    w = np.full(n_layers, 0.2 * 0.3, dtype=np.float32)
+    first = hour(w, contact_time)
+    after_first = float(contact_time[0])
+    second = hour(w, contact_time)
+    # the clock runs while the macropores hold water and does not restart each substep
+    assert after_first > 600.0
+    assert 0.0 < second < first
+
+
+def test_macropore_storage_keeps_water_the_walls_cannot_take() -> None:
+    """Water that entered the macropores stays there instead of running off, and the balance closes."""
+    n_layers = 6
+    ws = np.full(n_layers, 0.45 * 0.3, dtype=np.float32)
+
+    def storm(capacity_m: float) -> tuple[float, float, float]:
+        w = np.full(n_layers, 0.445 * 0.3, dtype=np.float32)  # nearly saturated soil
+        storage = np.zeros(1, dtype=np.float32)
+        rain = np.float32(0.03)
+        result = infiltration(
+            np.int64(42),
+            ws,
+            np.zeros_like(ws),
+            field_capacity_m(
+                ws,
+                np.zeros_like(ws),
+                np.full(n_layers, np.float32(0.5 / 1000.0 / 3600.0)),
+                np.full(n_layers, 0.15, dtype=np.float32),
+            ),
+            np.full(n_layers, np.float32(0.5 / 1000.0 / 3600.0)),  # 0.5 mm/h matrix
+            np.float32(0.0),
+            np.int32(FOREST),
+            w,
+            rain,
+            np.float32(0.0),
+            np.float32(0.1),
+            np.float32(0.1),
+            np.int32(0),
+            np.float32(0.1),
+            np.full(n_layers, 0.5, dtype=np.float32),
+            np.full(n_layers, 0.3, dtype=np.float32),
+            np.full(n_layers, 0.15, dtype=np.float32),
+            soil_enthalpy_J_per_m2=np.full(n_layers, 1.0e6, dtype=np.float32),
+            solid_heat_capacity_J_per_m2_K=np.full(n_layers, 1.0e6, dtype=np.float32),
+            rain_temperature_C=np.float32(10.0),
+            new_surface_water_input_m=rain,
+            rainfall_lookup_table=DEFAULT_TEST_LUT,
+            macropore_infiltration_capacity_m_per_s=np.float32(50.0 / 1000.0 / 3600.0),
+            dunne_effective_saturation=np.float32(0.0),
+            surface_crust_factor=np.float32(1.0),
+            karst_bypass_fraction=np.float32(0.0),
+            macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+            macropore_storage_m=storage,
+            macropore_capacity_m=np.float32(capacity_m),
+            structural_depth_m=np.float32(2.0),
+            structure_reaches_regolith=True,
+        )
+        topwater, direct_runoff, recharge = result[0], result[1], result[2]
+        soil_gain = float(w.sum() - 0.445 * 0.3 * n_layers)
+        balance = float(rain) - (
+            soil_gain + float(storage[0]) + topwater + direct_runoff + recharge
+        )
+        assert abs(balance) < 1e-6
+        return float(direct_runoff), float(storage[0]), soil_gain
+
+    runoff_without, _, _ = storm(0.0)
+    runoff_with, stored, _ = storm(0.02)
+    assert stored > 0.0
+    assert runoff_with < runoff_without
+
+
+def _run_infiltration_with_macropore_storage(
+    *,
+    rain_m: float,
+    rain_temperature_C: float,
+    macropore_storage_m: float,
+    macropore_capacity_m: float,
+    karst_bypass_fraction: float = 0.0,
+) -> tuple:
+    """Run infiltration on a forest soil with water already held in the macropores.
+
+    Args:
+        rain_m: Rain reaching the surface this hour (m).
+        rain_temperature_C: Temperature of this hour's rain (C).
+        macropore_storage_m: Water in the macropores at the start (m).
+        macropore_capacity_m: Volume of the macropores (m).
+        karst_bypass_fraction: Share of the macropore water that bypasses the soil
+            through karst fissures (-).
+
+    Returns:
+        Initial and final water content (m), initial and final enthalpy (J/m2), the
+        final macropore storage (m) and the outputs of infiltration.
+    """
+    n_layers = 6
+    ws = np.full(n_layers, 0.4, dtype=np.float32) * np.float32(0.3)
+    w = np.full(n_layers, 0.15, dtype=np.float32) * np.float32(0.3)
+    w_initial = w.copy()
+    enthalpy = np.full(n_layers, 1.0e7, dtype=np.float32)
+    enthalpy_initial = enthalpy.copy()
+    storage = np.array([macropore_storage_m], dtype=np.float32)
+    result = infiltration(
+        np.int64(42),
+        ws,
+        np.zeros_like(ws),
+        field_capacity_m(
+            ws,
+            np.zeros_like(ws),
+            np.full(n_layers, np.float32(0.001 / 3600.0)),
+            np.full(n_layers, 0.5, dtype=np.float32),
+        ),
+        np.full(n_layers, np.float32(0.001 / 3600.0)),  # 1 mm/h matrix conductivity
+        np.float32(0.0),
+        np.int32(FOREST),
+        w,
+        np.float32(rain_m),
+        np.float32(0.0),
+        np.float32(0.1),
+        np.float32(0.1),
+        np.int32(0),
+        np.float32(0.1),
+        np.full(n_layers, 0.1, dtype=np.float32),
+        np.full(n_layers, 0.3, dtype=np.float32),
+        np.full(n_layers, 0.5, dtype=np.float32),
+        soil_enthalpy_J_per_m2=enthalpy,
+        solid_heat_capacity_J_per_m2_K=np.full(n_layers, 1.0e6, dtype=np.float32),
+        rain_temperature_C=np.float32(rain_temperature_C),
+        new_surface_water_input_m=np.float32(rain_m),
+        rainfall_lookup_table=DEFAULT_TEST_LUT,
+        macropore_infiltration_capacity_m_per_s=np.float32(20.0 / 1000.0 / 3600.0),
+        dunne_effective_saturation=np.float32(0.0),
+        surface_crust_factor=np.float32(0.2),
+        karst_bypass_fraction=np.float32(karst_bypass_fraction),
+        macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+        macropore_storage_m=storage,
+        macropore_capacity_m=np.float32(macropore_capacity_m),
+        structural_depth_m=np.float32(2.0),
+        structure_reaches_regolith=True,
+    )
+    return w_initial, w, enthalpy_initial, enthalpy, float(storage[0]), result
+
+
+def test_infiltration_stored_macropore_water_moves_heat_of_top_layer() -> None:
+    """Water stored in the macropores carries the heat of the top layer, not of this hour's rain.
+
+    Without rain this hour, the water held in the macropores soaks into the layers
+    below with the same heat whatever the rain temperature; the heat leaves the top
+    layer and the total is conserved.
+    """
+    runs = [
+        _run_infiltration_with_macropore_storage(
+            rain_m=0.0,
+            rain_temperature_C=rain_temperature_C,
+            macropore_storage_m=0.005,
+            macropore_capacity_m=0.02,
+        )
+        for rain_temperature_C in (0.0, 30.0)
+    ]
+    (w_initial, w, enthalpy_initial, enthalpy, _, _) = runs[0]
+    # water moved from the macropores into the layers below the surface layer
+    assert w[1] > w_initial[1]
+    # its heat went with it, out of the top layer
+    assert enthalpy[1] > enthalpy_initial[1]
+    assert enthalpy[0] < enthalpy_initial[0]
+    assert enthalpy.sum() == pytest.approx(enthalpy_initial.sum(), rel=1e-6)
+    # it moved at the temperature of the top layer: heat gained below the surface
+    # layer = water gained there x heat capacity of water x top-layer temperature
+    top_layer_temperature_C, _ = (
+        get_temperature_and_frozen_fraction_from_enthalpy_scalar(
+            enthalpy_J_per_m2=np.float32(enthalpy_initial[0]),
+            solid_heat_capacity_J_per_m2_K=np.float32(1.0e6),
+            water_content_m=np.float32(w_initial[0]),
+            topwater_m=np.float32(0.0),
+        )
+    )
+    water_moved_down_m = float(np.sum(w[1:] - w_initial[1:]))
+    assert float(np.sum(enthalpy[1:] - enthalpy_initial[1:])) == pytest.approx(
+        water_moved_down_m * 1000.0 * 4186.0 * float(top_layer_temperature_C),
+        rel=1e-2,
+    )
+    # the rain temperature of this hour plays no part
+    np.testing.assert_array_equal(runs[0][3], runs[1][3])
+
+
+def test_infiltration_karst_bypass_leaves_at_top_layer_temperature() -> None:
+    """Water that bypasses the soil through karst fissures carries the heat of the top layer.
+
+    Warm rain on a cooler soil: the rain heat enters the top layer and mixes there, so
+    the bypassing water leaves cooler than the rain and warmer than the soil was. The
+    heat balance closes: heat in with the rain = change of soil heat + heat out with
+    the bypass (no direct runoff in this case).
+    """
+    rain_m = 0.002
+    rain_temperature_C = 30.0
+    w_initial, w, enthalpy_initial, enthalpy, _, result = (
+        _run_infiltration_with_macropore_storage(
+            rain_m=rain_m,
+            rain_temperature_C=rain_temperature_C,
+            macropore_storage_m=0.0,
+            macropore_capacity_m=0.02,
+            karst_bypass_fraction=1.0,
+        )
+    )
+    direct_runoff_m, recharge_m, bypass_m = result[1], result[2], result[9]
+    assert direct_runoff_m == 0.0
+    assert bypass_m > 0.0
+    assert recharge_m == pytest.approx(bypass_m)
+    water_heat_J_per_m3_K = 1000.0 * 4186.0
+    rain_heat_J_per_m2 = rain_m * water_heat_J_per_m3_K * rain_temperature_C
+    bypass_heat_J_per_m2 = rain_heat_J_per_m2 - float(
+        np.sum(enthalpy) - np.sum(enthalpy_initial)
+    )
+    bypass_temperature_C = bypass_heat_J_per_m2 / (bypass_m * water_heat_J_per_m3_K)
+    initial_top_layer_temperature_C, _ = (
+        get_temperature_and_frozen_fraction_from_enthalpy_scalar(
+            enthalpy_J_per_m2=np.float32(enthalpy_initial[0]),
+            solid_heat_capacity_J_per_m2_K=np.float32(1.0e6),
+            water_content_m=np.float32(w_initial[0]),
+            topwater_m=np.float32(0.0),
+        )
+    )
+    assert float(initial_top_layer_temperature_C) < rain_temperature_C - 5.0
+    assert (
+        float(initial_top_layer_temperature_C)
+        < bypass_temperature_C
+        < rain_temperature_C - 1.0
+    )
+
+
+def test_infiltration_macropore_capacity_limits_storage() -> None:
+    """Full macropores take no more water: more stays on the surface.
+
+    Water is conserved with the change in macropore storage, and the storage never
+    exceeds the capacity.
+    """
+    rain_m = 0.03
+    initial_storage_m = 0.001
+
+    def run(capacity_m: float) -> tuple[float, float]:
+        w_initial, w, _, _, storage_m, result = (
+            _run_infiltration_with_macropore_storage(
+                rain_m=rain_m,
+                rain_temperature_C=10.0,
+                macropore_storage_m=initial_storage_m,
+                macropore_capacity_m=capacity_m,
+            )
+        )
+        topwater, direct_runoff, recharge = result[:3]
+        soil_gain = float(np.sum(w) - np.sum(w_initial))
+        assert soil_gain + topwater + direct_runoff + recharge + (
+            storage_m - initial_storage_m
+        ) == pytest.approx(rain_m, abs=1e-6)
+        assert storage_m <= capacity_m + 1e-7
+        return soil_gain + storage_m, float(topwater + direct_runoff)
+
+    # macropores full at the start (storage equals capacity)
+    taken_full, surface_full = run(initial_storage_m)
+    taken_room, surface_room = run(0.05)
+    assert taken_full < taken_room
+    assert surface_full > surface_room
+
+
+def test_regolith_coarse_fragments_weighted_by_sediment_share() -> None:
+    """Rock fragments of the layer below the soil: SoilGrids over sediment, weathered rock over rock.
+
+    A cell partly on sediment mixes the two linearly by its sediment share.
+    """
+    from geb.hydrology.landsurface.constants import (
+        REGOLITH_MIN_ROCK_FRAGMENTS_PERCENTAGE,
+    )
+    from geb.hydrology.landsurface.water import (
+        get_regolith_coarse_fragments_percentage,
+    )
+
+    rock = float(REGOLITH_MIN_ROCK_FRAGMENTS_PERCENTAGE)
+    soilgrids = np.array([10.0, 10.0, 10.0, 90.0], dtype=np.float32)
+    share = np.array([1.0, 0.0, 0.25, 0.5], dtype=np.float32)
+    fragments = get_regolith_coarse_fragments_percentage(soilgrids, share)
+    np.testing.assert_allclose(
+        fragments, [10.0, rock, 0.25 * 10.0 + 0.75 * rock, 90.0], rtol=1e-6
+    )
+    assert fragments.dtype == np.float32
+
+
+def test_macropore_wall_area_from_pore_geometry() -> None:
+    """Wall area per ground area: 2 phi / r per unit volume, integrated over the layer.
+
+    A thin layer at the surface has 2 MACROPOROSITY / r times its thickness; the
+    layers of a column add up to the integral over the column, and deeper layers of
+    the same thickness have less wall area as the macroporosity falls with depth.
+    """
+    from geb.hydrology.landsurface.constants import (
+        MACROPORE_NUMBER_PER_M2,
+        MACROPORE_RADIUS_M,
+        MACROPOROSITY,
+    )
+    from geb.hydrology.landsurface.water import (
+        get_macropore_wall_area_per_ground_area,
+    )
+
+    d = np.float32(2.0)
+    per_volume = 2.0 * float(MACROPOROSITY) / float(MACROPORE_RADIUS_M)
+    # N pores of radius r: wall area N 2 pi r per unit volume
+    assert per_volume == pytest.approx(
+        float(MACROPORE_NUMBER_PER_M2) * 2.0 * np.pi * float(MACROPORE_RADIUS_M),
+        rel=1e-6,
+    )
+    thin = get_macropore_wall_area_per_ground_area(np.float32(0.0), np.float32(1e-3), d)
+    assert float(thin) == pytest.approx(per_volume * 1e-3, rel=1e-3)
+    heights = np.array([0.05, 0.1, 0.15, 0.3, 0.4, 1.0], dtype=np.float32)
+    tops = np.concatenate([[0.0], np.cumsum(heights)[:-1]]).astype(np.float32)
+    areas = np.array(
+        [
+            get_macropore_wall_area_per_ground_area(
+                np.float32(top), np.float32(height), d
+            )
+            for top, height in zip(tops, heights)
+        ]
+    )
+    assert areas.sum() == pytest.approx(
+        per_volume * 2.0 * (1.0 - np.exp(-heights.sum() / 2.0)), rel=1e-5
+    )
+    deep = get_macropore_wall_area_per_ground_area(np.float32(1.0), np.float32(0.1), d)
+    shallow = get_macropore_wall_area_per_ground_area(
+        np.float32(0.0), np.float32(0.1), d
+    )
+    assert deep < shallow
+
+
+def test_macropores_reach_the_regolith_layer_only_over_sediment() -> None:
+    """Macropore water enters the layer below the soil only over sediment.
+
+    Over weathered rock the macropores end at the base of the soil: the regolith layer
+    (REGOLITH_LAYER_INDEX) takes no macropore water; over sediment it does. The water
+    balance closes in both cases.
+    """
+    from geb.hydrology.landsurface.constants import REGOLITH_LAYER_INDEX
+
+    n_layers = REGOLITH_LAYER_INDEX + 1
+    heights = np.full(n_layers, 0.3, dtype=np.float32)
+    heights[REGOLITH_LAYER_INDEX] = np.float32(0.5)
+    ws = np.float32(0.4) * heights
+
+    def run(structure_reaches_regolith: bool) -> float:
+        # the soil above is full, the layer below the soil is dry: macropore water can
+        # only go down into that layer
+        w = ws.copy()
+        w[REGOLITH_LAYER_INDEX] = np.float32(0.15) * heights[REGOLITH_LAYER_INDEX]
+        w_initial = w.copy()
+        storage = np.array([0.02], dtype=np.float32)
+        result = infiltration(
+            np.int64(42),
+            ws,
+            np.zeros_like(ws),
+            field_capacity_m(
+                ws,
+                np.zeros_like(ws),
+                np.full(n_layers, np.float32(0.001 / 3600.0)),
+                np.full(n_layers, 0.5, dtype=np.float32),
+            ),
+            np.full(n_layers, np.float32(0.001 / 3600.0)),
+            np.float32(0.0),
+            np.int32(FOREST),
+            w,
+            np.float32(0.0),
+            np.float32(0.0),
+            np.float32(0.1),
+            np.float32(0.1),
+            np.int32(0),
+            np.float32(0.1),
+            np.full(n_layers, 0.1, dtype=np.float32),
+            heights,
+            np.full(n_layers, 0.5, dtype=np.float32),
+            soil_enthalpy_J_per_m2=np.full(n_layers, 1.0e7, dtype=np.float32),
+            solid_heat_capacity_J_per_m2_K=np.full(n_layers, 1.0e6, dtype=np.float32),
+            rain_temperature_C=np.float32(10.0),
+            new_surface_water_input_m=np.float32(0.0),
+            rainfall_lookup_table=DEFAULT_TEST_LUT,
+            macropore_infiltration_capacity_m_per_s=np.float32(20.0 / 1000.0 / 3600.0),
+            dunne_effective_saturation=np.float32(0.0),
+            surface_crust_factor=np.float32(1.0),
+            karst_bypass_fraction=np.float32(0.0),
+            macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+            macropore_storage_m=storage,
+            macropore_capacity_m=np.float32(0.05),
+            structural_depth_m=np.float32(2.0),
+            structure_reaches_regolith=structure_reaches_regolith,
+        )
+        topwater, direct_runoff, recharge = result[0], result[1], result[2]
+        gain = float(w.sum() - w_initial.sum())
+        assert (
+            abs(0.02 - (gain + float(storage[0]) + topwater + direct_runoff + recharge))
+            < 1e-6
+        )
+        return float(w[REGOLITH_LAYER_INDEX] - w_initial[REGOLITH_LAYER_INDEX])
+
+    assert run(False) == 0.0
+    assert run(True) > 0.0
+
+
+def test_infiltration_karst_bypass_stops_when_macropores_are_full() -> None:
+    """On karst, full macropores take no water, so none passes on into the rock."""
+
+    def run(storage_m: float) -> float:
+        n_layers = 6
+        ws = np.full(n_layers, 0.4, dtype=np.float32) * np.float32(0.3)
+        w = np.full(n_layers, 0.15, dtype=np.float32) * np.float32(0.3)
+        rain_m = np.float32(0.03)
+        result = infiltration(
+            np.int64(42),
+            ws,
+            np.zeros_like(ws),
+            field_capacity_m(
+                ws,
+                np.zeros_like(ws),
+                np.full(n_layers, np.float32(0.001 / 3600.0)),
+                np.full(n_layers, 0.5, dtype=np.float32),
+            ),
+            np.full(n_layers, np.float32(0.001 / 3600.0)),
+            np.float32(0.0),
+            np.int32(FOREST),
+            w,
+            rain_m,
+            np.float32(0.0),
+            np.float32(0.1),
+            np.float32(0.1),
+            np.int32(0),
+            np.float32(0.1),
+            np.full(n_layers, 0.1, dtype=np.float32),
+            np.full(n_layers, 0.3, dtype=np.float32),
+            np.full(n_layers, 0.5, dtype=np.float32),
+            soil_enthalpy_J_per_m2=np.full(n_layers, 1.0e6, dtype=np.float32),
+            solid_heat_capacity_J_per_m2_K=np.full(n_layers, 1.0e6, dtype=np.float32),
+            rain_temperature_C=np.float32(10.0),
+            new_surface_water_input_m=rain_m,
+            rainfall_lookup_table=DEFAULT_TEST_LUT,
+            macropore_infiltration_capacity_m_per_s=np.float32(20.0 / 1000.0 / 3600.0),
+            karst_bypass_fraction=np.float32(0.5),
+            macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+            macropore_storage_m=np.full(1, storage_m, dtype=np.float32),
+            macropore_capacity_m=np.float32(0.002),
+            structural_depth_m=np.float32(2.0),
+            structure_reaches_regolith=True,
+            dunne_effective_saturation=np.float32(0.0),
+            surface_crust_factor=np.float32(0.2),
+        )
+        return float(result[-1])  # karst bypass recharge
+
+    assert run(0.0) > 0.0
+    # full and with soil that cannot take the stored water quickly: little or no bypass
+    assert run(0.002) < run(0.0)
+
+
+def test_infiltration_full_macropores_in_saturated_soil_pass_nothing_to_karst() -> None:
+    """With saturated soil the walls take nothing: full macropores admit no water at all.
+
+    With a bypass share of 1 the macropores store nothing, so there is no room limit.
+    """
+
+    def run(bypass: float) -> float:
+        n_layers = 6
+        ws = np.full(n_layers, 0.4, dtype=np.float32) * np.float32(0.3)
+        w = ws.copy()
+        rain_m = np.float32(0.03)
+        result = infiltration(
+            np.int64(42),
+            ws,
+            np.zeros_like(ws),
+            field_capacity_m(
+                ws,
+                np.zeros_like(ws),
+                np.full(n_layers, np.float32(0.001 / 3600.0)),
+                np.full(n_layers, 0.5, dtype=np.float32),
+            ),
+            np.full(n_layers, np.float32(0.001 / 3600.0)),
+            np.float32(0.0),
+            np.int32(FOREST),
+            w,
+            rain_m,
+            np.float32(0.0),
+            np.float32(0.1),
+            np.float32(0.1),
+            np.int32(0),
+            np.float32(0.1),
+            np.full(n_layers, 0.1, dtype=np.float32),
+            np.full(n_layers, 0.3, dtype=np.float32),
+            np.full(n_layers, 0.5, dtype=np.float32),
+            soil_enthalpy_J_per_m2=np.full(n_layers, 1.0e6, dtype=np.float32),
+            solid_heat_capacity_J_per_m2_K=np.full(n_layers, 1.0e6, dtype=np.float32),
+            rain_temperature_C=np.float32(10.0),
+            new_surface_water_input_m=rain_m,
+            rainfall_lookup_table=DEFAULT_TEST_LUT,
+            macropore_infiltration_capacity_m_per_s=np.float32(20.0 / 1000.0 / 3600.0),
+            karst_bypass_fraction=np.float32(bypass),
+            macropore_contact_time_s=np.zeros(1, dtype=np.float32),
+            macropore_storage_m=np.full(1, 0.002, dtype=np.float32),
+            macropore_capacity_m=np.float32(0.002),
+            structural_depth_m=np.float32(2.0),
+            structure_reaches_regolith=True,
+            dunne_effective_saturation=np.float32(0.0),
+            surface_crust_factor=np.float32(0.2),
+        )
+        return float(result[-1])
+
+    assert run(0.5) == 0.0
+    assert run(1.0) > 0.0
+
+
+def test_bubbling_pressure_clipped_to_fitted_range() -> None:
+    """Outside 5-60 % clay and 5-70 % sand the bubbling pressure is that at the edge.
+
+    The Rawls and Brakensiek (1985) equations were fitted on that range; the
+    residual water content and pore size index are clipped the same way.
+    """
+    thetas = np.array([0.40, 0.40], dtype=np.float32)
+    very_sandy = get_bubbling_pressure_m_positive(
+        clay=np.array([2.0, 5.0], dtype=np.float32),
+        sand=np.array([92.0, 70.0], dtype=np.float32),
+        thetas=thetas,
+    )
+    assert very_sandy[0] == very_sandy[1]
+    very_clayey = get_bubbling_pressure_m_positive(
+        clay=np.array([75.0, 60.0], dtype=np.float32),
+        sand=np.array([5.0, 5.0], dtype=np.float32),
+        thetas=thetas,
+    )
+    assert very_clayey[0] == very_clayey[1]
+    # Inside the range the result is unchanged and positive
+    loam = get_bubbling_pressure_m_positive(
+        clay=np.array([20.0], dtype=np.float32),
+        sand=np.array([40.0], dtype=np.float32),
+        thetas=np.array([0.45], dtype=np.float32),
+    )
+    assert loam[0] > 0.0
+
+
+def test_surface_crust_factor_develops_with_rain_on_exposed_soil() -> None:
+    """Bare soil crusts towards c as c + (1 - c) exp(-rain / formation rain).
+
+    Rawls form of the crusting adjustment of Risse et al. (1995, Table 5).
+    """
+    crust_factor = np.float32(0.2)
+    formation_rain_m = np.float32(0.05)
+    loose = get_surface_crust_factor(
+        np.int32(GRASSLAND_LIKE),
+        np.float32(0.0),
+        np.float32(0.0),
+        crust_factor,
+        formation_rain_m,
+    )
+    assert math.isclose(loose, 1.0, rel_tol=1e-6)
+    after_formation_rain = get_surface_crust_factor(
+        np.int32(GRASSLAND_LIKE),
+        np.float32(0.0),
+        formation_rain_m,
+        crust_factor,
+        formation_rain_m,
+    )
+    assert math.isclose(after_formation_rain, 0.2 + 0.8 * math.exp(-1.0), rel_tol=1e-5)
+    fully_crusted = get_surface_crust_factor(
+        np.int32(GRASSLAND_LIKE),
+        np.float32(0.0),
+        np.float32(10.0),
+        crust_factor,
+        formation_rain_m,
+    )
+    assert math.isclose(fully_crusted, 0.2, rel_tol=1e-4)
+
+
+def test_surface_crust_factor_weights_cover_once() -> None:
+    """Cover weights exposed and covered soil; a forest floor never crusts."""
+    crust_factor = np.float32(0.2)
+    formation_rain_m = np.float32(0.05)
+    leaf_area_index = np.float32(1.0)
+    cover = 1.0 - math.exp(-0.7 * 1.0)
+    # Fully crusted exposed soil: the cell factor is the area-weighted mean
+    weighted = get_surface_crust_factor(
+        np.int32(GRASSLAND_LIKE),
+        leaf_area_index,
+        np.float32(10.0),
+        crust_factor,
+        formation_rain_m,
+    )
+    assert math.isclose(weighted, 0.2 * (1.0 - cover) + 1.0 * cover, rel_tol=1e-4)
+    forest = get_surface_crust_factor(
+        np.int32(FOREST),
+        np.float32(0.0),
+        np.float32(10.0),
+        crust_factor,
+        formation_rain_m,
+    )
+    assert forest == 1.0
+
+
+def test_wetted_zone_conductivity_is_harmonic_mean_of_wetted_layers() -> None:
+    """Layers behind the wetting front conduct in series (depth-weighted harmonic mean)."""
+    from geb.hydrology.landsurface.water import (
+        WETTED_ZONE_CONDUCTIVITY_FRACTION,
+        get_wetted_zone_conductivity_m_per_s,
+    )
+
+    heights = np.array([0.1, 0.2, 0.7], dtype=np.float32)
+    ks = np.array([1e-5, 1e-6, 1e-7], dtype=np.float32)
+    f = WETTED_ZONE_CONDUCTIVITY_FRACTION
+    # no front: surface layer with the crust factor
+    assert get_wetted_zone_conductivity_m_per_s(
+        np.float32(0.0), heights, ks, np.float32(0.5)
+    ) == pytest.approx(f * 1e-5 * 0.5, rel=1e-5)
+    # front 0.2 m deep: 0.1 m of layer 0 and 0.1 m of layer 1 in series
+    expected = 0.2 / (0.1 / (f * 1e-5) + 0.1 / (f * 1e-6))
+    assert get_wetted_zone_conductivity_m_per_s(
+        np.float32(0.2), heights, ks, np.float32(1.0)
+    ) == pytest.approx(expected, rel=1e-4)
+    # larger than the slowest layer it reaches, smaller than the fastest
+    k = get_wetted_zone_conductivity_m_per_s(
+        np.float32(0.5), heights, ks, np.float32(1.0)
+    )
+    assert f * 1e-7 < k < f * 1e-5

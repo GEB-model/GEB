@@ -19,9 +19,6 @@ from geb.geb_types import (
     TwoDArrayFloat32,
 )
 from geb.hazards.event import Event
-from geb.hazards.floods.workflows.initial_water_level import (
-    set_river_initial_water_level,
-)
 from geb.hazards.floods.workflows.utils import get_start_point
 from geb.hydrology.routing import (
     get_discharge_per_river,
@@ -37,6 +34,7 @@ from ...workflows.io import (
     write_zarr,
 )
 from ...workflows.raster import reclassify
+from ...workflows.roughness import get_land_cover_mannings_roughness_table
 from .sfincs import (
     MultipleSFINCSSimulations,
     SFINCSRootModel,
@@ -176,11 +174,7 @@ class Floods(Module):
         super().__init__(model)
 
         self.model: GEBModel = model
-        self.config: dict[str, Any] = (
-            self.model.config["hazards"]["floods"]
-            if "floods" in self.model.config["hazards"]
-            else {}
-        )
+        self.config: dict[str, Any] = self.model.config["hazards"]["floods"]
 
         self.DEM_config: list[dict[str, Any]] = read_params(
             self.model.files["dict"]["hydrodynamics/DEM_config"]
@@ -288,10 +282,14 @@ class Floods(Module):
             mannings=self.mannings,
             grid_size_multiplier=self.config["grid_size_multiplier"],
             subgrid=self.config["subgrid"],
+            nr_subgrid_pixels=self.config["subgrid_pixels"],
             low_elevation_coastal_zone_mask=low_elevation_coastal_zone_mask,
             coastal_boundary_exclude_mask=coastal_boundary_exclude_mask,
             coastal=coastal,
             initial_water_level=initial_water_level,
+            river_surface_profiles=read_geom(
+                self.model.files["geom"]["routing/river_surface_profiles"]
+            ),
             custom_rivers_to_burn=read_geom(
                 self.model.files["geom"]["routing/custom_rivers"]
             )
@@ -325,7 +323,6 @@ class Floods(Module):
 
         Raises:
             ValueError: If the forcing method is unknown.
-            ValueError: If subgrid is off, as the burned rivers are detected in the subgrid DEM.
         """
         # Save the flood depth to a zarr file
         simulation: SFINCSSimulation = sfincs_model.create_simulation(
@@ -390,7 +387,7 @@ class Floods(Module):
         forcing_grid: xr.DataArray = forcing_grid.rio.write_crs(self.model.crs)
 
         if self.config["forcing_method"] == "headwater_points":
-            simulation.set_headwater_forcing_from_grid(  # ty:ignore[unresolved-attribute]
+            simulation.set_headwater_forcing_from_grid(  # ty:ignore[missing-attribute]
                 discharge_grid=forcing_grid,
             )
 
@@ -425,18 +422,34 @@ class Floods(Module):
         if simulation.sfincs_root_model.has_inflow:
             simulation.set_river_inflow(discharge_by_river=discharge_by_river)
 
-        if not self.config["subgrid"]:
-            raise ValueError(
-                "Filling the rivers at the start of SFINCS requires hazards.floods.subgrid: true."
-            )
-        self.model.logger.info(
-            set_river_initial_water_level(
-                simulation,
-                DEMs=self.DEM_config,
-            )
-        )
+        simulation.set_river_initial_water_level()
 
         return simulation
+
+    def flood_map_path(self, event: Event) -> Path:
+        """Path of the output flood map of an event.
+
+        Args:
+            event: The flood event.
+
+        Returns:
+            Path to the zarr file of the flood map in the model output folder.
+
+        Raises:
+            ValueError: If neither 'export_max_intensity' nor 'export_final_intensity'
+                is True in the event.
+        """
+        if event.export_max_intensity:
+            postfix = "_max"
+        elif event.export_final_intensity:
+            postfix = "_final"
+        else:
+            raise ValueError(
+                "Either 'export_max_intensity' or 'export_final_intensity' must be True."
+            )
+        return (
+            self.model.output_folder / "flood_maps" / (event.name + postfix + ".zarr")
+        )
 
     def run_single_event(
         self,
@@ -490,7 +503,7 @@ class Floods(Module):
                 # find all basins where the discharge exceeds bankfull discharge during the event
                 subbasins_where_bankful_is_exceeded = (
                     max_discharge_per_river_during_event.loc[active_rivers.index]
-                    > active_rivers["return_period_2_years_daily_m3_per_s"]
+                    > active_rivers["bankfull_daily_m3_per_s"]
                 )
 
                 # select those basins and their downstream basins for simulation
@@ -588,23 +601,26 @@ class Floods(Module):
                 )  # log the start of the simulation
 
                 sfincs_simulation.run(
-                    gpu=self.config.get("SFINCS", {}).get("gpu", "auto"),
+                    gpu=self.config["SFINCS"]["gpu"],
                 )  # run the simulation
 
                 if event.export_max_intensity and event.export_final_intensity:
                     raise ValueError(
                         "Only one of 'export_max_intensity' or 'export_final_intensity' can be True."
                     )
+                # the flood depth is written directly to the output file
                 if event.export_max_intensity:
                     flood_depth: xr.DataArray = sfincs_simulation.read_max_flood_depth(
-                        self.config["minimum_flood_depth"]
-                    )  # read the flood depth results
+                        self.config["minimum_flood_depth"],
+                        output_path=self.flood_map_path(event),
+                    )
                 elif event.export_final_intensity:
                     flood_depth: xr.DataArray = (
                         sfincs_simulation.read_final_flood_depth(
-                            self.config["minimum_flood_depth"]
+                            self.config["minimum_flood_depth"],
+                            output_path=self.flood_map_path(event),
                         )
-                    )  # read the flood depth results
+                    )
                 else:
                     raise ValueError(
                         "Either 'export_max_intensity' or 'export_final_intensity' must be True."
@@ -625,29 +641,15 @@ class Floods(Module):
                 flood_depth = dummy_mask.astype(np.float32)
                 flood_depth[:] = 0
                 flood_depth.attrs["_FillValue"] = np.nan
-
-        if event.export_max_intensity:
-            postfix = "_max"
-        elif event.export_final_intensity:
-            postfix = "_final"
-        else:
-            raise ValueError(
-                "Either 'export_max_intensity' or 'export_final_intensity' must be True."
-            )
-
-        filename: Path = (
-            self.model.output_folder / "flood_maps" / (event.name + postfix + ".zarr")
-        )
-
-        flood_depth: xr.DataArray = write_zarr(
-            da=flood_depth,
-            path=filename,
-            crs=flood_depth.rio.crs,
-        )  # save the flood depth to a zarr file
+                flood_depth = write_zarr(
+                    da=flood_depth,
+                    path=self.flood_map_path(event),
+                    crs=flood_depth.rio.crs,
+                )
 
         # This check is done to compute damages (using ERA5) only after multiverse is finished
         if self.model.multiverse_name is None:
-            if self.model.config["general"]["forecasts"]["use"]:
+            if self.model.config["forecasts"]["use"]:
                 print("Multiverse no longer active, now compute flood damages...")
             # Check if damage simulation is enabled before calculating damages
             if self.model.config["hazards"]["damage"]["simulate"]:
@@ -789,9 +791,7 @@ class Floods(Module):
                     all_rivers=region_rivers,
                     coastal=False,
                 )
-                _shape_config = self.config.get("hydrograph_shape", {})
-
-                spinup_name = self.model.config["general"]["spinup_name"]
+                spinup_name = self.model.config["spinup_name"]
                 output_root = self.model.report_folder.parent.parent
                 spinup_folder = (
                     output_root / spinup_name / "report" / "hydrology.routing"
@@ -822,9 +822,9 @@ class Floods(Module):
                     selection_strategy=self.config["selection_strategy"],
                     fixed_shape=self.config["fixed_shape"],
                     write_figures=self.config["write_figures"],
-                    hydrograph_shape=_shape_config.get("method", "triangular"),
-                    shape_window_days=_shape_config.get("window_days", 3.5),
-                    shape_tolerance=_shape_config.get("tolerance", 0.1),
+                    hydrograph_shape=self.config["hydrograph_shape"]["method"],
+                    shape_window_days=self.config["hydrograph_shape"]["window_days"],
+                    shape_tolerance=self.config["hydrograph_shape"]["tolerance"],
                 )
                 sfincs_inland_root_models.append(sfincs_inland_root_model)
 
@@ -923,7 +923,7 @@ class Floods(Module):
             simulation = MultipleSFINCSSimulations(simulations=simulations)
             if simulations:
                 simulation.run(
-                    gpu=self.config.get("SFINCS", {}).get("gpu", "auto"),
+                    gpu=self.config["SFINCS"]["gpu"],
                 )
                 flood_depth_return_period: xr.DataArray = (
                     simulation.read_max_flood_depth(self.config["minimum_flood_depth"])
@@ -981,7 +981,7 @@ class Floods(Module):
                     zoomlevel=12,
                     figsize=(11, 7),  # ty: ignore[invalid-argument-type]
                 )
-                flood_depth_return_period.plot(  # ty: ignore[missing-argument]
+                flood_depth_return_period.plot(
                     x="x",
                     y="y",
                     ax=ax,
@@ -1024,11 +1024,16 @@ class Floods(Module):
             discharge_m3_s_per_substep
         )  # this is a deque, so it will automatically remove the oldest discharge
 
-    def save_runoff_m(self, overland_runoff_m: TwoDArrayFloat32) -> None:
-        """Saves the current runoff for the current timestep."""
-        self.var.runoff_m_per_timestep.append(
-            overland_runoff_m
-        )  # this is a deque, so it will automatically remove the oldest runoff
+    def save_runoff_m(self, runoff_m: TwoDArrayFloat32) -> None:
+        """Saves the runoff of the current timestep, for accumulated runoff forcing.
+
+        Args:
+            runoff_m: Water entering the rivers per hourly substep and grid cell (m):
+                overland runoff, interflow and groundwater drainage (baseflow), as the
+                river routing receives it.
+        """
+        # a deque of fixed length, so the oldest runoff is dropped automatically
+        self.var.runoff_m_per_timestep.append(runoff_m)
 
     def discharge_by_river(self, run_name: str | None = None) -> pd.DataFrame:
         """Open the discharge datasets from the model output folder.
@@ -1044,7 +1049,7 @@ class Floods(Module):
         all_rivers = self.model.hydrology.routing.var.rivers
 
         # if spinup is requested, at least discard the first 10 years of data.
-        if run_name == self.model.config["general"]["spinup_name"]:
+        if run_name == self.model.config["spinup_name"]:
             assert run_name is not None
             discharge = get_discharge_per_river(
                 folder=self.model.report_folder.parent.parent
@@ -1067,6 +1072,7 @@ class Floods(Module):
         discharge = discharge.loc[start_time:]
 
         # set the frequency of the index
+        assert isinstance(discharge.index, pd.DatetimeIndex)
         discharge.index.freq = pd.infer_freq(discharge.index)
 
         return discharge
@@ -1093,7 +1099,7 @@ class Floods(Module):
         )
         all_rivers = self.model.hydrology.routing.var.rivers
 
-        spinup_name = self.model.config["general"]["spinup_name"]
+        spinup_name = self.model.config["spinup_name"]
         output_root = self.model.report_folder.parent.parent
         spinup_discharge = get_discharge_per_river(
             folder=output_root / spinup_name / "report" / "hydrology.routing",
@@ -1103,6 +1109,7 @@ class Floods(Module):
 
         start_time = spinup_discharge.index[0] + pd.DateOffset(years=10)
         spinup_discharge = spinup_discharge.loc[start_time:]
+        assert isinstance(spinup_discharge.index, pd.DatetimeIndex)
         spinup_discharge.index.freq = pd.infer_freq(spinup_discharge.index)
 
         if (spinup_discharge.index[-1].year - spinup_discharge.index[0].year) < 20:
@@ -1119,6 +1126,7 @@ class Floods(Module):
                 all_rivers=all_rivers,
             )
             discharge = pd.concat([spinup_discharge, run_discharge])
+            assert isinstance(discharge.index, pd.DatetimeIndex)
             discharge.index.freq = pd.infer_freq(discharge.index)
             spinup_years = (
                 spinup_discharge.index[-1].year - spinup_discharge.index[0].year
@@ -1206,9 +1214,9 @@ class Floods(Module):
         """Get the Manning's n values for the land cover types."""
         mannings = reclassify(
             self.land_cover,
-            self.land_cover_mannings_rougness_classification.set_index(
-                "esa_worldcover"
-            )["N"].to_dict(),
+            get_land_cover_mannings_roughness_table()
+            .set_index("esa_worldcover")["N"]
+            .to_dict(),
             method="lookup",
         )
         return mannings
@@ -1221,33 +1229,6 @@ class Floods(Module):
             An xarray DataArray containing the land cover classification.
         """
         return read_zarr(self.model.files["other"]["landcover/classification"])
-
-    @property
-    def land_cover_mannings_rougness_classification(self) -> pd.DataFrame:
-        """Get the land cover classification table for Manning's roughness.
-
-        Returns:
-            A DataFrame containing the land cover classification for Manning's roughness.
-        """
-        return pd.DataFrame(
-            data=[
-                [10, "Tree cover", 10, 0.12],
-                [20, "Shrubland", 20, 0.05],
-                [30, "Grasland", 30, 0.034],
-                [40, "Cropland", 40, 0.037],
-                [50, "Built-up", 50, 0.1],
-                [60, "Bare / sparse vegetation", 60, 0.023],
-                [70, "Snow and Ice", 70, 0.01],
-                [80, "Permanent water bodies", 80, 0.02],
-                [90, "Herbaceous wetland", 90, 0.035],
-                [95, "Mangroves", 95, 0.07],
-                [100, "Moss and lichen", 100, 0.025],
-                [0, "No data", 0, 0.1],
-            ],
-            columns=np.array(
-                ["esa_worldcover", "description", "landuse", "N"], dtype=str
-            ),
-        )
 
     @property
     def crs(self) -> str:

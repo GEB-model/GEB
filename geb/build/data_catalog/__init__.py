@@ -1,8 +1,12 @@
 """Data catalog for predefined datasets in GEB."""
 
+import inspect
 import logging
 import os
+from pathlib import Path
 from typing import Any
+
+from geb.workflows.io import apply_shared_permissions
 
 from .aquastat import AQUASTAT
 from .ar6 import AR6
@@ -15,6 +19,7 @@ from .destination_earth import DestinationEarth
 from .earth_data import GlobalSoilRegolithSediment
 from .ecmwf import ECMWFForecasts
 from .ecmwf_geopotential import ECMWFGeopotential
+from .esa_cci_land_cover_pft import ESACCILandCoverPFT
 from .esa_worldcover import ESAWorldCover
 from .fabdem import Fabdem as Fabdem
 from .fao import FAOSTAT, GMIA
@@ -30,6 +35,7 @@ from .forest_restoration import ForestRestorationPotential
 from .gadm import GADM, GADM28
 from .gdw import GlobalDamWatch
 from .gebco import GEBCO
+from .glhymps import GLHYMPS
 from .global_data_lab import GlobalDataLabShapefile
 from .global_exposure_model import GlobalExposureModel
 from .global_ocean_mean_dynamic_topography import GlobalOceanMeanDynamicTopography
@@ -40,13 +46,14 @@ from .grdc import GRDC
 from .grdc_caravan import GRDCCaravan
 from .grow import GROW
 from .gtsm import GTSM, GTSM_timeseries
+from .hwsd import HWSD2
 from .hydrolakes import HydroLakes
 from .isimip import ISIMIPCO2
+from .koppen_geiger import KoppenGeiger
 from .lisflood import LISFLOOD
 from .lowder import Lowder
 from .merit_basins import MeritBasinsCatchments, MeritBasinsRivers
 from .merit_hydro import MeritHydroDir, MeritHydroElv
-from .merit_sword import MeritSword
 from .mirca2000 import MIRCA2000
 from .mirca_os_admin_boundaries import MIRCAOSAdminBoundaries
 from .mirca_os_crop_calendar import MIRCAOSCropCalendar
@@ -79,7 +86,7 @@ data_catalog: dict[str, dict[str, Any]] = {
             "name": "MSWEP Precipitation",
             "author": "GloH2O / Hylke Beck",
             "license": "CC BY-NC 4.0",
-            "url": "https://www.gloh2o.org/mswep/",
+            "url": "https://www.gloh2o.org/",
         },
     },
     "isimip_co2": {
@@ -90,7 +97,9 @@ data_catalog: dict[str, dict[str, Any]] = {
             "author": "Matthias Büchner, Christopher P.O. Reyer",
             "url": "https://data.isimip.org",
             "license": "CC BY-SA 4.0",
-            "paper_doi": "10.1007/s10584-011-0156-z",
+            "doi": "10.48364/ISIMIP.482153",
+            # SSP concentrations; historical series (1850-2005): 10.1007/s10584-011-0156-z
+            "paper_doi": "10.5194/gmd-13-3571-2020",
         },
     },
     "era5": {
@@ -191,7 +200,7 @@ data_catalog: dict[str, dict[str, Any]] = {
             filename="cropgrpn_f_Global_03min.nc",
             cache="global",
         ),
-        "url": "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/CEMS-GLOFAS/LISFLOOD_static_and_parameter_maps_for_GloFAS/Vegetation_properties/cropgrpn_f_Global_03min.nc",
+        "url": "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/CEMS-GLOFAS/LISFLOOD_static_and_parameter_maps_for_GloFAS/v1.1.1_OS-LISFLOOD-v4.x/Vegetation_properties/cropgrpn_f_Global_03min.nc",
         "source": {
             "name": "LISFLOOD Vegetation Properties - Crop Group Number (forest)",
             "author": "European Commission, Joint Research Centre (JRC)",
@@ -206,7 +215,7 @@ data_catalog: dict[str, dict[str, Any]] = {
             filename="cropgrpn_o_Global_03min.nc",
             cache="global",
         ),
-        "url": "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/CEMS-GLOFAS/LISFLOOD_static_and_parameter_maps_for_GloFAS/Vegetation_properties/cropgrpn_o_Global_03min.nc",
+        "url": "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/CEMS-GLOFAS/LISFLOOD_static_and_parameter_maps_for_GloFAS/v1.1.1_OS-LISFLOOD-v4.x/Vegetation_properties/cropgrpn_o_Global_03min.nc",
         "source": {
             "name": "LISFLOOD Vegetation Properties - Crop Group Number (other)",
             "author": "European Commission, Joint Research Centre (JRC)",
@@ -221,7 +230,7 @@ data_catalog: dict[str, dict[str, Any]] = {
             filename="laif.nc",
             cache="global",
         ),
-        "url": "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/CEMS-GLOFAS/LISFLOOD_static_and_parameter_maps_for_GloFAS/Vegetation_properties/laif.nc",
+        "url": "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/CEMS-GLOFAS/LISFLOOD_static_and_parameter_maps_for_GloFAS/v1.1.1_OS-LISFLOOD-v4.x/Vegetation_properties/laif.nc",
         "source": {
             "name": "LISFLOOD Vegetation Properties - Leaf Area Index (forest)",
             "author": "European Commission, Joint Research Centre (JRC)",
@@ -236,7 +245,7 @@ data_catalog: dict[str, dict[str, Any]] = {
             filename="laio.nc",
             cache="global",
         ),
-        "url": "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/CEMS-GLOFAS/LISFLOOD_static_and_parameter_maps_for_GloFAS/Vegetation_properties/laio.nc",
+        "url": "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/CEMS-GLOFAS/LISFLOOD_static_and_parameter_maps_for_GloFAS/v1.1.1_OS-LISFLOOD-v4.x/Vegetation_properties/laio.nc",
         "source": {
             "name": "LISFLOOD Vegetation Properties - Leaf Area Index (other)",
             "author": "European Commission, Joint Research Centre (JRC)",
@@ -314,8 +323,8 @@ data_catalog: dict[str, dict[str, Any]] = {
         "url": "https://zenodo.org/records/14229033/files/field_boundaries.parquet?download=1",
         "source": {
             "name": "EU field boundaries",
-            "author": "Matej Batič et al. (2024), Planet Labs",
-            "license": "Commercial",
+            "author": "Matej Batič (2024), Sinergise Solutions",
+            "license": "CC BY-SA 4.0",
             "url": "https://medium.com/sentinel-hub/automatic-field-delineation-new-release-1c2938399f0",
         },
     },
@@ -354,10 +363,11 @@ data_catalog: dict[str, dict[str, Any]] = {
         "url": "https://www.bodc.ac.uk/data/open_download/gebco/gebco_2024/geotiff/",
         "source": {
             "name": "GEBCO",
-            "author": "Weatherall et al (2020)",
+            "author": "GEBCO Bathymetric Compilation Group (2024)",
             "license": "https://www.gebco.net/data-products/gridded-bathymetry/terms-of-use",
             "url": "https://www.gebco.net/",
-            "paper_doi": "10.5285/a29c5465-b138-234d-e053-6c86abc040b9",
+            "doi": "10.5285/1c44ce99-0a0d-5f4f-e063-7086abc0ea0f",
+            "paper_doi": "10.1002/2015EA000107",
         },
     },
     "aquastat": {
@@ -642,21 +652,6 @@ data_catalog: dict[str, dict[str, Any]] = {
             "license": "CC BY 4.0",
         },
     },
-    "recession_coefficient_globgm": {
-        "adapter": GlobGM(
-            folder="recession_coefficient_globgm",
-            local_version=1,
-            filename="recession_coefficient_globgm.nc",
-            cache="global",
-        ),
-        "url": "https://geo.public.data.uu.nl/vault-globgm/research-globgm%5B1669042611%5D/original/input/version_1.0/recession_coefficient_30sec.nc",
-        "source": {
-            "url": "https://geo.public.data.uu.nl/vault-globgm/research-globgm%5B1669042611%5D/original/input/version_1.0/",
-            "author": "Verkaik et al. (2024)",
-            "paper_doi": "10.5194/gmd-17-275-2024",
-            "license": "CC BY 4.0",
-        },
-    },
     "thickness_confining_layer_globgm": {
         "adapter": GlobGM(
             folder="thickness_confining_layer_globgm",
@@ -731,7 +726,7 @@ data_catalog: dict[str, dict[str, Any]] = {
             "name": "Global Preferences Survey - Country Level",
             "author": "Falk et al. (2018)",
             "paper_doi": "10.1093/qje/qjy013",
-            "license": "CCC BY-NC-SA 4.0",
+            "license": "CC BY-NC-SA 4.0",
             "url": "https://gps.econ.uni-bonn.de/downloads#dataset",
         },
     },
@@ -858,14 +853,32 @@ data_catalog: dict[str, dict[str, Any]] = {
             "url": "https://zenodo.org/records/7912730",
         },
     },
+    "esa_cci_land_cover_pft_2020": {
+        "adapter": ESACCILandCoverPFT(
+            folder="esa_cci_land_cover_pft",
+            local_version=1,
+            filename="esa_cci_land_cover_pft_2020.nc",
+            cache="global",
+        ),
+        "url": "https://dap.ceda.ac.uk/neodc/esacci/land_cover/data/pft/v2.0.8/ESACCI-LC-L4-PFT-Map-300m-P1Y-2020-v2.0.8.nc",
+        "source": {
+            "name": "ESA CCI Land Cover plant functional types (PFT) v2.0.8",
+            "author": "Harper et al. (2023)",
+            "version": "2.0.8, 2020",
+            "license": "CC BY 4.0",
+            "url": "https://catalogue.ceda.ac.uk/uuid/26a0f46c95ee4c29b5c650b129aab788",
+            "paper_doi": "10.5194/essd-15-1465-2023",
+        },
+    },
     "esa_worldcover_2021": {
         "adapter": ESAWorldCover(),
-        "url": "https://services.terrascope.be/stac/collections/urn:eop:VITO:ESA_WorldCover_10m_2021_AWS_V2",
+        "url": "https://esa-worldcover.org/en",
         "source": {
             "name": "ESA WorldCover",
-            "author": "European Space Agency (ESA)",
+            "author": "Zanaga et al. (2022), European Space Agency (ESA)",
             "version": "v200",
             "license": "CC BY 4.0",
+            "doi": "10.5281/zenodo.7254221",
         },
     },
     "gdw_barriers": {
@@ -902,9 +915,10 @@ data_catalog: dict[str, dict[str, Any]] = {
         "url": "https://data.hydrosheds.org/file/hydrolakes/HydroLAKES_polys_v10.gdb.zip",
         "source": {
             "name": "HydroLAKES",
-            "author": "Arjen Haag",
-            "version": "v10.0",
+            "author": "Messager et al. (2016)",
+            "version": "1.0",
             "license": "CC BY 4.0",
+            "paper_doi": "10.1038/ncomms13603",
         },
     },
     "GADM_level0": {
@@ -949,10 +963,10 @@ data_catalog: dict[str, dict[str, Any]] = {
         "url": "https://cmr.earthdata.nasa.gov/search/concepts/C2216864025-ORNL_CLOUD.html",
         "source": {
             "name": "Global 1-km Gridded Thickness of Soil, Regolith, and Sedimentary Deposit Layers",
-            "author": "Pelletier et al. (2015)",
+            "author": "Pelletier et al. (2016)",
             "version": "1",
             "license": "CC0",
-            "url": "https://doi.org/10.5194/essd-13-4389-2021",
+            "url": "https://doi.org/10.3334/ORNLDAAC/1304",
             "paper_doi": "10.1002/2015MS000526",
         },
     },
@@ -981,9 +995,10 @@ data_catalog: dict[str, dict[str, Any]] = {
         "url": "https://global-hydrodynamics.github.io/MERIT_Hydro/",
         "source": {
             "name": "MERIT Hydro",
-            "author": "Yamazaki et al.",
+            "author": "Yamazaki et al. (2019)",
             "version": "2019",
-            "license": "CC BY 4.0 or ODbL 1.0",
+            "license": "CC BY-NC 4.0 or ODbL 1.0",
+            "paper_doi": "10.1029/2019WR024873",
         },
     },
     "merit_hydro_elv": {
@@ -996,9 +1011,10 @@ data_catalog: dict[str, dict[str, Any]] = {
         "url": "https://global-hydrodynamics.github.io/MERIT_Hydro/",
         "source": {
             "name": "MERIT Hydro",
-            "author": "Yamazaki et al.",
+            "author": "Yamazaki et al. (2019)",
             "version": "2019",
-            "license": "CC BY 4.0 or ODbL 1.0",
+            "license": "CC BY-NC 4.0 or ODbL 1.0",
+            "paper_doi": "10.1029/2019WR024873",
         },
     },
     "geul_flood_damage_model": {
@@ -1044,7 +1060,7 @@ data_catalog: dict[str, dict[str, Any]] = {
             "name": "Delta DTM",
             "author": "Pronk et al. (2024)",
             "version": "1-1",
-            "license": "CC BY-NC-SA 4.0",
+            "license": "CC BY 4.0",
             "url": "https://data.4tu.nl/datasets/1da2e70f-6c4d-4b03-86bd-b53e789cc629",
             "paper_doi": "https://doi.org/10.1038/s41597-024-03091-9",
         },
@@ -1076,11 +1092,12 @@ data_catalog: dict[str, dict[str, Any]] = {
         "url": "https://doi.org/10.5281/zenodo.14511570",
         "source": {
             "name": "FathomDEM",
-            "author": "Hawker et al. (2025)",
+            "author": "Uhe et al. (2025)",
             "version": "1-0",
             "license": "CC BY-NC-SA 4.0",
             "url": "https://zenodo.org/records/14511570",
-            "paper_doi": "10.5281/zenodo.14511570",
+            "doi": "10.5281/zenodo.14511570",
+            "paper_doi": "10.1088/1748-9326/ada972",
             "americas_url": "https://zenodo.org/records/14523356",
         },
     },
@@ -1091,14 +1108,13 @@ data_catalog: dict[str, dict[str, Any]] = {
             filename="global_ocean_mean_dynamic_topography.nc",
             cache="global",
         ),
-        "url": "https://cmr.earthdata.nasa.gov/search/concepts/C2216864025-ORNL_CLOUD.html",
+        "url": "https://data.marine.copernicus.eu/product/SEALEVEL_GLO_PHY_MDT_008_063/description",
         "source": {
             "name": "Global Ocean Mean Dynamic Topography",
             "author": "Copernicus Marine Service",
-            "version": "1",
-            "license": "CC0",
+            "license": "Copernicus Marine Service licence",
             "url": "https://data.marine.copernicus.eu/product/SEALEVEL_GLO_PHY_MDT_008_063/description",
-            "paper_doi": "https://doi.org/10.48670/moi-00150",
+            "doi": "10.48670/moi-00150",
         },
     },
     "gtsm_timeseries": {
@@ -1111,10 +1127,10 @@ data_catalog: dict[str, dict[str, Any]] = {
         "url": "https://cds.climate.copernicus.eu/datasets/sis-water-level-change-timeseries-cmip6?tab=download",
         "source": {
             "name": "Global Tide and Storm Surge Model (GTSM)",
-            "author": "Muis et al. (2022)",
+            "author": "Muis et al. (2023)",
             "license": "CC BY 4.0",
             "url": "https://doi.org/10.24381/cds.a6d42d60",
-            "paper_doi": "10.5281/zenodo.8314503",
+            "paper_doi": "10.1029/2023EF003479",
         },
     },
     "gtsm": {
@@ -1127,10 +1143,10 @@ data_catalog: dict[str, dict[str, Any]] = {
         "url": "https://cds.climate.copernicus.eu/datasets/sis-water-level-change-timeseries-cmip6?tab=download",
         "source": {
             "name": "Global Tide and Storm Surge Model (GTSM)",
-            "author": "Muis et al. (2022)",
+            "author": "Muis et al. (2023)",
             "license": "CC BY 4.0",
             "url": "https://doi.org/10.24381/cds.a6d42d60",
-            "paper_doi": "10.5281/zenodo.8314503",
+            "paper_doi": "10.1029/2023EF003479",
         },
     },
     "merit_basins_rivers": {
@@ -1148,34 +1164,71 @@ data_catalog: dict[str, dict[str, Any]] = {
             "license": "CC BY-NC-SA 4.0",
         },
     },
-    "merit_sword": {
-        "adapter": MeritSword(
-            folder="merit_sword",
+    "hwsd2": {
+        "adapter": HWSD2(
+            folder="hwsd2",
             local_version=1,
-            filename="merit_sword.zarr",
+            filename="poorly_drained_share.parquet",
             cache="global",
         ),
-        "url": "https://zenodo.org/records/14675925/files/ms_translate.zip",
+        "url": "https://s3.eu-west-1.amazonaws.com/data.gaezdev.aws.fao.org/HWSD/",
         "source": {
-            "name": "MERIT-SWORD",
-            "version": "v0.4",
-            "license": "CC BY-NC-SA 4.0",
-            "url": "doi.org/10.5281/zenodo.14675925",
+            "name": "Harmonized World Soil Database v2.0",
+            "author": "FAO and IIASA (2023)",
+            "version": "2.0",
+            "license": "CC BY-NC-SA 3.0 IGO",
+            "url": "https://gaez.fao.org/pages/hwsd",
+            "paper_doi": "10.4060/cc3823en",
+        },
+    },
+    "glhymps": {
+        "adapter": GLHYMPS(
+            folder="glhymps",
+            local_version=1,
+            filename="GLHYMPS.gdb",
+            cache="global",
+        ),
+        "url": "https://borealisdata.ca/api/access/datafile/72026",
+        "source": {
+            "name": "GLHYMPS 1.0: GLobal HYdrogeology MaPS of permeability and porosity",
+            "author": "Gleeson et al. (2014)",
+            "version": "1.0",
+            "license": "CC BY 4.0",
+            "url": "https://doi.org/10.5683/SP2/DLGXYO",
+            "paper_doi": "10.1002/2014GL059856",
+        },
+    },
+    "koppen_geiger": {
+        "adapter": KoppenGeiger(
+            folder="koppen_geiger_beck2018",
+            local_version=1,
+            filename="Beck_KG_V1_present_0p0083.tif",
+            cache="global",
+        ),
+        "url": "https://ndownloader.figshare.com/files/12407516",
+        "source": {
+            "name": "Present and future Köppen-Geiger climate classification maps at 1-km resolution",
+            "author": "Beck et al. (2018)",
+            "version": "V1 (present day, 1980-2016)",
+            "license": "CC BY 4.0",
+            "url": "https://doi.org/10.6084/m9.figshare.6396959",
+            "paper_doi": "10.1038/sdata.2018.214",
         },
     },
     "sword": {
         "adapter": Sword(
-            folder="sword",
+            folder="sword_v17b",
             local_version=1,
             filename="sword.gpkg",
             cache="global",
+            version="v17b",
         ),
-        "url": "https://zenodo.org/records/10013982/files/SWORD_v16_gpkg.zip",
+        "url": "https://zenodo.org/records/15299138/files/SWORD_v17b_gpkg.zip",
         "source": {
             "name": "SWORD",
-            "version": "v16",
+            "version": "v17b",
             "license": "CC BY 4.0",
-            "url": "doi.org/10.5281/zenodo.14727521",
+            "url": "https://doi.org/10.5281/zenodo.15299138",
         },
     },
     "open_building_map": {
@@ -1190,9 +1243,9 @@ data_catalog: dict[str, dict[str, Any]] = {
             "name": "OpenBuildingMap",
             "author": "Oostwegel et al. (2025)",
             "version": "1",
-            "license": "CC BY-NC-SA 4.0",
-            "url": "https://dataservices.gfz-potsdam.de/panmetaworks/showshort.php?id=45829b80-e892-11ef-914a-f12b0080820d",
-            "paper_doi": "https://doi.org/10.5880/GFZ.LKUT.2025.002",
+            "license": "ODbL 1.0",
+            "url": "https://doi.org/10.5880/GFZ.LKUT.2025.002",
+            "doi": "10.5880/GFZ.LKUT.2025.002",
         },
     },
     "open_street_map": {
@@ -1261,7 +1314,7 @@ data_catalog: dict[str, dict[str, Any]] = {
         "url": "isp-uv-es/WorldFloodsv2",
         "source": {
             "name": "WorldFloodsV2",
-            "author": "Mateo-Garcia et al. (2023)",
+            "author": "Portalés-Julià et al. (2023)",
             "license": "CC BY-NC 4.0",
             "url": "https://huggingface.co/datasets/isp-uv-es/WorldFloodsv2",
             "paper_doi": "10.1038/s41598-023-47595-7",
@@ -1425,14 +1478,37 @@ class DataCatalog:
         Returns:
             The data catalog entry as a dictionary.
         """
-        return self.catalog[name]["adapter"].fetch(
+        adapter = self.catalog[name]["adapter"].fetch(
             url=self.catalog[name]["url"],
             *args,
             **kwargs,
         )
+        self._share_global_cache(self.catalog[name]["adapter"])
+        return adapter
+
+    def _share_global_cache(self, adapter: Adapter) -> None:
+        """Make the data of an adapter in the global cache accessible to other users.
+
+        Only applies when the GEB_SHARE_GLOBAL_CACHE environment variable is "true"
+        and the adapter uses the global cache. The local cache is never changed.
+
+        Args:
+            adapter: The adapter whose data should be shared.
+        """
+        if os.getenv("GEB_SHARE_GLOBAL_CACHE", "false").lower() != "true":
+            return
+        if adapter.cache != "global":
+            return
+        # the dataset folder itself is created by Adapter.root and may be new
+        apply_shared_permissions(adapter.root.parent, recursive=False)
+        apply_shared_permissions(adapter.root)
 
     def size(self, name: str | None = None, format: str | None = "GB") -> int | str:
         """Calculate the total size on disk for specified data entries.
+
+        The size of an entry is the size of all files in its root folder, so
+        folder datasets (zarr, tiles, geodatabases) and files besides the main
+        file are counted. Entries that share a root folder are counted once.
 
         Args:
             name: Name of the data entry to check. If None, calculates for all entries.
@@ -1444,34 +1520,42 @@ class DataCatalog:
         Raises:
             ValueError: If format is not one of 'KB', 'MB', 'GB', 'TB'.
         """
+        valid_formats = {"KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
+        if format is not None and format not in valid_formats:
+            raise ValueError(
+                f"Invalid format '{format}'. Must be one of {list(valid_formats.keys())}."
+            )
+
         if name is None:
             names: list[str] = list(self.catalog.keys())
         else:
             names: list[str] = [name]
 
-        total_size: int = 0
+        roots: set[Path] = set()
         for name in names:
             adapter = self.catalog[name]["adapter"]
-            if adapter.cache is not None and adapter.path.exists():
-                total_size += adapter.path.stat().st_size
+            if adapter.cache is None or adapter.folder is None:
+                continue
+            roots.add(adapter.root_path.resolve())
+
+        total_size: int = 0
+        for root in roots:
+            if not root.exists():
+                continue
+            for dirpath, _, filenames in os.walk(root):
+                for filename in filenames:
+                    file_path = Path(dirpath) / filename
+                    if not file_path.is_symlink():
+                        total_size += file_path.stat().st_size
 
         if format is None:
             return total_size
-
-        # Validate format
-        valid_formats = {"KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
-        if format not in valid_formats:
-            raise ValueError(
-                f"Invalid format '{format}'. Must be one of {list(valid_formats.keys())}."
-            )
-
-        # Convert and format
-        divisor = valid_formats[format]
-        formatted_size = total_size / divisor
-        return f"{formatted_size:.2f} {format}"
+        return f"{total_size / valid_formats[format]:.2f} {format}"
 
     def print_licenses(self, name: str | None = None) -> None:
         """Print the licence information for specified data entries.
+
+        Entries with the same dataset name and licence are printed once.
 
         Args:
             name: Name of the data entry to check. If None, prints for all entries.
@@ -1481,30 +1565,50 @@ class DataCatalog:
         else:
             names: list[str] = [name]
 
-        # Collect license data for table formatting
-        license_data = []
+        license_data: list[tuple[str, str]] = []
         for name in names:
             source = self.catalog[name].get("source", {})
-            name = source.get("name", name)
-            license_info = source.get("license", "N/A")
-            license_data.append((name, license_info))
+            row = (source.get("name", name), source.get("license", "N/A"))
+            if row not in license_data:
+                license_data.append(row)
 
-        # Print table header
-        print(f"{'Name':<50} {'License'}")
-        print("-" * 80)
-
-        # Print each row
-        for name, license_info in license_data:
-            print(f"{name:<50} {license_info}")
+        name_width: int = max(len(row[0]) for row in license_data) + 2
+        print(f"{'Name':<{name_width}}License")
+        print("-" * (name_width + 40))
+        for dataset_name, license_info in license_data:
+            print(f"{dataset_name:<{name_width}}{license_info}")
 
     def fetch_global(self) -> None:
-        """Fetch all data entries with global cache setting."""
+        """Fetch all data entries with global cache setting.
+
+        Entries whose fetch needs region- or period-specific arguments (for
+        example bounds, a mask or dates) cannot be fetched without a model and
+        are skipped; they are fetched when a model is built.
+        """
+        skipped: list[str] = []
         for name, entry in self.catalog.items():
             adapter = entry["adapter"]
-            if adapter.cache == "global":
-                if not adapter.is_ready:
-                    print(f"Fetching {name}...")
-                    adapter.fetch(url=entry["url"])
-                    print(f"Fetched {name} to {adapter.path}")
+            if adapter.cache != "global":
+                continue
+            parameters = inspect.signature(adapter.fetch).parameters.values()
+            if any(
+                parameter.name != "url"
+                and parameter.default is inspect.Parameter.empty
+                and parameter.kind
+                not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                for parameter in parameters
+            ):
+                skipped.append(name)
+                continue
+            if not adapter.is_ready:
+                print(f"Fetching {name}...")
+                adapter.fetch(url=entry["url"])
+                self._share_global_cache(adapter)
+                print(f"Fetched {name} to {adapter.path}")
 
+        if skipped:
+            print(
+                "Skipped entries that need region- or period-specific arguments "
+                "(fetched during model build): " + ", ".join(skipped)
+            )
         print("All global data fetched, catalog size:", self.size(format="GB"))
