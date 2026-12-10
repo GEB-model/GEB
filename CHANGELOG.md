@@ -1,4 +1,4 @@
-# v1.0.0rc2
+# v1.0.0b38.post1
 - Repair invalid karst polygons before dissolving them in the equal-area grid, including geometry from older caches.
 - Reduce DEM memory use for regional floodplain builds by reading only the overlapping window.
 - Fail immediately on HTTP 401/403 downloads and allow cached FathomDEM archives without a download token.

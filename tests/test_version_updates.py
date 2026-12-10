@@ -8,7 +8,7 @@ import pytest
 from geb.build import version_updates
 
 
-@pytest.mark.parametrize("stored_version", ["1.0.0b38", "1.0.0rc1"])
+@pytest.mark.parametrize("stored_version", ["1.0.0b37", "1.0.0b38"])
 def test_waterbody_input_migration(
     monkeypatch: pytest.MonkeyPatch, stored_version: str
 ) -> None:
@@ -18,8 +18,10 @@ def test_waterbody_input_migration(
         monkeypatch: Fixture for fixing the target package version.
         stored_version: Input version before the update.
     """
-    monkeypatch.setattr(version_updates, "__version__", "1.0.0rc2")
+    monkeypatch.setattr(version_updates, "__version__", "1.0.0b38.post1")
     expected_methods: list[str] = ["setup_waterbodies", "setup_discharge_observations"]
+    if stored_version == "1.0.0b37":
+        expected_methods = ["setup_hydrography", "setup_floodplains", *expected_methods]
     builder: Mock = Mock()
     methods: dict[str, dict[str, str]] = {name: {} for name in expected_methods}
     with pytest.raises(RuntimeError, match="Rerun spinup"):

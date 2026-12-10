@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from geb.build import GEBModel as GEBModelBuild
 
 VERSION_UPDATES: dict[str, list[str]] = {
-    "1.0.0rc2": [
+    "1.0.0b38.post1": [
         "[update-method;setup_waterbodies]",
         "[update-method;setup_discharge_observations]",
         "[manual] Rerun spinup and simulation to use GDW reservoirs and their construction years.",
