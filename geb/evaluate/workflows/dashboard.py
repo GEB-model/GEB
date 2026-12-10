@@ -24,17 +24,11 @@ import scipy.stats
 import shapely
 from branca.element import Figure
 from folium import MacroElement, TileLayer
-from folium.raster_layers import ImageOverlay
 from jinja2 import Environment, Template
 from jinja2.utils import htmlsafe_json_dumps
 from pandas.api.typing import NaTType
 
 from geb.evaluate.workflows import discharge_characteristics, discharge_helpers
-from geb.evaluate.workflows.dashboard_elevation import (
-    add_fathom_dem_layer,
-    add_karst_layer,
-)
-from geb.evaluate.workflows.dashboard_geology import add_geology_layers
 from geb.evaluate.workflows.discharge_characteristics import (
     DASHBOARD_CATCHMENT_CHARACTERISTICS,
     CatchmentCharacteristic,
@@ -65,34 +59,6 @@ _ESRI_TOPO_ATTR = (
     "METI, Mapwithyou, NOSTRA, © OpenStreetMap contributors, and the GIS "
     "user community"
 )
-
-# Stream tiles to keep the dashboard small; the service supplies zoom levels 6–14.
-_ESA_WORLDCOVER_TILES: str = (
-    "https://wmts.terrascope.be/?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0"
-    "&LAYER=esa-worldcover-map-10m-2021-v2_map&STYLE=default&FORMAT=image/png"
-    "&TILEMATRIXSET=EPSG:3857&TILEMATRIX={z}&TILECOL={x}&TILEROW={y}"
-    "&TIME=2021-01-01"
-)
-_ESA_WORLDCOVER_ATTR: str = (
-    "Land cover: © ESA WorldCover project 2021 / Contains modified Copernicus "
-    "Sentinel data (2021) processed by ESA WorldCover consortium (CC BY 4.0)"
-)
-_ESA_WORLDCOVER_OPACITY: float = 0.7
-
-# Official ESA WorldCover v200 class codes, names, and legend colours.
-_ESA_WORLDCOVER_CLASSES: list[dict[str, str | int]] = [
-    {"code": 10, "label": "Tree cover", "color": "#006400"},
-    {"code": 20, "label": "Shrubland", "color": "#FFBB22"},
-    {"code": 30, "label": "Grassland", "color": "#FFFF4C"},
-    {"code": 40, "label": "Cropland", "color": "#F096FF"},
-    {"code": 50, "label": "Built-up", "color": "#FA0000"},
-    {"code": 60, "label": "Bare / sparse vegetation", "color": "#B4B4B4"},
-    {"code": 70, "label": "Snow and ice", "color": "#F0F0F0"},
-    {"code": 80, "label": "Permanent water bodies", "color": "#0064C8"},
-    {"code": 90, "label": "Herbaceous wetland", "color": "#0096A0"},
-    {"code": 95, "label": "Mangroves", "color": "#00CF75"},
-    {"code": 100, "label": "Moss and lichen", "color": "#FAE6A0"},
-]
 
 StationMarkerIndex = dict[str, str | list[str]]
 
@@ -282,43 +248,6 @@ class _StationsPaneMacro(MacroElement):
         )
 
 
-def _add_land_cover_layer(discharge_map: folium.Map) -> TileLayer:
-    """Add a hidden ESA WorldCover 2021 overlay using public Terrascope tiles.
-
-    Notes:
-        Tiles load only when enabled and require internet access. Native zoom
-        limits avoid requests beyond the service's supported range. CORS allows
-        the same tiles to be included in the dashboard's PNG export.
-
-    Args:
-        discharge_map: Dashboard map receiving the overlay.
-
-    Returns:
-        The land cover tile layer, initially hidden with 70 percent opacity.
-    """
-    folium.map.CustomPane("landCoverPane", z_index=300, pointer_events=False).add_to(
-        discharge_map
-    )
-    land_cover_layer: TileLayer = TileLayer(
-        tiles=_ESA_WORLDCOVER_TILES,
-        attr=_ESA_WORLDCOVER_ATTR,
-        name="Land cover (ESA WorldCover 2021)",
-        overlay=True,
-        show=False,
-        opacity=_ESA_WORLDCOVER_OPACITY,
-        pane="landCoverPane",
-        # Basemaps are re-added on switching; keep land cover above them.
-        z_index=10,
-        min_zoom=6,
-        max_native_zoom=14,
-        max_zoom=19,
-        bounds=[[-60, -180], [83, 180]],
-        cross_origin=True,
-    )
-    land_cover_layer.add_to(discharge_map)
-    return land_cover_layer
-
-
 def read_run_completion_time(run_output_folder: Path | None) -> str | None:
     """Read the completion timestamp of a simulation run from done.txt if available.
 
@@ -377,9 +306,6 @@ def create_discharge_dashboard(
     output_filename: str = "discharge_evaluation_map.html",
     include_return_period_plots: bool = True,
     run_name: str = "default",
-    reservoir_period: tuple[int, int, int] | None = None,
-    elevation_path: Path | None = None,
-    karst_path: Path | None = None,
 ) -> dict[str, str]:
     """Create only the discharge evaluation dashboard.
 
@@ -392,8 +318,6 @@ def create_discharge_dashboard(
     Args:
         evaluation_folder: Folder containing saved discharge evaluation metrics.
         run_output_folder: Output folder of the selected simulation run.
-        karst_path: Optional model groundwater/karst_fraction Zarr raster (0–1).
-        elevation_path: Optional model FathomDEM Zarr raster (elevation in meters).
         geometry_files: Model geometry paths keyed by dataset name.
         table_files: Model observation table paths keyed by dataset name.
         minimum_upstream_area_km2: Minimum routing area for evaluation (km²).
@@ -408,8 +332,6 @@ def create_discharge_dashboard(
         include_return_period_plots: Whether to calculate and plot return-period
             curves in station popups. Defaults to True.
         run_name: Simulation run name shown on the dashboard. Defaults to "default".
-        reservoir_period: Spinup start, simulation start, and simulation end years.
-            If omitted, reservoirs share a single map layer.
 
     Returns:
         Dictionary with the created dashboard path.
@@ -538,15 +460,12 @@ def create_discharge_dashboard(
         chart_bundles=chart_bundles,
         station_bundle_indices=station_bundle_indices,
         waterbodies=dashboard_geometries.waterbodies,
-        reservoir_period=reservoir_period,
         station_characteristics=dashboard_characteristics,
         excluded_stations=excluded_stations,
         chart_timeline=chart_timelines,
         run_output_folder=run_output_folder,
         run_name=run_name,
         completion_date=completion_time,
-        elevation_path=elevation_path,
-        karst_path=karst_path,
     )
     logger.info("Discharge evaluation dashboard created: %s", dashboard_path)
     return {"dashboard": str(dashboard_path)}
@@ -566,9 +485,6 @@ def write_discharge_dashboard(
     run_output_folder: Path | None = None,
     run_name: str | None = None,
     completion_date: str | datetime.datetime | None = None,
-    reservoir_period: tuple[int, int, int] | None = None,
-    elevation_path: Path | None = None,
-    karst_path: Path | None = None,
 ) -> folium.Map:
     """Save the discharge map with station charts, score layers, and snapping characteristics (e.g., station IDs, upstream areas).
 
@@ -587,9 +503,6 @@ def write_discharge_dashboard(
         rivers: WGS84 river network shown on the map.
         chart_bundles: List of inlined Base64-encoded compressed chart bundle payloads.
         station_bundle_indices: Mapping from station ID string to its integer bundle index.
-        karst_path: Optional model groundwater/karst_fraction Zarr raster (0–1).
-        elevation_path: Optional model FathomDEM Zarr raster (elevation in meters).
-            Adds an embedded overview capped at 1024 pixels per side when provided.
         waterbodies: Optional GeoDataFrame with columns ``waterbody_type``
             (2 = reservoir) and polygon geometries. Centroids are used for dot
             placement.
@@ -608,8 +521,6 @@ def write_discharge_dashboard(
         completion_date: Optional completion timestamp string or datetime
             shown on the dashboard and in the legend. If omitted, read from
             ``run_output_folder / done.txt``.
-        reservoir_period: Spinup start, simulation start, and simulation end years.
-            If omitted, reservoirs share a single map layer.
 
     Returns:
         The Folium map object (already saved to ``output_path``).
@@ -663,18 +574,6 @@ def write_discharge_dashboard(
         cross_origin=True,
     )
     sat_tile.add_to(discharge_map)
-    land_cover_layer: TileLayer = _add_land_cover_layer(discharge_map)
-    geology_layers: list[tuple[folium.raster_layers.WmsTileLayer, dict[str, Any]]] = (
-        add_geology_layers(discharge_map)
-    )
-    dem_overlay: tuple[ImageOverlay, dict[str, Any]] | None = (
-        add_fathom_dem_layer(discharge_map, elevation_path)
-        if elevation_path is not None
-        else None
-    )
-    karst_overlay: tuple[ImageOverlay, dict[str, Any]] | None = (
-        add_karst_layer(discharge_map, karst_path) if karst_path is not None else None
-    )
     discharge_map.fit_bounds([[min_lat, min_lon], [max_lat, max_lon]], padding=(30, 30))
     catchment_layer: folium.FeatureGroup = folium.FeatureGroup(
         name="Catchment",
@@ -922,9 +821,7 @@ def write_discharge_dashboard(
 
     waterbody_layers: list[folium.FeatureGroup] = []
     if waterbodies is not None and not waterbodies.empty:
-        waterbody_layers = _add_waterbody_layers(
-            discharge_map, waterbodies, reservoir_period=reservoir_period
-        )
+        waterbody_layers = _add_waterbody_layers(discharge_map, waterbodies)
 
     basemaps_data: list[dict[str, Any]] = [
         {
@@ -953,20 +850,7 @@ def write_discharge_dashboard(
             "layer": river_layer.get_name(),
             "active": True,
         },
-        {
-            "id": "landcover",
-            "name": "Land cover (ESA WorldCover 2021)",
-            "layer": land_cover_layer.get_name(),
-            "active": False,
-            "opacity": _ESA_WORLDCOVER_OPACITY,
-            "classes": _ESA_WORLDCOVER_CLASSES,
-        },
     ]
-    if dem_overlay is not None:
-        overlays_data.append(dem_overlay[1])
-    if karst_overlay is not None:
-        overlays_data.append(karst_overlay[1])
-    overlays_data.extend(metadata for _, metadata in geology_layers)
     for wb_layer in waterbody_layers:
         overlays_data.append(
             {
@@ -2480,8 +2364,7 @@ def _inject_station_layer_legend_script(
         caravan_available_count: Stations matched to GRDC-Caravan.
         station_count: Total evaluated stations.
         basemaps: Basemap definitions with layer IDs, labels, and initial active state.
-        overlays: Overlay layer definitions with names, labels, and initial states.
-            The land cover overlay also carries its opacity and class legend.
+        overlays: Topographic overlay layer definitions with names, labels, and initial states.
         excluded_stations: Serialized excluded station markers for search resolution.
         exclusion_summary: Optional summary counts of excluded stations and reasons.
         snapping_layer: Optional name of the station snapping details feature group.
@@ -2648,21 +2531,21 @@ def _add_river_layers(
 def _add_waterbody_layers(
     discharge_map: folium.Map,
     waterbodies: gpd.GeoDataFrame,
-    reservoir_period: tuple[int, int, int] | None = None,
 ) -> list[folium.FeatureGroup]:
-    """Show lakes and distinguish reservoirs by construction period.
+    """Add lake and reservoir point layers to the discharge map.
 
     Args:
         discharge_map: Folium map receiving waterbody layers.
         waterbodies: Waterbody GeoDataFrame with polygon geometries and
-            ``waterbody_type`` identifiers and GDW construction years.
-        reservoir_period: Spinup start, simulation start, and simulation end years.
-            Without these years, reservoirs share one layer.
+            ``waterbody_type`` identifiers. Lakes and reservoirs are shown.
 
     Returns:
         List of created lake and reservoir feature group layers.
     """
-    waterbody_layers: dict[str, folium.FeatureGroup] = {}
+    waterbody_layers: dict[int, folium.FeatureGroup] = {
+        waterbody_type: folium.FeatureGroup(name=style["label"] + "s", show=False)
+        for waterbody_type, style in _WATERBODY_STYLE.items()
+    }
     waterbody_types: pd.Series = waterbodies["waterbody_type"].astype(int)
     mask: pd.Series = waterbody_types.isin(
         [LAKE_WATERBODY_TYPE, RESERVOIR_WATERBODY_TYPE, CONTROL_LAKE_WATERBODY_TYPE]
@@ -2681,31 +2564,6 @@ def _add_waterbody_layers(
         )
         waterbody_style: dict[str, str] = _WATERBODY_STYLE[resolved_type]
 
-        layer_name: str = waterbody_style["label"] + "s"
-        color: str = waterbody_style["color"]
-        construction_year: float = waterbody_row.get("gdw_construction_year", np.nan)
-        construction_status: str | None = None
-        if resolved_type == RESERVOIR_WATERBODY_TYPE and reservoir_period is not None:
-            spinup_year, start_year, end_year = reservoir_period
-            if pd.isna(construction_year) or construction_year <= 0:
-                construction_status = "construction year unknown"
-            elif construction_year < spinup_year:
-                construction_status = "existing before spinup"
-            elif construction_year < start_year:
-                construction_status = "constructed during spinup"
-                color = "#8B5CF6"
-            elif construction_year <= end_year:
-                construction_status = "constructed during simulation"
-                color = "#E11D48"
-            else:
-                construction_status = "constructed after simulation"
-                color = "#94A3B8"
-            layer_name = f"Reservoirs · {construction_status}"
-        if layer_name not in waterbody_layers:
-            waterbody_layers[layer_name] = folium.FeatureGroup(
-                name=layer_name, show=False
-            )
-
         centroid = waterbody_row.geometry.centroid
         area_m2: float | None = (
             float(waterbody_row["average_area"])
@@ -2721,13 +2579,6 @@ def _add_waterbody_layers(
             f"<b>{waterbody_style['label']}</b> "
             f"(ID {waterbody_row.get('waterbody_id', '?')})<br>"
         ]
-        if resolved_type == RESERVOIR_WATERBODY_TYPE:
-            if pd.notna(construction_year) and construction_year > 0:
-                popup_lines.append(f"Construction year: {int(construction_year)}<br>")
-            else:
-                popup_lines.append("Construction year: unknown<br>")
-            if construction_status is not None:
-                popup_lines.append(f"{construction_status.capitalize()}<br>")
         if area_m2 is not None:
             popup_lines.append(
                 f"Area: <span data-geb-area-m2='{area_m2}'></span> km²<br>"
@@ -2743,16 +2594,19 @@ def _add_waterbody_layers(
             color="black",
             weight=0.5,
             fill=True,
-            fill_color=color,
+            fill_color=waterbody_style["color"],
             fill_opacity=0.8,
             popup=folium.Popup("".join(popup_lines), max_width=200),
             tooltip=f"{waterbody_style['label']} {waterbody_row.get('waterbody_id', '')}",
             z_index=500,
-        ).add_to(waterbody_layers[layer_name])
+        ).add_to(waterbody_layers[resolved_type])
 
+    added_layers: list[folium.FeatureGroup] = []
     for waterbody_layer in waterbody_layers.values():
-        waterbody_layer.add_to(discharge_map)
-    return list(waterbody_layers.values())
+        if len(waterbody_layer._children) > 0:
+            waterbody_layer.add_to(discharge_map)
+            added_layers.append(waterbody_layer)
+    return added_layers
 
 
 def _build_snapping_station(

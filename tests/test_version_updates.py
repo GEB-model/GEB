@@ -8,42 +8,27 @@ import pytest
 from geb.build import version_updates
 
 
-@pytest.mark.parametrize(
-    ("stored_version", "expected_methods"),
-    [
-        ("1.0.0b36", []),
-        ("1.0.0b37", []),
-        ("1.0.0b38", []),
-    ],
-)
+@pytest.mark.parametrize("stored_version", ["1.0.0b38", "1.0.0rc1"])
 def test_waterbody_input_migration(
-    monkeypatch: pytest.MonkeyPatch,
-    stored_version: str,
-    expected_methods: list[str],
+    monkeypatch: pytest.MonkeyPatch, stored_version: str
 ) -> None:
-    """Apply only pending migrations while retaining package version b38.
+    """Refresh waterbodies and station snapping for builds predating GDW.
 
     Args:
         monkeypatch: Fixture for fixing the target package version.
         stored_version: Input version before the update.
-        expected_methods: Build methods that must run, in order.
     """
-    monkeypatch.setattr(version_updates, "__version__", "1.0.0b38")
+    monkeypatch.setattr(version_updates, "__version__", "1.0.0rc2")
+    expected_methods: list[str] = ["setup_waterbodies", "setup_discharge_observations"]
     builder: Mock = Mock()
-    methods: dict[str, dict[str, str]] = {
-        name: {}
-        for name in [
-            "setup_hydrography",
-            "setup_coastal_water_levels",
-            "setup_floodplains",
-        ]
-    }
-    version_updates.get_and_maybe_do_version_updates(
-        stored_version,
-        logging.getLogger(__name__),
-        build_model=builder,
-        methods=methods,
-    )
+    methods: dict[str, dict[str, str]] = {name: {} for name in expected_methods}
+    with pytest.raises(RuntimeError, match="Rerun spinup"):
+        version_updates.get_and_maybe_do_version_updates(
+            stored_version,
+            logging.getLogger(__name__),
+            build_model=builder,
+            methods=methods,
+        )
     assert builder.update.call_args_list == [
         call({name: {}}) for name in expected_methods
     ]
@@ -210,37 +195,3 @@ def test_missing_update_method_fails_before_building(
         )
     builder.update.assert_not_called()
     builder.set_current_version.assert_not_called()
-
-
-def test_large_scale_retry_runs_only_remaining_methods(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Run group B from b28 and preserve the outstanding manual notices.
-
-    Args:
-        monkeypatch: Fixture for fixing the target package version.
-
-    """
-    monkeypatch.setattr(version_updates, "__version__", "1.0.0b38")
-    builder: Mock = Mock()
-    remaining_methods: list[str] = [
-        "setup_SPEI",
-        "setup_discharge_observations",
-        "setup_flood_observations",
-        "setup_flood_protection_standards",
-    ]
-    methods: dict[str, dict[str, str]] = {
-        name: {} for name in ["setup_forcing", *remaining_methods]
-    }
-    # Manual rerun notices remain actionable after the automatic batch succeeds.
-    with pytest.raises(RuntimeError, match="IMPORTANT"):
-        version_updates.get_and_maybe_do_version_updates(
-            "1.0.0b28",
-            logging.getLogger(__name__),
-            build_model=builder,
-            methods=methods,
-        )
-    assert builder.update.call_args_list == [
-        call({name: {}}) for name in remaining_methods
-    ]
-    builder.set_current_version.assert_called_once()

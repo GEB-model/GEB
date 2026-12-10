@@ -616,19 +616,12 @@ def evaluate_discharge(
             chart_bundles=chart_bundles,
             station_bundle_indices=station_bundle_indices,
             waterbodies=dashboard_geometries.waterbodies,
-            reservoir_period=(
-                self.model.config["general"]["spinup_time"].year,
-                self.model.config["general"]["start_time"].year,
-                self.model.config["general"]["end_time"].year,
-            ),
             station_characteristics=dashboard_characteristics,
             excluded_stations=excluded_stations,
             chart_timeline=chart_timelines,
             run_output_folder=run_output_folder,
             run_name=run_name,
             completion_date=read_run_completion_time(run_output_folder),
-            elevation_path=self.model.files["other"].get("DEM/fathomdem"),
-            karst_path=self.model.files["grid"].get("groundwater/karst_fraction"),
         )
         self.model.logger.info("Discharge dashboard created: %s", dashboard_path)
 

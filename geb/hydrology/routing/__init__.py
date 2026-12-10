@@ -38,7 +38,6 @@ from .geometry import (
     compute_top_width_from_depth,
     estimate_outflow_height,
     get_lake_factor,
-    get_lake_outlet_width,
 )
 from .kinematic import update_node_kinematic as update_node_kinematic
 from .local_inertial import LocalInertial as LocalInertial
@@ -53,6 +52,7 @@ MINIMUM_KINEMATIC_SLOPE_M_PER_M: np.float32 = np.float32(1e-4)
 
 def get_discharge_per_river(
     rivers: gpd.GeoDataFrame,
+    all_rivers: pd.DataFrame | None = None,
     source: Literal["file", "memory"] = "file",
     folder: Path | None = None,
     variables_to_report: dict[str, Any] | None = None,
@@ -65,6 +65,7 @@ def get_discharge_per_river(
 
     Args:
         rivers: Rivers to read, indexed by integer river ID.
+        all_rivers: River metadata accepted for compatibility with existing callers.
         source: Whether to read files or in-memory report buffers.
         folder: Report directory.
         variables_to_report: In-memory discharge report buffers (m³/s).
@@ -76,6 +77,7 @@ def get_discharge_per_river(
         ValueError: If the source or its required arguments are invalid.
         KeyError: If a requested river has no recorded discharge.
     """
+    del all_rivers
     outflow_table: pd.DataFrame
     if source == "file":
         if folder is None:
@@ -1662,18 +1664,9 @@ class Routing(Module):
                 self.hydrology.waterbodies.var.average_discharge_m3_per_s,
                 np.float32(0.1),
             )
-            # Waterbody cells have no channel and otherwise receive the missing
-            # river-width fallback, making their outlet weirs far too narrow.
-            outflow_river_width: ArrayFloat32 = get_lake_outlet_width(
-                outflow_cell=waterbody_outflow_linear,
-                downstream_cell=self._compressed_ds,
-                is_river_cell=(self.var.river_ids != -1)
-                & (self.grid.var.waterbody_ids == -1),
-                river_top_width_m=bankfull_top_width_m,
-                average_discharge_m3_s=average_discharge,
-                width_alpha=self.config["river_width"]["parameters"]["default_alpha"],
-                width_beta=self.config["river_width"]["parameters"]["beta"],
-            )
+            outflow_river_width: ArrayFloat32 = bankfull_top_width_m[
+                waterbody_outflow_linear
+            ]
             waterbody_lake_factor: ArrayFloat32 = get_lake_factor(
                 river_width=outflow_river_width,
                 lake_a_factor=lake_a_factor,
@@ -2341,11 +2334,6 @@ class Routing(Module):
             self.hydrology.waterbodies.var.storage[self._routing_waterbody_indices] = (
                 routed_waterbody_storage_m3
             )
-            # Release controls may be NaN or consumed by transfers; report only
-            # water actually delivered through the solver's outlet links.
-            outflow_per_waterbody_m3[self._routing_waterbody_indices] = (
-                self.router.waterbody_outflow_m3
-            )
             waterbody_inflow_m3: ArrayFloat32 = np.zeros(
                 self.hydrology.waterbodies.n, dtype=np.float32
             )
@@ -2404,7 +2392,7 @@ class Routing(Module):
             # set waterbody outflow points to the outflow of the waterbody and fill waterbody reaches
             if self.hydrology.waterbodies.n > 0:
                 np.divide(
-                    outflow_per_waterbody_m3,
+                    waterbody_inflow_m3,
                     np.float32(3600),
                     out=self._wb_outflow_rate_buf,
                 )

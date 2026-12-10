@@ -12,9 +12,12 @@ from geb.version import __version__
 if TYPE_CHECKING:
     from geb.build import GEBModel as GEBModelBuild
 
-# Temporarily restrict automatic migrations to group B for the large_scale_V1 retry.
-# Forcing is intentionally skipped despite the incomplete October 30 downloads.
 VERSION_UPDATES: dict[str, list[str]] = {
+    "1.0.0rc2": [
+        "[update-method;setup_waterbodies]",
+        "[update-method;setup_discharge_observations]",
+        "[manual] Rerun spinup and simulation to use GDW reservoirs and their construction years.",
+    ],
     "1.0.0b38": [
         "[update-method;setup_hydrography]",
         "[update-method;setup_floodplains]",
@@ -84,10 +87,10 @@ VERSION_UPDATES: dict[str, list[str]] = {
     ],
     "1.0.0b21": [
         "[manual] Remove `setup_irrigation_sources` from your `build.yml`. Only required if you don't use the new build.yml format that inherits (see changelog.md)",
-        # "[update-method;setup_farmer_crop_calendar] Run `setup_farmer_crop_calendar`: `geb update -b build.yml::setup_farmer_crop_calendar`.",
+        "[update-method;setup_farmer_crop_calendar] Run `setup_farmer_crop_calendar`: `geb update -b build.yml::setup_farmer_crop_calendar`.",
         "[update-method;setup_SPEI] Run `setup_SPEI`: `geb update -b build.yml::setup_SPEI`.",
-        # "[update-method;setup_pr_GEV] Run `setup_pr_GEV`: `geb update -b build.yml::setup_pr_GEV`.",
-        # "[update-method;setup_gtsm_station_data]",
+        "[update-method;setup_pr_GEV] Run `setup_pr_GEV`: `geb update -b build.yml::setup_pr_GEV`.",
+        "[update-method;setup_gtsm_station_data]",
     ],
     "1.0.0b20": [
         "[update-python;3.14.4]",
@@ -98,13 +101,13 @@ VERSION_UPDATES: dict[str, list[str]] = {
     ],
     "1.0.0b19": [
         "[create-file;build_complete.txt]",
-        # "[update-method;setup_hydrography]",
+        "[update-method;setup_hydrography]",
     ],
     "1.0.0b18": [
-        # "[update-method;setup_forcing]",
+        "[update-method;setup_forcing]",
         "[update-method;setup_SPEI]",
-        # "[update-method;setup_pr_GEV]",
-        # "[update-method;setup_buildings]",
+        "[update-method;setup_pr_GEV]",
+        "[update-method;setup_buildings]",
     ],
     "1.0.0b12": [
         "[manual] Re-run `setup_hydrography`: `geb update -b build.yml::setup_hydrography`.",

@@ -1,9 +1,6 @@
-# dev
-- Restore the neutral default `parameters.crop_factor_multiplier` to `1.0` from `1.5`, removing the blanket 50% increase in vegetation potential evapotranspiration demand introduced on 21 October. Explicit regional overrides remain valid; rerun spinup and simulation when using the restored default.
-- Report actual lake and reservoir outlet releases accumulated across routing substeps and all outlet link types, rather than substituting upstream inflow or consumed release controls. Existing outputs require rerunning; rerun spinup to regenerate affected discharge-derived channel geometry. No configuration or input migration is required.
-- Fix Green-Ampt infiltration increments by consistently integrating the same equation instead of subtracting an approximate forward solution from an exact inverse; rerun spinup when comparing with older simulations.
-- Add optional `hydrology.routing.interflow_peak_hours` (hours, default `0.0`) to delay interflow in the accounted runoff buffer, with complete late-day response storage and checkpoint compatibility checks. Include a separate-output Europe_003 trial overlay for the Guntauninkai-calibrated settings; these parameters are not new regional defaults.
-- Bound floodplain temporary arrays to row blocks and load only the required DEM window, reducing peak memory without changing floodplain profiles.
+# v1.0.0rc2
+- Repair invalid karst polygons before dissolving them in the equal-area grid, including geometry from older caches.
+- Reduce DEM memory use for regional floodplain builds by reading only the overlapping window.
 - Fail immediately on HTTP 401/403 downloads and allow cached FathomDEM archives without a download token.
 - Propagate failed automatic migrations and reject input versions newer than the running code, preventing silent version-marker downgrades.
 - Add GDW reservoirs. All HydroLAKES controlled lakes are modelled as reservoirs, and natural lakes are converted to reservoirs when an intersecting GDW Dam or Lake Control Dam has a matching or missing HydroLAKES ID.

@@ -292,7 +292,7 @@ def test_nullable_dam_geometry_lookup(lake_ids: list[int]) -> None:
 
     Raises:
         AssertionError: If matching or outside-polygon detection is incorrect.
-    """
+    """  # noqa: DOC202, DOC502
     waterbodies: gpd.GeoDataFrame = gpd.GeoDataFrame(
         {"waterbody_id": [1], "waterbody_type": [LAKE], "volume_total": [1000.0]},
         geometry=[box(0, 0, 1, 1)],
