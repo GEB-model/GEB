@@ -1050,3 +1050,34 @@ def test_get_SWORD_river_widths_drops_the_pixel_floor() -> None:
     np.testing.assert_array_equal(
         widths, [[120.0, np.nan, np.nan], [48.0, np.nan, np.nan]]
     )
+
+
+def test_extract_dem_subgrid_loads_only_selected_chunks() -> None:
+    """Leave DEM chunks outside the selected region unread."""
+    import dask.array as da
+    from dask import delayed
+
+    def unavailable_block() -> np.ndarray:
+        """Represent an out-of-region DEM chunk that must not be read.
+
+        Raises:
+            RuntimeError: If the calculation reads outside the selected window.
+        """
+        raise RuntimeError("Out-of-region DEM chunk was read")
+
+    available: da.Array = da.ones((10, 10), chunks=(10, 10), dtype=np.float32)
+    unavailable: da.Array = da.from_delayed(
+        delayed(unavailable_block)(), shape=(10, 10), dtype=np.float32
+    )
+    source: xr.DataArray = xr.DataArray(
+        da.block([[available, unavailable], [unavailable, unavailable]]),
+        dims=("y", "x"),
+        coords={"y": -np.arange(20), "x": np.arange(20)},
+    )
+    target: xr.DataArray = xr.DataArray(
+        np.zeros((2, 2), dtype=np.float32),
+        dims=("y", "x"),
+        coords={"y": [-1, -4], "x": [1, 4]},
+    )
+    result: np.ndarray = _extract_1sec_subgrid(source, target)
+    np.testing.assert_array_equal(result, np.ones((6, 6), dtype=np.float32))

@@ -184,6 +184,10 @@ class GEBModel(Module):
         self.n_timesteps = n_timesteps
         self.config = config
 
+        # A forecast may have crossed a reservoir construction date.
+        if self.simulate_hydrology:
+            self.hydrology.routing.set_router(initialize_storage=False)
+
         self.reporter = reporter
 
     @overload
@@ -684,7 +688,9 @@ class GEBModel(Module):
 
         if self.simulate_hydrology:
             self.forcing: Forcing = Forcing(self)
-            self.hydrology.routing.set_router()
+            self.hydrology.routing.set_router(
+                initialize_storage=not load_data_from_store
+            )
             self.hydrology.groundwater.initalize_modflow_model()
             # Set at every model start (once the HRU state is loaded), so that a run uses
             # the current slope, also when continuing from a checkpoint.

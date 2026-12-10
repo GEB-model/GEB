@@ -39,6 +39,10 @@ from geb.build.workflows.river_snapping import (
     SnappingResults,
     snap_point_to_river_network,
 )
+from geb.build.workflows.waterbodies_preprocessing import (
+    load_and_enrich_waterbodies,
+    snap_waterbody_points,
+)
 from geb.geb_types import (
     ArrayBool,
     ArrayFloat32,
@@ -65,7 +69,7 @@ from geb.hydrology.routing.river_surface import (
     get_water_surface_slope_over_fall,
     width_profile_areas_m2,
 )
-from geb.hydrology.waterbodies import LAKE, LAKE_CONTROL, RESERVOIR
+from geb.hydrology.waterbodies import LAKE, RESERVOIR
 from geb.numba_config import NUMBA_CACHE
 from geb.workflows.raster import (
     calculate_cell_area_m2,
@@ -237,9 +241,10 @@ def _extract_1sec_subgrid(
     fathomdem_sub: npt.NDArray[np.float32] = np.full(
         target_shape, np.nan, dtype=np.float32
     )
-    fathomdem_sub[dst_r0:dst_r1, dst_c0:dst_c1] = elevation_1sec.values[
-        src_r0:src_r1, src_c0:src_c1
-    ]
+    # Load only the overlapping window, rather than the full cached DEM.
+    fathomdem_sub[dst_r0:dst_r1, dst_c0:dst_c1] = elevation_1sec.isel(
+        y=slice(src_r0, src_r1), x=slice(src_c0, src_c1)
+    ).to_numpy()
     return fathomdem_sub
 
 
@@ -2921,33 +2926,23 @@ class Hydrography(BuildModelBase):
         calculate_command_areas: bool = False,
         custom_reservoir_capacity: None | str = None,
     ) -> None:
-        """Set up waterbodies, reservoirs, and command areas.
+        """Set up waterbodies from HydroLAKES and GDW data.
 
-        Configure waterbodies and their associated command areas for the model grid.
-        This includes rasterizing lake and reservoir identifiers, optionally
-        assigning command areas from preset data or by deriving them from the river
-        routing network, and updating reservoir storage capacities.
+        Controlled lakes become reservoirs. Natural lakes become reservoirs when
+        an intersecting GDW Dam or Lake Control Dam has a matching or missing ID.
+        Save waterbody parameters and matching results.
 
         Args:
-            mode: Whether to enable waterbodies ("on"), disable them ("off"),
-                or include only lakes ("lakes_only") or only reservoirs ("reservoirs_only").
-            command_areas: Identifier of the preset command area data in the
-                data catalog. If None, command areas can be calculated from the
-                routing network instead.
-            calculate_command_areas: Flag or identifier indicating that command areas
-                should be calculated based on the routing network. If false, command
-                areas are not calculated and default to a missing value.
-            custom_reservoir_capacity: Identifier of the custom reservoir capacity
-                data in the data catalog. If None, the default reservoir capacities
-                from the waterbody dataset are used. The table must have
-                ``waterbody_id`` as the index and a ``volume_total`` column defining
-                the reservoir capacity.
+            mode: 'on', 'off', 'lakes_only', or 'reservoirs_only'.
+            command_areas: Optional polygon file with waterbody_id. Linked
+                waterbodies use reservoir behavior.
+            calculate_command_areas: Derive command areas from river routing.
+                Cannot be combined with command_areas.
+            custom_reservoir_capacity: Optional CSV or Excel file with
+                waterbody_id and volume_total (m3).
 
         Raises:
-            ValueError: If the custom_reservoir_capacity file is not a .csv or .xlsx file.
-            ValueError: If command_areas and calculate_command_areas are both provided.
-            ValueError: If mode is not "on", "off", "lakes_only", or "reservoirs_only".
-            ValueError: If command areas are requested but mode is "off" or "lakes_only".
+            ValueError: If options conflict or input data are invalid.
         """
         if mode not in ["on", "off", "lakes_only", "reservoirs_only"]:
             raise ValueError(
@@ -2967,76 +2962,72 @@ class Hydrography(BuildModelBase):
                 "Command areas cannot be used or calculated when waterbodies are disabled or set to lakes only."
             )
 
-        waterbodies: gpd.GeoDataFrame = self.data_catalog.fetch("hydrolakes").read(
-            bbox=self.bounds,
-            columns=[
-                "waterbody_id",
-                "waterbody_type",
-                "volume_total",
-                "average_discharge",
-                "average_area",
-                "Wshd_area",
-                "geometry",
-            ],
+        waterbodies: gpd.GeoDataFrame
+        dam_checks: gpd.GeoDataFrame
+        waterbodies, dam_checks = load_and_enrich_waterbodies(
+            self.data_catalog, self.region, mode
         )
-        # HydroLAKES catchment area of the lake (Wshd_area, km2). Only used below to
-        # keep lakes off river cells they do not drain; dropped before saving.
-        waterbodies["catchment_area_m2"] = waterbodies.pop("Wshd_area") * 1e6
-        hydrolakes_to_geb: dict[int, np.int32] = {
-            1: np.int32(LAKE),
-            2: np.int32(RESERVOIR),
-            3: np.int32(LAKE_CONTROL),
-        }
-        assert set(waterbodies["waterbody_type"]).issubset(hydrolakes_to_geb.keys())
-        waterbodies["waterbody_type"] = waterbodies["waterbody_type"].map(
-            hydrolakes_to_geb
-        )
-        assert waterbodies["waterbody_type"].dtype == np.int32
-
-        if (
-            mode == "off"
-        ):  # to keep the dtypes consistent we still load the waterbodies, but we will remove all rows to disable them
-            # remove all rows
-            waterbodies = waterbodies.iloc[0:0]
-        elif mode == "lakes_only":
+        if mode == "lakes_only":
             waterbodies = waterbodies[waterbodies["waterbody_type"] == LAKE]
         elif mode == "reservoirs_only":
             waterbodies = waterbodies[waterbodies["waterbody_type"] == RESERVOIR]
 
-        # only select waterbodies that intersect with the region
-        waterbodies = waterbodies[waterbodies.intersects(self.region.union_all())]
-
-        # drop lakes and reservoirs (incl. run-of-river weirs) flushed within a day;
-        # they are represented as river
-        waterbodies = waterbodies[
+        # Apply the same residence-time test to HydroLAKES and GDW volumes.
+        waterbodies = waterbodies.loc[
             ~is_flow_through_waterbody(
-                volume_total_m3=waterbodies["volume_total"].to_numpy(),
-                average_discharge_m3_per_s=waterbodies["average_discharge"].to_numpy(),
+                volume_total_m3=waterbodies["volume_total"].to_numpy(dtype=np.float64),
+                average_discharge_m3_per_s=waterbodies["average_discharge"].to_numpy(
+                    dtype=np.float64
+                ),
             )
-        ]
-
-        # Sample lake surface elevation directly from original_d8_elevation at representative points
-        if not waterbodies.empty:
-            original_d8_elevation: xr.DataArray = self.other[
-                "drainage/original_d8_elevation"
-            ]
-            rep_points = waterbodies.geometry.representative_point()
-            xs = xr.DataArray(rep_points.x.values, dims="points")
-            ys = xr.DataArray(rep_points.y.values, dims="points")
-            waterbodies["elevation"] = original_d8_elevation.sel(
-                x=xs, y=ys, method="nearest"
-            ).values.astype(np.float32)
-
-        waterbodies["volume_flood"] = waterbodies["volume_total"]
+        ].copy()
 
         waterbody_id: xr.DataArray = rasterize_like(
-            gdf=waterbodies,
+            gdf=waterbodies[waterbodies.geometry.geom_type != "Point"],
             column="waterbody_id",
             raster=self.grid["mask"],
             nodata=-1,
             dtype=np.int32,
             all_touched=True,
         )
+
+        if (waterbodies.geometry.geom_type == "Point").any():
+            skipped: dict[int, str] = snap_waterbody_points(
+                waterbodies,
+                waterbody_id,
+                self.geom["routing/rivers"],
+                self.grid["routing/upstream_area_m2"],
+                self.other["drainage/original_d8_upstream_area_m2"],
+            )
+            gdw_id: int
+            reason: str
+            for gdw_id, reason in skipped.items():
+                skipped_dam: pd.Series = dam_checks["gdw_id"].eq(gdw_id)
+                dam_checks.loc[skipped_dam, "addition_reason"] = reason
+                dam_checks.loc[skipped_dam, "waterbody_id"] = pd.NA
+                self.logger.warning("Skipping GDW reservoir %s: %s", gdw_id, reason)
+
+        if mode != "off":
+            self.set_geom(dam_checks, name="waterbodies/gdw_checks")
+            checks_path: Path = self.report_dir / "waterbodies" / "gdw_checks.csv"
+            checks_path.parent.mkdir(parents=True, exist_ok=True)
+            dam_checks.drop(columns="geometry").to_csv(checks_path, index=False)
+            self.logger.info(
+                "GDW match results: %s",
+                dam_checks["match_method"].value_counts().to_dict(),
+            )
+
+        # Sample lake surface elevation directly from original_d8_elevation at representative points
+        if not waterbodies.empty:
+            original_d8_elevation: xr.DataArray = self.other[
+                "drainage/original_d8_elevation"
+            ]
+            rep_points: gpd.GeoSeries = waterbodies.geometry.representative_point()
+            xs: xr.DataArray = xr.DataArray(rep_points.x.values, dims="points")
+            ys: xr.DataArray = xr.DataArray(rep_points.y.values, dims="points")
+            waterbodies["elevation"] = original_d8_elevation.sel(
+                x=xs, y=ys, method="nearest"
+            ).values.astype(np.float32)
 
         waterbody_id_array: TwoDArrayInt32 = waterbody_id.values.copy()
         if np.any(waterbody_id_array != -1):
@@ -3114,7 +3105,7 @@ class Hydrography(BuildModelBase):
                 by="waterbody_id", as_index=False
             )
 
-            # Set lakes with command area to reservoirs and reservoirs without command area to lakes
+            # Command areas require reservoir operations, regardless of source type.
             ids_with_command: set[int] = set(command_areas_gdf["waterbody_id"])
             waterbodies.loc[
                 waterbodies["waterbody_id"].isin(ids_with_command),
@@ -3202,11 +3193,11 @@ class Hydrography(BuildModelBase):
         if mode in ("on", "reservoirs_only") and custom_reservoir_capacity:
             if custom_reservoir_capacity.endswith(".xlsx"):
                 custom_reservoir_capacity_df: pd.DataFrame = pd.read_excel(
-                    custom_reservoir_capacity
+                    custom_reservoir_capacity, index_col="waterbody_id"
                 )
             elif custom_reservoir_capacity.endswith(".csv"):
                 custom_reservoir_capacity_df: pd.DataFrame = pd.read_csv(
-                    custom_reservoir_capacity
+                    custom_reservoir_capacity, index_col="waterbody_id"
                 )
             else:
                 raise ValueError(
@@ -3220,6 +3211,8 @@ class Hydrography(BuildModelBase):
             waterbodies = waterbodies.set_index("waterbody_id")
             waterbodies.update(custom_reservoir_capacity_df)
             waterbodies = waterbodies.reset_index()
+
+        waterbodies["volume_flood"] = waterbodies["volume_total"]
 
         assert "waterbody_id" in waterbodies.columns, "waterbody_id is required"
         assert "waterbody_type" in waterbodies.columns, "waterbody_type is required"
