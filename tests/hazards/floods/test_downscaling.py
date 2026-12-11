@@ -162,3 +162,129 @@ def test_downscale_flood_depth_requires_aligned_grids(tmp_path: Path) -> None:
             output_path=tmp_path / "flood_depth.zarr",
             logger=LOGGER,
         )
+
+
+@pytest.mark.parametrize("block_size_pixels", [256, 512])
+def test_downscale_flood_depth_aggregated(
+    tmp_path: Path, block_size_pixels: int
+) -> None:
+    """The flood depth can be aggregated to a coarser resolution than the subgrid.
+
+    An output pixel is flooded when at least half of its subgrid pixels with
+    elevation data are flooded, with the mean depth of its flooded subgrid pixels.
+
+    Args:
+        tmp_path: Temporary directory.
+        block_size_pixels: Block size, to test the results do not depend on it.
+    """
+    output_pixels_per_cell = 2
+    factor = PIXELS_PER_CELL // output_pixels_per_cell
+    water_level, elevation_path = create_inputs(tmp_path)
+    output_path = tmp_path / "flood_depth.zarr"
+    downscale_flood_depth(
+        water_level=water_level,
+        subgrid_elevation_path=elevation_path,
+        minimum_flood_depth=0.05,
+        output_path=output_path,
+        logger=LOGGER,
+        output_pixels_per_cell=output_pixels_per_cell,
+        block_size_pixels=block_size_pixels,
+        n_workers=3,
+    )
+
+    with rasterio.open(elevation_path) as src:
+        elevation = src.read(1)
+    level_on_pixels = np.repeat(
+        np.repeat(water_level.values, PIXELS_PER_CELL, axis=0), PIXELS_PER_CELL, axis=1
+    )
+    with np.errstate(invalid="ignore"):
+        depth = level_on_pixels - elevation
+        depth = np.where(depth > 0.05, depth, np.nan)
+    rows, cols = depth.shape[0] // factor, depth.shape[1] // factor
+    blocks = depth.reshape(rows, factor, cols, factor)
+    n_flooded = np.isfinite(blocks).sum(axis=(1, 3))
+    n_with_elevation = (
+        np.isfinite(elevation).reshape(rows, factor, cols, factor).sum(axis=(1, 3))
+    )
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean_depth = np.nansum(blocks, axis=(1, 3)) / n_flooded
+    expected = np.where(
+        (n_flooded > 0) & (n_flooded >= 0.5 * n_with_elevation), mean_depth, np.nan
+    )
+
+    flood_depth = read_zarr(output_path)
+    assert flood_depth.rio.crs.to_epsg() == CRS
+    assert flood_depth.shape == (
+        N_ROWS * output_pixels_per_cell,
+        N_COLS * output_pixels_per_cell,
+    )
+    assert np.isfinite(expected).sum() > 100
+    # some output pixels have flooded subgrid pixels, but too few to be flooded
+    assert ((n_flooded > 0) & ~np.isfinite(expected)).any()
+    np.testing.assert_allclose(flood_depth.values, expected, atol=1e-5)
+
+    # the output pixel centres are the centres of their subgrid pixels
+    subgrid_x = (
+        water_level.x.values[0]
+        - CELL_SIZE / 2
+        + (np.arange(N_COLS * PIXELS_PER_CELL) + 0.5) * CELL_SIZE / PIXELS_PER_CELL
+    )
+    np.testing.assert_allclose(
+        flood_depth.x.values, subgrid_x.reshape(cols, factor).mean(axis=1)
+    )
+    subgrid_y = (
+        water_level.y.values[0]
+        - CELL_SIZE / 2
+        + (np.arange(N_ROWS * PIXELS_PER_CELL) + 0.5) * CELL_SIZE / PIXELS_PER_CELL
+    )
+    np.testing.assert_allclose(
+        flood_depth.y.values, subgrid_y.reshape(rows, factor).mean(axis=1)
+    )
+
+
+def test_downscale_flood_depth_output_at_subgrid_resolution(tmp_path: Path) -> None:
+    """Output pixels per cell equal to the subgrid pixels per cell is no aggregation.
+
+    Args:
+        tmp_path: Temporary directory.
+    """
+    water_level, elevation_path = create_inputs(tmp_path)
+    maps = []
+    for name, output_pixels_per_cell in (("default", None), ("same", PIXELS_PER_CELL)):
+        output_path = tmp_path / f"{name}.zarr"
+        downscale_flood_depth(
+            water_level=water_level,
+            subgrid_elevation_path=elevation_path,
+            minimum_flood_depth=0.05,
+            output_path=output_path,
+            logger=LOGGER,
+            output_pixels_per_cell=output_pixels_per_cell,
+        )
+        maps.append(read_zarr(output_path).values)
+    np.testing.assert_array_equal(maps[0], maps[1])
+
+
+@pytest.mark.parametrize(
+    ("output_pixels_per_cell", "minimum_wet_fraction"), [(3, 0.5), (2, 0.0)]
+)
+def test_downscale_flood_depth_invalid_aggregation(
+    tmp_path: Path, output_pixels_per_cell: int, minimum_wet_fraction: float
+) -> None:
+    """Output resolutions that do not divide the subgrid, and wet fractions of 0, are refused.
+
+    Args:
+        tmp_path: Temporary directory.
+        output_pixels_per_cell: Output pixels per grid cell.
+        minimum_wet_fraction: Minimum fraction of flooded subgrid pixels.
+    """
+    water_level, elevation_path = create_inputs(tmp_path)
+    with pytest.raises(ValueError):
+        downscale_flood_depth(
+            water_level=water_level,
+            subgrid_elevation_path=elevation_path,
+            minimum_flood_depth=0.05,
+            output_path=tmp_path / "flood_depth.zarr",
+            logger=LOGGER,
+            output_pixels_per_cell=output_pixels_per_cell,
+            minimum_wet_fraction=minimum_wet_fraction,
+        )

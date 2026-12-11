@@ -30,7 +30,7 @@ from geb.cli import (
     update_fn,
 )
 from geb.hydrology.landcovers import FOREST, GRASSLAND_LIKE
-from geb.model import GEBModel
+from geb.model import GEBModel, parse_overwrite_argument
 from geb.runner import parse_config
 from geb.workflows.io import (
     WorkingDirectory,
@@ -829,6 +829,39 @@ def test_run_yearly() -> None:
         config["hazards"]["floods"]["simulate"] = False  # disable flood simulation
 
         run_model_with_method(method="run_yearly", **args)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (True, True),
+        (False, False),
+        ("true", True),
+        ("True", True),
+        ("1", True),
+        ("yes", True),
+        ("false", False),
+        ("FALSE", False),
+        ("0", False),
+        ("no", False),
+        ("auto", "auto"),
+        ("Auto", "auto"),
+    ],
+)
+def test_parse_overwrite_argument(value: bool | str, expected: bool | str) -> None:
+    """Test parsing of overwrite method arguments passed as strings from the CLI.
+
+    Args:
+        value: The value to parse.
+        expected: The expected parsed value.
+    """
+    assert parse_overwrite_argument("overwrite_flood_maps", value) == expected
+
+
+def test_parse_overwrite_argument_invalid() -> None:
+    """Test that an invalid overwrite method argument raises a ValueError."""
+    with pytest.raises(ValueError, match="overwrite_flood_maps"):
+        parse_overwrite_argument("overwrite_flood_maps", "maybe")
 
 
 @pytest.mark.skipif(IN_GITHUB_ACTIONS, reason="Too heavy for GitHub Actions.")

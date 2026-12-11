@@ -6,9 +6,11 @@ and read simulation results.
 
 """
 
+import gc
 import logging
 import math
 import shutil
+import tempfile
 import warnings
 from pathlib import Path
 from types import TracebackType
@@ -27,7 +29,6 @@ from hydromt_sfincs import SfincsModel
 from pyflwdir import FlwdirRaster
 from pyflwdir.dem import fill_depressions
 from pyproj import CRS
-from rioxarray.merge import merge_arrays
 from scipy.ndimage import binary_dilation, value_indices
 from shapely import line_locate_point, unary_union
 from shapely.geometry import GeometryCollection, LineString, MultiPoint, Point, shape
@@ -53,7 +54,11 @@ from geb.hazards.floods.workflows.subgrid import (
     read_subgrid_bed_elevation,
     subgrid_water_volume,
 )
-from geb.hazards.floods.workflows.utils import get_end_point
+from geb.hazards.floods.workflows.utils import (
+    ZarrRaster,
+    get_end_point,
+    merge_rasters_max_to_zarr,
+)
 from geb.workflows.extreme_value_analysis import ReturnPeriodModel
 from geb.workflows.io import (
     create_hash_from_parameters,
@@ -88,11 +93,26 @@ from .workflows.utils import (
     make_relative_paths,
     read_flood_depth,
     run_sfincs_simulation,
+    select_most_downstream_point,
     select_most_upstream_point,
     to_sfincs_datetime,
 )
 
 SFINCS_WATER_LEVEL_BOUNDARY = 2
+
+
+def get_return_period_simulation_name(return_period: int, coastal: bool) -> str:
+    """Gets the name of the SFINCS simulation (and its folder) for a return period.
+
+    Args:
+        return_period: The return period of the simulation (years).
+        coastal: Whether the simulation is a coastal simulation.
+
+    Returns:
+        The name of the simulation.
+    """
+    return f"rp_{return_period}_coastal" if coastal else f"rp_{return_period}"
+
 
 # Margin around the subbasins within which the DEMs are kept for SFINCS (m).
 DEM_CLIP_MARGIN_M: float = 10_000.0
@@ -168,6 +188,28 @@ class SFINCSRootModel:
         folder: Path = self._root / self.name
         folder.mkdir(parents=True, exist_ok=True)
         return folder
+
+    @property
+    def hash_path(self) -> Path:
+        """Gets the path of the file with the hash of the model inputs and code.
+
+        The hash is only written when the model is built with overwrite='auto'.
+
+        Returns:
+            The path to the model hash file.
+        """
+        return self.path / "model.hash"
+
+    @property
+    def model_hash(self) -> str | None:
+        """Gets the hash of the inputs and code the model on disk was built with.
+
+        Returns:
+            The model hash, or None if the model was not built with overwrite='auto'.
+        """
+        if not self.hash_path.exists():
+            return None
+        return read_hash(self.hash_path)
 
     @property
     def figures_path(self) -> Path:
@@ -333,7 +375,7 @@ class SFINCSRootModel:
         elif overwrite == "auto":
             parameters: dict[str, Any] = locals()
             parameters.pop("self")
-            hash_file: Path = self.path / "model.hash"
+            hash_file: Path = self.hash_path
             current_hash: str = create_hash_from_parameters(
                 parameters, code_path=Path(__file__).parent
             )
@@ -361,6 +403,11 @@ class SFINCSRootModel:
                 "Overwrite is False and model exists, reading existing model..."
             )
             return self.read()
+
+        # a model built without 'auto' has no hash of its inputs, so remove any stale
+        # hash file left by an earlier (partial) build
+        if overwrite != "auto":
+            self.hash_path.unlink(missing_ok=True)
 
         if not isinstance(grid_size_multiplier, int) or grid_size_multiplier <= 0:
             raise ValueError("grid_size_multiplier must be a positive integer")
@@ -543,13 +590,13 @@ class SFINCSRootModel:
                 crs=self.mask.rio.crs,
             )
             if len(area) > 1:
-                # remove isolated cells by keeping only the largest polygon
-                area["area"] = area.geometry.area
-                area = area.sort_values("area", ascending=False).iloc[0:1]
-                area = area.drop(columns=["area"])
-                # raise ValueError(
-                #     "Calculated outflow area is not a single polygon, cannot calculate outflow conditions"
-                # )
+                # remove isolated cells by keeping only the polygon touching the active rivers
+                area = area[area.geometry.intersects(self.active_rivers.union_all())]
+            if len(area) > 1:
+                # if there are still multiple polygons, raise an error
+                raise ValueError(
+                    "Multiple polygons found in the model mask after creating outflow boundary. This should not happen."
+                )
 
             self.calculate_outflow_conditions(area=area)
 
@@ -720,7 +767,7 @@ class SFINCSRootModel:
                 roughness_list=[{"manning": mannings.to_dataset(name="manning")}],
                 river_burner=river_burner,
                 nr_subgrid_pixels=nr_subgrid_pixels,
-                nr_levels=20,
+                nr_levels=10,
                 logger=self.logger,
             )
             self._bed_elevation = subgrid_result.bed_elevation
@@ -985,6 +1032,9 @@ class SFINCSRootModel:
             write_geom(outflow_gdf, self.path / "debug_outflow_point.geoparquet")
 
         boundary = area.union_all().boundary
+        area_union = area.union_all()
+        boundary = area_union.boundary
+
         if not (
             self.active_rivers["is_downstream_outflow"]
             | (self.active_rivers["downstream_ID"] == -1)
@@ -1006,13 +1056,23 @@ class SFINCSRootModel:
                 # Last point of river
                 end_point = Point(river.coords[-1])
 
-                # Compute nearest points between end_point and boundary
-                _, nearest_boundary_point = nearest_points(end_point, boundary)
+                if area_union.covers(end_point):
+                    # Compute nearest points between end_point and boundary
+                    _, nearest_boundary_point = nearest_points(end_point, boundary)
 
-                # Extend river directly to that location
-                river = LineString(
-                    list(river.coords) + [nearest_boundary_point.coords[0]]
-                )
+                    # Extend river directly to that location
+                    river = LineString(
+                        list(river.coords) + [nearest_boundary_point.coords[0]]
+                    )
+                else:
+                    # The river continues beyond the boundary. Extending it to the
+                    # nearest boundary point would make the line double back on
+                    # itself, so that moving "upstream" would go the wrong way
+                    # (out of the region). Instead use the last point where the river
+                    # crosses the boundary.
+                    nearest_boundary_point = select_most_downstream_point(
+                        river, river.intersection(boundary)
+                    )
 
                 outflow_point = nearest_boundary_point
 
@@ -1030,7 +1090,8 @@ class SFINCSRootModel:
                 # due to floating point precision, the intersection point
                 # may be just outside the model grid. We therefore check if the
                 # point is outside the grid, and if so, move it 1 m upstream along the river
-                if not self.mask.values[outflow_row, outflow_col]:
+                iteration_count = 0
+                while not self.mask.values[outflow_row, outflow_col]:
                     # move outflow point 1 m upstream. 0.000008983 degrees is approximately 1 m
                     outflow_point: Point | MultiPoint | GeometryCollection = (
                         river.interpolate(
@@ -1048,10 +1109,22 @@ class SFINCSRootModel:
                         (outflow_point.x, outflow_point.y),
                         self.mask.rio.transform().to_gdal(),
                     )
-
-                    # if still outside the grid, raise error for boundary rivers
-                    if not self.mask.values[outflow_row, outflow_col]:
+                    iteration_count += 1
+                    self.logger.info(
+                        f"Outflow point is outside of the model grid. Moving 1 m upstream along the river. Iteration {iteration_count}."
+                    )
+                    if (
+                        iteration_count > 5
+                        and not self.mask.values[outflow_row, outflow_col]
+                    ):
                         export_diagnostics(outflow_point)
+                        self.logger.error(
+                            "Outflow point is still outside the model grid after 5 iterations. This is unexpected, please check the river geometries and subbasins boundary."
+                        )
+                        # export original outflow point for debugging
+                        gpd.GeoDataFrame(
+                            [nearest_boundary_point], columns=["geometry"]
+                        ).to_file(self.path / "debug_outflow_point_original.gpkg")
                         raise ValueError(
                             "Calculated outflow point is outside of the model grid. Please check the river geometries and subbasins boundary."
                         )
@@ -1657,7 +1730,7 @@ class SFINCSRootModel:
         discharge_by_river: pd.DataFrame,
         return_periods: list[int | float],
         prefix: str = "Q",
-        min_exceed: int = 30,
+        min_exceed: int = 20,
         nboot: int = 2000,
         fixed_shape: float | None = None,
         fixed_scale: float | None = None,
@@ -1738,6 +1811,7 @@ class SFINCSRootModel:
                 fixed_scale=fixed_scale,
                 p_value_threshold=p_value_threshold,
                 selection_strategy=selection_strategy,
+                logger=self.logger,
             )
 
             if write_figures and output_directory:
@@ -2003,7 +2077,7 @@ class SFINCSRootModel:
 
         event = Event(
             kind="flood",
-            name=f"rp_{return_period}_coastal",
+            name=get_return_period_simulation_name(return_period, coastal=True),
             start_time=timeseries.index[0],
             end_time=timeseries.index[-1],
             create_max_intensity_map=True,
@@ -2114,9 +2188,101 @@ class SFINCSRootModel:
         """
         self._is_build_from_scratch = value
 
+    def get_simulation_path(self, simulation_name: str) -> Path:
+        """Gets the folder of a simulation of this root model.
+
+        Args:
+            simulation_name: The name of the simulation.
+
+        Returns:
+            The path of the simulation folder. The folder is not created.
+        """
+        return self.path / "simulations" / simulation_name
+
+    def has_completed_simulation(self, simulation_name: str) -> bool:
+        """Checks whether a simulation of this root model has finished successfully.
+
+        A simulation is considered finished when its `sfincs_map.nc` can be opened
+        and contains at least one maximum water level (`zsmax` for subgrid models,
+        `hmax` otherwise) output step. SFINCS only writes the maximum at the end of
+        the simulation (`dtmaxout` is set very large), so a simulation that was
+        interrupted has no maximum output step, or a file that cannot be opened.
+
+        The root model must be read (see `read`).
+
+        Args:
+            simulation_name: The name of the simulation.
+
+        Returns:
+            True if the simulation has finished, False otherwise.
+        """
+        map_path: Path = self.get_simulation_path(simulation_name) / "sfincs_map.nc"
+        if not map_path.is_file():
+            return False
+        variable: str = "zsmax" if self.is_subgrid else "hmax"
+        try:
+            with xr.open_dataset(map_path, decode_times=False) as ds:
+                return (
+                    variable in ds.variables
+                    and "timemax" in ds[variable].dims
+                    and ds.sizes["timemax"] > 0
+                )
+        except (OSError, ValueError, RuntimeError) as error:
+            self.logger.warning(f"Could not open {map_path}: {error}")
+            return False
+
+    def read_max_flood_depth_of_simulation(
+        self,
+        simulation_name: str,
+        minimum_flood_depth: float | int,
+        output_path: Path | None = None,
+        output_pixels_per_cell: int | None = None,
+    ) -> xr.DataArray:
+        """Reads the maximum flood depth of an existing (finished) simulation.
+
+        Unlike creating a `SFINCSSimulation`, this does not remove the simulation
+        folder, so the output of an earlier run can be reused.
+
+        Args:
+            simulation_name: The name of the simulation.
+            minimum_flood_depth: Minimum flood depth to consider [m]. Values below this
+                threshold are set to zero.
+            output_path: Zarr file to write the flood depth map to, or None (see
+                `read_flood_depth`).
+            output_pixels_per_cell: Number of pixels per grid cell along each axis of
+                the flood depth map of subgrid models, or None for the resolution of
+                the subgrid (see `read_flood_depth`).
+
+        Returns:
+            An xarray DataArray containing the maximum flood depth.
+        """
+        return read_flood_depth(
+            model_root=self.path,
+            simulation_root=self.get_simulation_path(simulation_name),
+            method="max",
+            minimum_flood_depth=minimum_flood_depth,
+            end_time=None,
+            logger=self.logger,
+            mask=self.area_of_interest,
+            output_path=output_path,
+            output_pixels_per_cell=output_pixels_per_cell,
+        )
+
     def cleanup(self) -> None:
         """Cleans up the SFINCS model directory."""
         shutil.rmtree(self.path, ignore_errors=True)
+
+    def close(self) -> None:
+        """Closes the SFINCS model and releases its data from memory.
+
+        Cached rivers, subbasins and area of interest are also released. The model
+        can be read again from disk with `read`.
+        """
+        if self._sfincs_model is not None:
+            self._sfincs_model.close()
+            self._sfincs_model = None
+        for attribute in ("_rivers", "_subbasins", "_area_of_interest"):
+            self.__dict__.pop(attribute, None)
 
     def __enter__(self) -> SFINCSRootModel:
         """Enters the context of the SFINCS simulation.
@@ -2133,8 +2299,7 @@ class SFINCSRootModel:
         traceback: TracebackType | None,
     ) -> None:
         """Exits the context of the SFINCS simulation."""
-        if self._sfincs_model is not None:
-            self.sfincs_model.close()
+        self.close()
 
 
 class MultipleSFINCSSimulations:
@@ -2161,14 +2326,24 @@ class MultipleSFINCSSimulations:
         for simulation in self.simulations:
             simulation.run(gpu=gpu)
 
-    def read_max_flood_depth(self, minimum_flood_depth: float | int) -> xr.DataArray:
+    def read_max_flood_depth(
+        self,
+        minimum_flood_depth: float | int,
+        output_path: Path,
+        output_pixels_per_cell: int | None = None,
+    ) -> xr.DataArray:
         """Reads the maximum flood depth map from the simulation output.
 
         Args:
             minimum_flood_depth: Minimum flood depth to consider in the output.
+            output_path: Zarr file to write the (merged) maximum flood depth to.
+            output_pixels_per_cell: Number of pixels per grid cell along each axis of
+                the flood depth map of subgrid models, or None for the resolution of
+                the subgrid (see `read_flood_depth`).
 
         Returns:
-            An xarray DataArray containing the maximum flood depth.
+            An xarray DataArray containing the maximum flood depth, read lazily
+                from `output_path`.
 
         Raises:
             ValueError: If no simulations are available to read flood depth from.
@@ -2176,21 +2351,40 @@ class MultipleSFINCSSimulations:
         if not self.simulations:
             raise ValueError("No simulations available to read flood depth from.")
 
-        flood_depths: list[xr.DataArray] = []
-        for simulation in self.simulations:
-            simulation_max_flood_depth: xr.DataArray = simulation.read_max_flood_depth(
-                minimum_flood_depth
+        if len(self.simulations) == 1:
+            rp_map: xr.DataArray = self.simulations[0].read_max_flood_depth(
+                minimum_flood_depth,
+                output_path=output_path,
+                output_pixels_per_cell=output_pixels_per_cell,
             )
-            # merge_arrays expects the origin to be bottom-left, so we flip the y-axis
-            simulation_max_flood_depth = simulation_max_flood_depth.isel(
-                y=slice(None, None, -1)
-            )
-            flood_depths.append(simulation_max_flood_depth)
+            assert rp_map.rio.crs is not None
+            return rp_map
 
-        rp_map: xr.DataArray = merge_arrays(flood_depths, method="max")
-        rp_map = rp_map.isel(
-            y=slice(None, None, -1)
-        )  # flip back to original orientation
+        # The (subgrid-resolution) flood maps can be much larger than the memory.
+        # Each map is therefore written to a (sparse) zarr file, after which the
+        # maps are merged chunk by chunk into the output file.
+        with tempfile.TemporaryDirectory(
+            dir=self.simulations[0].path.parent, prefix="merge_max_flood_depth_"
+        ) as tmp_dir:
+            tiles: list[ZarrRaster] = []
+            for i, simulation in enumerate(self.simulations):
+                tile_path: Path = Path(tmp_dir) / f"{i}.zarr"
+                simulation_max_flood_depth: xr.DataArray = (
+                    simulation.read_max_flood_depth(
+                        minimum_flood_depth,
+                        output_path=tile_path,
+                        output_pixels_per_cell=output_pixels_per_cell,
+                    )
+                )
+                # DataArrays with a cached .rio accessor form a reference cycle, so
+                # they are only freed by the cyclic garbage collector.
+                del simulation_max_flood_depth
+                gc.collect()
+                tiles.append(ZarrRaster(tile_path))
+
+            rp_map = merge_rasters_max_to_zarr(
+                tiles, output_path, logger=self.simulations[0].logger
+            )
 
         assert rp_map.rio.crs is not None
 
@@ -2792,7 +2986,10 @@ class SFINCSSimulation:
         )
 
     def read_max_flood_depth(
-        self, minimum_flood_depth: int | float, output_path: Path | None = None
+        self,
+        minimum_flood_depth: int | float,
+        output_path: Path | None = None,
+        output_pixels_per_cell: int | None = None,
     ) -> xr.DataArray:
         """Reads the maximum flood depth map from the simulation output.
 
@@ -2800,6 +2997,9 @@ class SFINCSSimulation:
             minimum_flood_depth: Minimum flood depth to consider [m]. Values below this threshold are set to zero.
             output_path: Zarr file to write the flood depth map to, or None (see
                 `read_flood_depth`).
+            output_pixels_per_cell: Number of pixels per grid cell along each axis of
+                the flood depth map of subgrid models, or None for the resolution of
+                the subgrid (see `read_flood_depth`).
 
         Returns:
             An xarray DataArray containing the maximum flood depth.
@@ -2813,6 +3013,7 @@ class SFINCSSimulation:
             logger=self.logger,
             mask=self.sfincs_root_model.area_of_interest,
             output_path=output_path,
+            output_pixels_per_cell=output_pixels_per_cell,
         )
         return flood_map
 
@@ -2821,6 +3022,7 @@ class SFINCSSimulation:
         minimum_flood_depth: float | int,
         area_of_interest: Literal[None, "all"] = None,
         output_path: Path | None = None,
+        output_pixels_per_cell: int | None = None,
     ) -> xr.DataArray:
         """Reads the final flood depth map from the simulation output.
 
@@ -2831,6 +3033,9 @@ class SFINCSSimulation:
                 If "all", the full flood depth map will be returned without masking.
             output_path: Zarr file to write the flood depth map to, or None (see
                 `read_flood_depth`).
+            output_pixels_per_cell: Number of pixels per grid cell along each axis of
+                the flood depth map of subgrid models, or None for the resolution of
+                the subgrid (see `read_flood_depth`).
 
         Returns:
             An xarray DataArray containing the final flood depth.
@@ -2846,6 +3051,7 @@ class SFINCSSimulation:
             if area_of_interest is None
             else None,
             output_path=output_path,
+            output_pixels_per_cell=output_pixels_per_cell,
         )
         return flood_map
 
@@ -3021,7 +3227,7 @@ class SFINCSSimulation:
     @property
     def path(self) -> Path:
         """Returns the root directory for the SFINCS simulation files."""
-        folder: Path = self.root_path / "simulations" / self.name
+        folder: Path = self.sfincs_root_model.get_simulation_path(self.name)
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 

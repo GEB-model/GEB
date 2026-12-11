@@ -4,6 +4,9 @@ import logging
 import os
 import shutil
 import subprocess
+import time
+import warnings
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from os.path import isfile, join
 from pathlib import Path
@@ -14,16 +17,28 @@ import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+import shapely
 import xarray as xr
+import zarr
+from affine import Affine
 from hydromt_sfincs import SfincsModel
 from hydromt_sfincs.components.config.config_variables import SfincsConfigVariables
 from matplotlib.colors import LinearSegmentedColormap
+from pyproj import CRS
+from rasterio.features import geometry_mask
+from rioxarray.merge import merge_arrays
 from shapely import line_locate_point
-from shapely.geometry import GeometryCollection, LineString, Point
+from shapely.geometry import GeometryCollection, LineString, MultiPoint, Point
+from shapely.geometry.base import BaseGeometry
 
 from geb.geb_types import ArrayFloat32, ArrayInt64
 from geb.hazards.floods.workflows.downscaling import downscale_flood_depth
-from geb.workflows.io import read_geom, read_zarr, write_zarr
+from geb.workflows.io import (
+    create_empty_raster_zarr,
+    read_geom,
+    read_zarr,
+    write_zarr,
+)
 
 # Flood depth color scheme (shallow light blue -> deep dark red), also used for
 # the flood animation in `geb evaluate hydrodynamics.animate_flood`.
@@ -74,10 +89,11 @@ def read_flood_depth(
     simulation_root: Path,
     method: str,
     minimum_flood_depth: float,
-    end_time: datetime,
+    end_time: datetime | None,
     logger: logging.Logger,
     mask: xr.DataArray | None = None,
     output_path: Path | None = None,
+    output_pixels_per_cell: int | None = None,
 ) -> xr.DataArray:
     """Read the maximum flood depth from the SFINCS model results.
 
@@ -99,20 +115,30 @@ def read_flood_depth(
         minimum_flood_depth: The minimum flood depth to apply during downscaling (in meters).
         method: The method to use for calculating flood depth. Options are 'max' for maximum flood depth
             and 'final' for flood depth at the final time step.
-        end_time: The end time of the simulation.
+        end_time: The end time of the simulation. Only used, and then required,
+            when method is 'final'.
         logger: Logger for progress messages.
         mask: Optional xarray DataArray mask to apply to the flood depth. Defaults to None.
         output_path: Zarr file to write the flood depth to. Defaults to None: the
             flood depth is then written to `flood_depth_{method}.zarr` in the
             simulation folder.
+        output_pixels_per_cell: Only for subgrid models: number of pixels per grid
+            cell along each axis of the flood depth map, e.g., grid_size_multiplier
+            for the resolution of the DEM. The flood depth at subgrid resolution is
+            then aggregated to this resolution (see `downscale_flood_depth`).
+            Defaults to None: the resolution of the subgrid.
 
     Returns:
         The flood depth (m), read lazily from the zarr file.
 
     Raises:
-        ValueError: If an unknown method is provided.
+        ValueError: If an unknown method is provided, or if end_time is None when
+            method is 'final'.
         KeyError: If the specified end_time is not in the results time dimension.
     """
+    if method == "final" and end_time is None:
+        raise ValueError("end_time is required when method is 'final'.")
+
     # Read SFINCS model, config and results
     model: SfincsModel = SfincsModel(
         str(simulation_root),
@@ -160,6 +186,7 @@ def read_flood_depth(
             minimum_flood_depth=minimum_flood_depth,
             output_path=flood_depth_path,
             logger=logger,
+            output_pixels_per_cell=output_pixels_per_cell,
         )
         flood_depth_m: xr.DataArray = read_zarr(flood_depth_path)
 
@@ -732,6 +759,41 @@ def run_sfincs_simulation(
         return return_code
 
 
+def select_most_downstream_point(
+    river: LineString, crossing: Point | MultiPoint | GeometryCollection | LineString
+) -> Point:
+    """Select the most downstream point from a geometry that intersects a river.
+
+    Args:
+        river: LineString of the river geometry, oriented in the flow direction.
+        crossing: Intersection geometry of the river with another geometry (for example
+            the region boundary). Can be a Point, or a collection of Points and LineStrings.
+
+    Returns:
+        The point with the largest distance along the river.
+
+    Raises:
+        ValueError: If the crossing geometry is empty.
+        TypeError: If an unsupported geometry type is found in crossing.
+    """
+    if crossing.is_empty:
+        raise ValueError("Cannot select a downstream point from an empty geometry.")
+
+    geometries: list[BaseGeometry] = (
+        list(crossing.geoms) if hasattr(crossing, "geoms") else [crossing]
+    )
+    points: list[Point] = []
+    for geom in geometries:
+        if isinstance(geom, Point):
+            points.append(geom)
+        elif isinstance(geom, LineString):
+            points.extend(Point(coord) for coord in geom.coords)
+        else:
+            raise TypeError(f"Unsupported geometry type in crossing: {type(geom)}")
+
+    return max(points, key=lambda point: line_locate_point(river, point))
+
+
 def select_most_upstream_point(
     river: LineString, outflow_points: GeometryCollection
 ) -> Point:
@@ -770,3 +832,366 @@ def select_most_upstream_point(
     outflow_point: Point = most_upstream_point
 
     return outflow_point
+
+
+class ZarrRaster:
+    """A handle to a 2D (y, x) raster stored as a zarr file in GEB's zarr format.
+
+    Only the (small) coordinates and metadata are kept in memory. The values are
+    read from disk in windows, so that many large rasters can be merged without
+    holding any of them in RAM. Chunks that were never written (e.g., dry blocks of
+    a downscaled flood depth map) take no disk space and are read as NaN.
+    """
+
+    def __init__(self, path: Path) -> None:
+        """Opens the metadata of a raster zarr.
+
+        Args:
+            path: Path to the zarr file, as written by `write_zarr` or
+                `downscale_flood_depth`.
+        """
+        da: xr.DataArray = read_zarr(path)
+        assert da.dims == ("y", "x"), f"Expected dimensions (y, x), got {da.dims}"
+        assert da.rio.crs is not None
+        self.path: Path = path
+        self.name: str = str(da.name)
+        self.x: np.ndarray = np.asarray(da["x"].values).copy()
+        self.y: np.ndarray = np.asarray(da["y"].values).copy()
+        self.crs: CRS = da.rio.crs
+        self.attrs: dict[str, Any] = dict(da.attrs)
+        self.dtype: np.dtype = da.dtype
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        """The shape of the raster as (rows, columns)."""
+        return self.y.size, self.x.size
+
+    def open_array(self) -> zarr.Array:
+        """Opens the raster values for reading.
+
+        Returns:
+            The zarr array with the raster values in (y, x) order.
+        """
+        return zarr.open_array(store=self.path, zarr_format=3, path=self.name, mode="r")
+
+    def to_dataarray(self) -> xr.DataArray:
+        """Opens the raster lazily as a DataArray.
+
+        Returns:
+            The raster as a (dask-backed) DataArray with CRS set.
+        """
+        return read_zarr(self.path)
+
+
+def aligned_union_axis(
+    axes: list[np.ndarray],
+) -> tuple[np.ndarray, list[int]] | None:
+    """Computes the union of regularly spaced, mutually aligned coordinate axes.
+
+    Args:
+        axes: The coordinate axes to combine. All must have the same (signed) spacing
+            and be offset from each other by an integer number of cells.
+
+    Returns:
+        A tuple of the union axis and, for each input axis, the index in the union
+            axis of its first element. None if the axes are not regular and aligned.
+    """
+    step: float | None = None
+    for axis in axes:
+        if axis.size >= 2:
+            step = float(axis[1] - axis[0])
+            break
+    if step is None or step == 0:
+        return None
+
+    tolerance: float = abs(step) * 1e-3
+    reference_start: float = float(axes[0][0])
+    offsets: list[int] = []
+    for axis in axes:
+        offset: float = (float(axis[0]) - reference_start) / step
+        rounded_offset: int = round(offset)
+        expected_axis: np.ndarray = (
+            reference_start + (rounded_offset + np.arange(axis.size)) * step
+        )
+        if not np.allclose(axis, expected_axis, rtol=0, atol=tolerance):
+            return None
+        offsets.append(rounded_offset)
+
+    start: int = min(offsets)
+    end: int = max(offset + axis.size for offset, axis in zip(offsets, axes))
+    union_axis: np.ndarray = reference_start + (np.arange(start, end)) * step
+    return union_axis, [offset - start for offset in offsets]
+
+
+def _geometries_mask(
+    tree: shapely.STRtree,
+    geometries: np.ndarray,
+    x: np.ndarray,
+    y: np.ndarray,
+    x_step: float,
+    y_step: float,
+) -> np.ndarray:
+    """Rasterizes which pixels have their centre inside any of the geometries.
+
+    Equivalent to the mask of `rio.clip` (all_touched=False) for a window of a
+    regular grid, but only the geometries intersecting the window, clipped to the
+    window, are rasterized.
+
+    Args:
+        tree: Spatial index of the geometries.
+        geometries: The geometries, in the CRS of the grid.
+        x: The x coordinates (pixel centres) of the window.
+        y: The y coordinates (pixel centres) of the window.
+        x_step: The (signed) spacing of the x coordinates.
+        y_step: The (signed) spacing of the y coordinates.
+
+    Returns:
+        Boolean array of shape (y.size, x.size), True inside the geometries.
+    """
+    x_resolution: float = abs(x_step)
+    y_resolution: float = abs(y_step)
+    west: float = float(min(x[0], x[-1])) - x_resolution / 2
+    east: float = float(max(x[0], x[-1])) + x_resolution / 2
+    south: float = float(min(y[0], y[-1])) - y_resolution / 2
+    north: float = float(max(y[0], y[-1])) + y_resolution / 2
+
+    mask: np.ndarray = np.zeros((y.size, x.size), dtype=bool)
+    candidates: np.ndarray = tree.query(shapely.box(west, south, east, north))
+    if candidates.size == 0:
+        return mask
+    clipped: np.ndarray = shapely.clip_by_rect(
+        geometries[candidates], west, south, east, north
+    )
+    shapes: list[BaseGeometry] = [
+        geometry for geometry in clipped if not geometry.is_empty
+    ]
+    if not shapes:
+        return mask
+
+    # rasterize north-up and west-to-east, then flip to the orientation of the grid
+    mask = geometry_mask(
+        shapes,
+        out_shape=(y.size, x.size),
+        transform=Affine(x_resolution, 0, west, 0, -y_resolution, north),
+        all_touched=False,
+        invert=True,
+    )
+    if x_step < 0:
+        mask = mask[:, ::-1]
+    if y_step > 0:
+        mask = mask[::-1, :]
+    return mask
+
+
+def _replace_zarr(source: Path, destination: Path) -> None:
+    """Moves a zarr folder to its destination, replacing an existing one.
+
+    Args:
+        source: The zarr folder to move.
+        destination: The destination path.
+    """
+    if destination.exists():
+        shutil.rmtree(destination)
+    source.rename(destination)
+
+
+def merge_rasters_max_to_zarr(
+    tiles: list[ZarrRaster],
+    output_path: Path,
+    logger: logging.Logger,
+    clip_geometries: gpd.GeoSeries | None = None,
+    chunk_size: int = 4096,
+    n_workers: int | None = None,
+) -> xr.DataArray:
+    """Merges raster zarrs by taking the cell-wise maximum, ignoring NaN, into a zarr.
+
+    If all rasters share the same CRS and are on the same aligned grid (which is the
+    case for SFINCS models derived from the same DEM), the output is computed one
+    output chunk at a time, in parallel threads, reading only the overlapping window
+    of each input from disk. Chunks without data are not written. Memory use is
+    therefore a few chunks per thread, independent of the size of the map.
+    Otherwise, falls back to rioxarray's merge_arrays, which requires all maps in
+    memory.
+
+    Args:
+        tiles: The rasters to merge.
+        output_path: Path of the zarr file to write (GEB's zarr format). An
+            existing file is replaced once the merged map is completely written.
+        logger: Logger for progress messages.
+        clip_geometries: Optional geometries to clip the map to: pixels whose centre
+            is outside all geometries are set to NaN, as with `rio.clip`. The map is
+            cropped to the pixels with their centre within the bounds of the
+            geometries. (`rio.clip` crops to the pixels inside the geometries, so its
+            extent can be smaller, but only by pixels without data.)
+        chunk_size: Chunk size of the output in pixels along each axis.
+        n_workers: Number of threads; default: the CPUs available to this process.
+
+    Returns:
+        The merged raster, read lazily from the output zarr.
+
+    Raises:
+        ValueError: If no rasters are given.
+    """
+    if not tiles:
+        raise ValueError("At least one raster is needed to merge.")
+    if n_workers is None:
+        n_workers = len(os.sched_getaffinity(0))
+    start_time: float = time.perf_counter()
+
+    first: ZarrRaster = tiles[0]
+    crs_equal: bool = all(
+        CRS.from_user_input(tile.crs) == CRS.from_user_input(first.crs)
+        for tile in tiles
+    )
+    x_union = aligned_union_axis([tile.x for tile in tiles])
+    y_union = aligned_union_axis([tile.y for tile in tiles])
+
+    if not crs_equal or x_union is None or y_union is None:
+        warnings.warn(
+            "Flood depth maps are not on a common aligned grid; falling back to "
+            "rioxarray merge_arrays, which requires all maps in memory.",
+            stacklevel=2,
+        )
+        flood_depths: list[xr.DataArray] = []
+        for tile in tiles:
+            # merge_arrays expects the origin to be top-left (y descending)
+            flood_depths.append(tile.to_dataarray().compute().sortby("y", False))
+        merged: xr.DataArray = merge_arrays(flood_depths, method="max")
+        # back to the y orientation of the first map
+        y_ascending: bool = first.y.size > 1 and bool(first.y[1] > first.y[0])
+        merged = merged.sortby("y", ascending=y_ascending)
+        if clip_geometries is not None:
+            # a list, as rio.clip does not reproject a GeoSeries
+            merged = merged.rio.clip(
+                list(clip_geometries.geometry), clip_geometries.crs, invert=False
+            )
+        merged.attrs["_FillValue"] = np.nan
+        return write_zarr(merged, output_path, crs=merged.rio.crs)
+
+    x_out, x_offsets = x_union
+    y_out, y_offsets = y_union
+    x_step: float = float(x_out[1] - x_out[0]) if x_out.size > 1 else 1.0
+    y_step: float = float(y_out[1] - y_out[0]) if y_out.size > 1 else 1.0
+
+    tree: shapely.STRtree | None = None
+    geometries: np.ndarray | None = None
+    if clip_geometries is not None:
+        geometries = np.asarray(clip_geometries.to_crs(first.crs).geometry.values)
+        geometries = geometries[~shapely.is_empty(geometries)]
+        tree = shapely.STRtree(geometries)
+        # crop to the pixels with their centre within the bounds of the geometries;
+        # other pixels can never be inside a geometry
+        if geometries.size > 0:
+            west, south, east, north = shapely.total_bounds(geometries)
+            x_keep: np.ndarray = np.flatnonzero((x_out >= west) & (x_out <= east))
+            y_keep: np.ndarray = np.flatnonzero((y_out >= south) & (y_out <= north))
+            if x_keep.size > 0 and y_keep.size > 0:
+                x_start, x_end = int(x_keep[0]), int(x_keep[-1]) + 1
+                y_start, y_end = int(y_keep[0]), int(y_keep[-1]) + 1
+                x_out = x_out[x_start:x_end]
+                y_out = y_out[y_start:y_end]
+                x_offsets = [offset - x_start for offset in x_offsets]
+                y_offsets = [offset - y_start for offset in y_offsets]
+
+    n_rows, n_cols = y_out.size, x_out.size
+    tile_arrays: list[zarr.Array] = [tile.open_array() for tile in tiles]
+
+    # write to a temporary zarr next to the output, so that a partially written map
+    # (e.g., when the run crashes) never replaces the output
+    name: str = output_path.stem
+    tmp_output_path: Path = output_path.with_name(f".{name}.tmp.zarr")
+    target: zarr.Array = create_empty_raster_zarr(
+        path=tmp_output_path,
+        name=name,
+        x=x_out,
+        y=y_out,
+        crs=first.crs,
+        chunk_size=chunk_size,
+    )
+
+    def merge_chunk(chunk: tuple[int, int]) -> bool:
+        """Merges and writes one output chunk.
+
+        Args:
+            chunk: First row and column of the chunk in the output.
+
+        Returns:
+            Whether the chunk has data.
+        """
+        row_start, col_start = chunk
+        row_end: int = min(row_start + chunk_size, n_rows)
+        col_end: int = min(col_start + chunk_size, n_cols)
+        output: np.ndarray | None = None
+        for tile, tile_array, y_offset, x_offset in zip(
+            tiles, tile_arrays, y_offsets, x_offsets
+        ):
+            tile_rows, tile_cols = tile.shape
+            # overlap of the chunk and the tile, in output coordinates
+            overlap_row_start: int = max(row_start, y_offset)
+            overlap_row_end: int = min(row_end, y_offset + tile_rows)
+            overlap_col_start: int = max(col_start, x_offset)
+            overlap_col_end: int = min(col_end, x_offset + tile_cols)
+            if (
+                overlap_row_start >= overlap_row_end
+                or overlap_col_start >= overlap_col_end
+            ):
+                continue
+            values: np.ndarray = np.asarray(
+                tile_array[
+                    overlap_row_start - y_offset : overlap_row_end - y_offset,
+                    overlap_col_start - x_offset : overlap_col_end - x_offset,
+                ]
+            )
+            if output is None:
+                output = np.full(
+                    (row_end - row_start, col_end - col_start),
+                    np.nan,
+                    dtype=np.float32,
+                )
+            window: np.ndarray = output[
+                overlap_row_start - row_start : overlap_row_end - row_start,
+                overlap_col_start - col_start : overlap_col_end - col_start,
+            ]
+            np.fmax(window, values, out=window)
+            del values
+
+        if output is None or np.isnan(output).all():
+            return False
+
+        if tree is not None:
+            assert geometries is not None
+            inside: np.ndarray = _geometries_mask(
+                tree,
+                geometries,
+                x_out[col_start:col_end],
+                y_out[row_start:row_end],
+                x_step,
+                y_step,
+            )
+            output[~inside] = np.nan
+            if np.isnan(output).all():
+                return False
+
+        target[row_start:row_end, col_start:col_end] = output
+        return True
+
+    chunks: list[tuple[int, int]] = [
+        (row_start, col_start)
+        for row_start in range(0, n_rows, chunk_size)
+        for col_start in range(0, n_cols, chunk_size)
+    ]
+    logger.info(
+        f"Merging {len(tiles)} flood depth maps into {len(chunks)} chunks of "
+        f"{chunk_size} x {chunk_size} pixels, {n_workers} threads"
+    )
+    n_with_data: int = 0
+    with ThreadPoolExecutor(max_workers=n_workers) as executor:
+        for has_data in executor.map(merge_chunk, chunks):
+            n_with_data += int(has_data)
+    logger.info(
+        f"Merged flood depth written: {n_with_data} of {len(chunks)} chunks with "
+        f"flooding ({time.perf_counter() - start_time:.0f} s)"
+    )
+
+    _replace_zarr(tmp_output_path, output_path)
+    return read_zarr(output_path)
