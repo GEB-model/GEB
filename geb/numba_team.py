@@ -21,7 +21,8 @@ leave its loop, and the caller raises with :func:`raise_if_aborted`.
 
 Work that differs in cost between items can be shared by ranges that follow the
 measured cost: each thread times its range with :func:`cycle_counter`, and one thread
-moves the range bounds with :func:`rebalance_ranges` while the others wait.
+moves the range bounds with :func:`rebalance_ranges` at a moment when no thread
+reads the row of bounds that it writes.
 """
 
 import ctypes

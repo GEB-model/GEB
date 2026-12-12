@@ -17,7 +17,6 @@ from geb.geb_types import (
     ArrayInt64,
     TwoDArrayFloat32,
     TwoDArrayInt32,
-    TwoDArrayInt64,
 )
 from geb.numba_config import NUMBA_CACHE
 from geb.numba_team import (
@@ -26,7 +25,6 @@ from geb.numba_team import (
     check_team_size,
     cycle_counter,
     new_barrier,
-    new_ranges,
     raise_if_aborted,
     rebalance_ranges,
     team_range,
@@ -68,6 +66,7 @@ from .topology import (
     InertialTopology,
     KinematicTopology,
     RetentionCoupling,
+    TeamRanges,
     TeamSchedule,
     WaterbodyCoupling,
     compute_retention_routing,
@@ -934,10 +933,36 @@ def _add_waterbody_inflow(
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
-def _update_waterbody_substep(
+def _waterbody_stage(
+    wb_id: int,
+    wb_storage_m3: ArrayFloat64,
+    wb_lake_area: ArrayFloat32,
+    wb_outflow_height: ArrayFloat32,
+    wb_outflow_bed_elev: ArrayFloat32,
+) -> np.float32:
+    """Water level of a waterbody from its storage.
+
+    Args:
+        wb_id: Waterbody index.
+        wb_storage_m3: Storage per waterbody (m³).
+        wb_lake_area: Lake area per waterbody (m²).
+        wb_outflow_height: Sill height above the lake bottom (m).
+        wb_outflow_bed_elev: Bed elevation at the outlet (m).
+
+    Returns:
+        Water level (m).
+    """
+    depth_from_bottom: np.float32 = (
+        np.float32(wb_storage_m3[wb_id]) / wb_lake_area[wb_id]
+    )
+    bottom_elevation: np.float32 = wb_outflow_bed_elev[wb_id] - wb_outflow_height[wb_id]
+    return bottom_elevation + depth_from_bottom
+
+
+@njit(inline="always", cache=NUMBA_CACHE)
+def _release_waterbody_substep(
     wb_id: int,
     target_reach: int,
-    n_inertial: int,
     substep_fraction_f64: float,
     dt_substep: np.float32,
     wb_storage_m3: ArrayFloat64,
@@ -946,13 +971,11 @@ def _update_waterbody_substep(
     wb_lake_area: ArrayFloat32,
     wb_lake_factor: ArrayFloat32,
     wb_outflow_height: ArrayFloat32,
-    wb_outflow_bed_elev: ArrayFloat32,
-    stage_buf: ArrayFloat32,
     wb_outflow_avail_buf: ArrayFloat64,
     wb_release_volume_substep: ArrayFloat32,
     wb_extra_lateral_accum_m3: ArrayFloat64,
 ) -> None:
-    """Updates the water level of a waterbody and releases it into its outflow reach.
+    """Computes the release of a waterbody in a substep and adds it to its outflow reach.
 
     Waterbodies draining elsewhere (other waterbodies, kinematic reaches, out of the
     domain) are released once per routing timestep in _transfer_waterbody_outflows,
@@ -961,7 +984,6 @@ def _update_waterbody_substep(
     Args:
         wb_id: Waterbody index.
         target_reach: Inertial reach receiving the release (-1 if none).
-        n_inertial: Number of reaches in local inertial domain.
         substep_fraction_f64: Fraction of the routing timestep in this substep.
         dt_substep: Duration of the substep (seconds).
         wb_storage_m3: Storage per waterbody, updated in place (m³).
@@ -971,16 +993,12 @@ def _update_waterbody_substep(
         wb_lake_area: Lake area per waterbody (m²).
         wb_lake_factor: Weir rating curve factor per waterbody.
         wb_outflow_height: Sill height above the lake bottom (m).
-        wb_outflow_bed_elev: Bed elevation at the outlet (m).
-        stage_buf: Stages of reaches and waterbodies (m).
         wb_outflow_avail_buf: Available outflow volume per waterbody (m³).
         wb_release_volume_substep: Release volume per reach in this substep (m³).
         wb_extra_lateral_accum_m3: Release volume per reach in this routing step (m³).
     """
     lake_area: np.float32 = wb_lake_area[wb_id]
     depth_from_bottom: np.float32 = np.float32(wb_storage_m3[wb_id]) / lake_area
-    bottom_elevation: np.float32 = wb_outflow_bed_elev[wb_id] - wb_outflow_height[wb_id]
-    stage_buf[n_inertial + wb_id] = bottom_elevation + depth_from_bottom
 
     target_outflow: float = (
         float(wb_prescribed_outflow_m3[wb_id]) * substep_fraction_f64
@@ -1454,6 +1472,7 @@ def _apply_confluence_inflow_scale(
     inertial_up_reach_idx: ArrayInt32,
     inertial_up_offsets: ArrayInt32,
     inertial_up_indices: ArrayInt32,
+    skip_reach: ArrayBool,
 ) -> None:
     """Scales the forward inflows of a confluence (nothing when scale is negative).
 
@@ -1464,6 +1483,9 @@ def _apply_confluence_inflow_scale(
         inertial_up_reach_idx: Single upstream reach, or -(offset + 2) for several.
         inertial_up_offsets: CSR offsets of the upstream reaches.
         inertial_up_indices: CSR upstream reach indices.
+        skip_reach: Per reach, whether its discharge is left alone (neither read nor
+            written): the team scales the reaches of retention links with
+            _scale_retention_link_outflow instead.
     """
     r = as_unsigned_index(reach_idx)
     if scale < np.float32(0.0):
@@ -1472,13 +1494,44 @@ def _apply_confluence_inflow_scale(
     if upstream_reach_k < -1:
         for up_i in range(-upstream_reach_k - 2, inertial_up_offsets[reach_idx + 1]):
             u_k = as_unsigned_index(inertial_up_indices[up_i])
-            q_cand: np.float32 = substep_discharge_m3_s[u_k]
-            if q_cand > np.float32(0.0):
-                substep_discharge_m3_s[u_k] = q_cand * scale
-    else:
+            if not skip_reach[u_k]:
+                q_cand: np.float32 = substep_discharge_m3_s[u_k]
+                if q_cand > np.float32(0.0):
+                    substep_discharge_m3_s[u_k] = q_cand * scale
+    elif not skip_reach[upstream_reach_k]:
         q_cand_s: np.float32 = substep_discharge_m3_s[upstream_reach_k]
         if q_cand_s > np.float32(0.0):
             substep_discharge_m3_s[upstream_reach_k] = q_cand_s * scale
+
+
+@njit(inline="always", cache=NUMBA_CACHE)
+def _scale_retention_link_outflow(
+    link_idx: int,
+    reach_idx: int,
+    confluence_scale: ArrayFloat32,
+    retention_link_confluence: ArrayInt32,
+    substep_discharge_m3_s: ArrayFloat32,
+) -> None:
+    """Applies the inflow limit of the downstream confluence to the reach of a retention link.
+
+    Does for this reach what _apply_confluence_inflow_scale does for the other
+    upstream reaches of the confluence.
+
+    Args:
+        link_idx: Retention link.
+        reach_idx: Inertial reach of the link.
+        confluence_scale: Inflow scale per confluence, negative when not limited.
+        retention_link_confluence: Confluence whose limit this link applies to its
+            reach, or -1 (TeamSchedule).
+        substep_discharge_m3_s: Reach discharge, updated in place (m³/s).
+    """
+    confluence_idx: int = retention_link_confluence[link_idx]
+    if confluence_idx >= 0:
+        scale: np.float32 = confluence_scale[confluence_idx]
+        if scale >= np.float32(0.0):
+            q_link: np.float32 = substep_discharge_m3_s[reach_idx]
+            if q_link > np.float32(0.0):
+                substep_discharge_m3_s[reach_idx] = q_link * scale
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
@@ -1757,8 +1810,7 @@ def _update_reach_continuity_and_cfl(
 def _run_inertial_substeps_team(
     n_threads: int,
     barrier: ArrayInt64,
-    reach_bounds: TwoDArrayInt64,
-    confluence_bounds: TwoDArrayInt64,
+    ranges: TeamRanges,
     substep_count_out: ArrayInt64,
     num_inertial_substeps: int,
     dt_f32: np.float32,
@@ -1785,24 +1837,38 @@ def _run_inertial_substeps_team(
 
     Each thread of the team runs the whole substep loop on its own share of the
     reaches, confluences, waterbodies and retention links, and the threads wait for
-    each other at a barrier between the phases of a substep:
+    each other at a barrier after each of the four phases of a substep:
 
-    1. Retention limits; waterbodies: inflow of the previous substep, water level
-       and release into the outflow reach.
-    2. Momentum equation of every reach.
-    3. Inflow scale of every confluence.
-    4. Scaling of the inflows of every confluence.
-    5. Retention basin intake and release.
-    6. Continuity, stage and CFL timestep of every reach; every thread then takes
-       the minimum over the threads as the next substep.
+    1. Retention limits; release of the waterbodies into their outflow reach;
+       momentum equation of every reach. The release needs the new timestep, and
+       the momentum equation reads only the level of a waterbody, which was set
+       before the release.
+    2. Inflow scale of every confluence.
+    3. Scaling of the inflows of every confluence, and retention basin intake and
+       release. The reach of a retention link is scaled by the thread that routes
+       the link, just before the link, and skipped by the confluences
+       (TeamSchedule.retention_link_confluence), so that no thread reads or writes
+       the discharge of a reach of another thread.
+    4. Continuity, stage and CFL timestep of every reach; inflow of this substep
+       into the waterbodies (the discharge is final) and their level for the next
+       substep. Every thread then takes the minimum timestep over the threads.
+
+    One barrier before the first substep follows the first waterbody levels.
 
     Every value is computed with the same operations in the same order as in a
     serial loop (see TeamSchedule), so the result does not depend on the number of
-    threads or on how the work is divided. The reach and confluence ranges of the
-    threads follow the measured busy time of each thread (rebalance_ranges, double
-    buffered in reach_bounds and confluence_bounds). See run_inertial_substeps for
-    the other arguments; results are written in place, the number of substeps to
-    substep_count_out[0].
+    threads or on how the work is divided. Each phase has its own division of the
+    work (ranges), which follows the measured busy time of each thread: the bounds
+    of a phase are moved by one thread in the phase after it (rebalance_ranges
+    from the row of this substep to the row of the next; those of the continuity
+    phase in the first phase of the next substep), when the busy times are complete
+    and no thread reads the row that is written. The waterbodies follow the reaches
+    (TeamSchedule.waterbody_group_reach_offsets).
+
+    ret holds the basin arrays in the order of schedule.retention_basin_order, and
+    buffers the two retention limit buffers in that order. See
+    run_inertial_substeps for the other arguments; results are written in place,
+    the number of substeps to substep_count_out[0].
     """
     gravity_acceleration: np.float32 = np.float32(9.80665)
     sqrt_gravity: np.float32 = np.sqrt(gravity_acceleration)
@@ -1841,7 +1907,6 @@ def _run_inertial_substeps_team(
     ret_outflow_m3 = ret.outflow_m3
     ret_max_storage_m3 = ret.max_storage_m3
     inertial_retention_k = ret.inertial_retention_k
-    inertial_retention_id = ret.inertial_retention_id
     ret_controlled = ret.controlled_retention
     ret_activation_threshold_m3_s = ret.activation_threshold_m3_s
     release_threshold_factor = ret.release_threshold_factor
@@ -1858,13 +1923,21 @@ def _run_inertial_substeps_team(
     waterbody_group_offsets = schedule.waterbody_group_offsets
     waterbody_group_wb_id = schedule.waterbody_group_wb_id
     waterbody_group_target_k = schedule.waterbody_group_target_k
+    waterbody_group_reach_offsets = schedule.waterbody_group_reach_offsets
     waterbody_inflow_offsets = schedule.waterbody_inflow_offsets
     waterbody_inflow_reach_k = schedule.waterbody_inflow_reach_k
     retention_group_offsets = schedule.retention_group_offsets
     retention_group_link_idx = schedule.retention_group_link_idx
+    retention_link_confluence = schedule.retention_link_confluence
+    retention_link_basin = schedule.retention_link_basin
+    is_retention_reach = schedule.is_retention_reach
+
+    momentum_bounds = ranges.momentum
+    confluence_bounds = ranges.confluence
+    retention_bounds = ranges.retention
+    continuity_bounds = ranges.continuity
 
     n_confluences: int = confluence_reach_k.size
-    n_waterbody_groups: int = waterbody_group_target_k.size
     n_retention_basins: int = ret_max_storage_m3.size
     n_retention_groups: int = retention_group_offsets.size - 1
 
@@ -1874,31 +1947,48 @@ def _run_inertial_substeps_team(
 
     # Per-thread scratch, TEAM_PAD apart so threads do not share cache lines.
     thread_min_dt: ArrayFloat32 = np.empty(n_threads * TEAM_PAD, dtype=np.float32)
-    busy_reaches: ArrayFloat64 = np.zeros(n_threads * TEAM_PAD, dtype=np.float64)
-    busy_confluences: ArrayFloat64 = np.zeros(n_threads * TEAM_PAD, dtype=np.float64)
+    busy_momentum: ArrayFloat64 = np.zeros(n_threads * TEAM_PAD, dtype=np.float64)
+    busy_confluence: ArrayFloat64 = np.zeros(n_threads * TEAM_PAD, dtype=np.float64)
+    busy_retention: ArrayFloat64 = np.zeros(n_threads * TEAM_PAD, dtype=np.float64)
+    busy_continuity: ArrayFloat64 = np.zeros(n_threads * TEAM_PAD, dtype=np.float64)
     confluence_scale: ArrayFloat32 = np.empty(n_confluences, dtype=np.float32)
     chains: TwoDArrayInt32 = np.empty(
         (n_threads, schedule.max_confluence_chain_length + TEAM_PAD), dtype=np.int32
     )
 
+    # Whether the loop below runs at least one substep.
+    has_substeps: bool = dt_f32 > np.float32(1e-4)
+
     for thread_id in prange(n_threads):
-        wb_group_start, wb_group_end = team_range(
-            n_waterbody_groups, thread_id, n_threads
-        )
         basin_start, basin_end = team_range(n_retention_basins, thread_id, n_threads)
-        ret_group_start, ret_group_end = team_range(
-            n_retention_groups, thread_id, n_threads
-        )
         chain = chains[thread_id]
 
         dt_substep: np.float32 = dt_f32 / np.float32(num_inertial_substeps)
-        previous_dt_substep: np.float32 = np.float32(0.0)
         t_elapsed: np.float32 = np.float32(0.0)
         substep_count: int = 0
         parity: int = 0
         completed: bool = True
 
-        while t_elapsed < dt_f32:
+        # Water levels of the waterbodies for the first substep
+        if has_substeps:
+            for group in range(
+                waterbody_group_reach_offsets[continuity_bounds[0, thread_id]],
+                waterbody_group_reach_offsets[continuity_bounds[0, thread_id + 1]],
+            ):
+                for i in range(
+                    waterbody_group_offsets[group], waterbody_group_offsets[group + 1]
+                ):
+                    first_wb_id: int = waterbody_group_wb_id[i]
+                    stage_buf[n_inertial + first_wb_id] = _waterbody_stage(
+                        first_wb_id,
+                        wb_storage_m3,
+                        wb_lake_area,
+                        wb_outflow_height,
+                        wb_outflow_bed_elev,
+                    )
+            completed = barrier_wait(barrier, n_threads)
+
+        while completed and t_elapsed < dt_f32:
             time_remaining: np.float32 = dt_f32 - t_elapsed
             if time_remaining <= np.float32(1e-4):
                 break
@@ -1914,7 +2004,25 @@ def _run_inertial_substeps_team(
             # float() of a float32 stays a float32 in numba
             substep_fraction_f64: float = float(substep_fraction_f32)
 
-            # 1. Retention limits and waterbodies
+            # The bounds of this substep. Those of the continuity phase are read
+            # in that phase: they are moved in phase 1.
+            momentum_start: int = momentum_bounds[parity, thread_id]
+            momentum_end: int = momentum_bounds[parity, thread_id + 1]
+            confluence_start: int = confluence_bounds[parity, thread_id]
+            confluence_end: int = confluence_bounds[parity, thread_id + 1]
+            retention_start: int = retention_bounds[parity, thread_id]
+            retention_end: int = retention_bounds[parity, thread_id + 1]
+
+            # 1. Retention limits, waterbody releases and the momentum equation
+            start_time: int = cycle_counter()
+            if substep_count > 0 and thread_id == 3 % n_threads:
+                rebalance_ranges(
+                    continuity_bounds,
+                    busy_continuity,
+                    1 - parity,
+                    n_threads,
+                    n_inertial,
+                )
             for i in range(basin_start, basin_end):
                 ret_in_lim: np.float32 = np.float32(0.20) * ret_max_storage_m3[i]
                 ret_out_lim: np.float32 = np.float32(0.05) * ret_max_storage_m3[i]
@@ -1924,28 +2032,19 @@ def _run_inertial_substeps_team(
                 retention_max_outflow_limit_sub_buf[i] = (
                     np.float64(ret_out_lim) * substep_fraction_f64
                 )
-            for group in range(wb_group_start, wb_group_end):
+            for group in range(
+                waterbody_group_reach_offsets[momentum_start],
+                waterbody_group_reach_offsets[momentum_end],
+            ):
                 target_reach: int = waterbody_group_target_k[group]
                 if target_reach >= 0:
                     wb_release_volume_substep[target_reach] = np.float32(0.0)
                 for i in range(
                     waterbody_group_offsets[group], waterbody_group_offsets[group + 1]
                 ):
-                    wb_id: int = waterbody_group_wb_id[i]
-                    if substep_count > 0:
-                        _add_waterbody_inflow(
-                            wb_id,
-                            previous_dt_substep,
-                            substep_discharge_m3_s,
-                            waterbody_inflow_offsets,
-                            waterbody_inflow_reach_k,
-                            wb_inflow_m3,
-                            wb_storage_m3,
-                        )
-                    _update_waterbody_substep(
-                        wb_id,
+                    _release_waterbody_substep(
+                        waterbody_group_wb_id[i],
                         target_reach,
-                        n_inertial,
                         substep_fraction_f64,
                         dt_substep,
                         wb_storage_m3,
@@ -1954,23 +2053,11 @@ def _run_inertial_substeps_team(
                         wb_lake_area,
                         wb_lake_factor,
                         wb_outflow_height,
-                        wb_outflow_bed_elev,
-                        stage_buf,
                         wb_outflow_avail_buf,
                         wb_release_volume_substep,
                         wb_extra_lateral_accum_m3,
                     )
-            if not barrier_wait(barrier, n_threads):
-                completed = False
-                break
-
-            # 2. Momentum equation
-            reach_start: int = reach_bounds[parity, thread_id]
-            reach_end: int = reach_bounds[parity, thread_id + 1]
-            conf_start: int = confluence_bounds[parity, thread_id]
-            conf_end: int = confluence_bounds[parity, thread_id + 1]
-            start_time: int = cycle_counter()
-            for reach_idx in range(reach_start, reach_end):
+            for reach_idx in range(momentum_start, momentum_end):
                 substep_discharge_m3_s[reach_idx] = _solve_reach_momentum(
                     reach_idx,
                     n_inertial,
@@ -1993,14 +2080,18 @@ def _run_inertial_substeps_team(
                     sqrt_gravity,
                     min_wet_depth_m,
                 )
-            busy_reach: float = float(cycle_counter() - start_time)
+            busy_momentum[thread_id * TEAM_PAD] = float(cycle_counter() - start_time)
             if not barrier_wait(barrier, n_threads):
                 completed = False
                 break
 
-            # 3. Inflow limits at confluences, computed before any is applied
+            # 2. Inflow limits at confluences, computed before any is applied
             start_time = cycle_counter()
-            for conf_i in range(conf_start, conf_end):
+            if thread_id == 0:
+                rebalance_ranges(
+                    momentum_bounds, busy_momentum, parity, n_threads, n_inertial
+                )
+            for conf_i in range(confluence_start, confluence_end):
                 confluence_scale[conf_i] = _limited_confluence_inflow_scale(
                     confluence_reach_k[conf_i],
                     chain,
@@ -2016,14 +2107,17 @@ def _run_inertial_substeps_team(
                     geom_floodplain_widths,
                     dt_substep,
                 )
-            busy_confluence: float = float(cycle_counter() - start_time)
+            busy_confluence[thread_id * TEAM_PAD] = float(cycle_counter() - start_time)
             if not barrier_wait(barrier, n_threads):
                 completed = False
                 break
 
-            # 4. Apply the confluence limits
-            start_time = cycle_counter()
-            for conf_i in range(conf_start, conf_end):
+            # 3. Apply the confluence limits; retention basin diversions and releases
+            if thread_id == 1 % n_threads:
+                rebalance_ranges(
+                    confluence_bounds, busy_confluence, parity, n_threads, n_confluences
+                )
+            for conf_i in range(confluence_start, confluence_end):
                 _apply_confluence_inflow_scale(
                     confluence_reach_k[conf_i],
                     confluence_scale[conf_i],
@@ -2031,23 +2125,25 @@ def _run_inertial_substeps_team(
                     inertial_up_reach_idx,
                     inertial_up_offsets,
                     inertial_up_indices,
+                    is_retention_reach,
                 )
-            busy_confluences[thread_id * TEAM_PAD] = busy_confluence + float(
-                cycle_counter() - start_time
-            )
-            if not barrier_wait(barrier, n_threads):
-                completed = False
-                break
-
-            # 5. Retention basin diversions and releases
-            for group in range(ret_group_start, ret_group_end):
+            start_time = cycle_counter()
+            for group in range(retention_start, retention_end):
                 for i in range(
                     retention_group_offsets[group], retention_group_offsets[group + 1]
                 ):
                     link_idx: int = retention_group_link_idx[i]
+                    link_reach: int = inertial_retention_k[link_idx]
+                    _scale_retention_link_outflow(
+                        link_idx,
+                        link_reach,
+                        confluence_scale,
+                        retention_link_confluence,
+                        substep_discharge_m3_s,
+                    )
                     _route_retention_link(
-                        inertial_retention_k[link_idx],
-                        inertial_retention_id[link_idx],
+                        link_reach,
+                        retention_link_basin[link_idx],
                         substep_discharge_m3_s,
                         previous_discharge_m3_s_inertial,
                         sideflow_m3_inertial,
@@ -2065,14 +2161,25 @@ def _run_inertial_substeps_team(
                         inv_dt_substep,
                         dt_substep,
                     )
+            busy_retention[thread_id * TEAM_PAD] = float(cycle_counter() - start_time)
             if not barrier_wait(barrier, n_threads):
                 completed = False
                 break
 
-            # 6. Continuity, stage and CFL timestep
+            # 4. Continuity, stage and CFL timestep; inflow into the waterbodies
+            continuity_start: int = continuity_bounds[parity, thread_id]
+            continuity_end: int = continuity_bounds[parity, thread_id + 1]
             start_time = cycle_counter()
+            if thread_id == 2 % n_threads:
+                rebalance_ranges(
+                    retention_bounds,
+                    busy_retention,
+                    parity,
+                    n_threads,
+                    n_retention_groups,
+                )
             min_dt: np.float32 = dt_f32
-            for reach_idx in range(reach_start, reach_end):
+            for reach_idx in range(continuity_start, continuity_end):
                 reach_dt: np.float32 = _update_reach_continuity_and_cfl(
                     reach_idx,
                     substep_discharge_m3_s,
@@ -2102,26 +2209,43 @@ def _run_inertial_substeps_team(
                 )
                 if reach_dt < min_dt:
                     min_dt = reach_dt
-            thread_min_dt[thread_id * TEAM_PAD] = min_dt
-            busy_reaches[thread_id * TEAM_PAD] = busy_reach + float(
-                cycle_counter() - start_time
+            # The level is only needed when another substep follows (the same test
+            # as at the start of the loop).
+            t_next: np.float32 = t_elapsed + dt_substep
+            another_substep: bool = t_next < dt_f32 and not (
+                dt_f32 - t_next <= np.float32(1e-4)
             )
+            for group in range(
+                waterbody_group_reach_offsets[continuity_start],
+                waterbody_group_reach_offsets[continuity_end],
+            ):
+                for i in range(
+                    waterbody_group_offsets[group], waterbody_group_offsets[group + 1]
+                ):
+                    wb_id: int = waterbody_group_wb_id[i]
+                    _add_waterbody_inflow(
+                        wb_id,
+                        dt_substep,
+                        substep_discharge_m3_s,
+                        waterbody_inflow_offsets,
+                        waterbody_inflow_reach_k,
+                        wb_inflow_m3,
+                        wb_storage_m3,
+                    )
+                    if another_substep:
+                        stage_buf[n_inertial + wb_id] = _waterbody_stage(
+                            wb_id,
+                            wb_storage_m3,
+                            wb_lake_area,
+                            wb_outflow_height,
+                            wb_outflow_bed_elev,
+                        )
+            thread_min_dt[thread_id * TEAM_PAD] = min_dt
+            busy_continuity[thread_id * TEAM_PAD] = float(cycle_counter() - start_time)
             if not barrier_wait(barrier, n_threads):
                 completed = False
                 break
 
-            # The other threads read the new bounds only after the next barrier.
-            if thread_id == 0:
-                rebalance_ranges(
-                    reach_bounds, busy_reaches, parity, n_threads, n_inertial
-                )
-                rebalance_ranges(
-                    confluence_bounds,
-                    busy_confluences,
-                    parity,
-                    n_threads,
-                    n_confluences,
-                )
             parity = 1 - parity
 
             min_dt_next: np.float32 = dt_f32
@@ -2129,7 +2253,6 @@ def _run_inertial_substeps_team(
                 if thread_min_dt[other_thread * TEAM_PAD] < min_dt_next:
                     min_dt_next = thread_min_dt[other_thread * TEAM_PAD]
 
-            previous_dt_substep = dt_substep
             t_elapsed += dt_substep
             substep_count += 1
 
@@ -2137,22 +2260,6 @@ def _run_inertial_substeps_team(
                 dt_substep = min_dt_next
 
         if completed:
-            # Inflow of the last substep into the waterbodies of this thread
-            if substep_count > 0:
-                for group in range(wb_group_start, wb_group_end):
-                    for i in range(
-                        waterbody_group_offsets[group],
-                        waterbody_group_offsets[group + 1],
-                    ):
-                        _add_waterbody_inflow(
-                            waterbody_group_wb_id[i],
-                            previous_dt_substep,
-                            substep_discharge_m3_s,
-                            waterbody_inflow_offsets,
-                            waterbody_inflow_reach_k,
-                            wb_inflow_m3,
-                            wb_storage_m3,
-                        )
             # Average discharge over the routing timestep
             reach_start, reach_end = team_range(n_inertial, thread_id, n_threads)
             for reach_idx in range(reach_start, reach_end):
@@ -2161,6 +2268,18 @@ def _run_inertial_substeps_team(
                 )
             if thread_id == 0:
                 substep_count_out[0] = substep_count
+                # Leave the latest bounds in row 0 for the next call (no thread uses
+                # the bounds after the last barrier). After the last substep the
+                # row of `parity` is the latest of the first three phases, the
+                # other row that of the continuity phase.
+                if parity == 1:
+                    for k in range(n_threads + 1):
+                        momentum_bounds[0, k] = momentum_bounds[1, k]
+                        confluence_bounds[0, k] = confluence_bounds[1, k]
+                        retention_bounds[0, k] = retention_bounds[1, k]
+                elif substep_count > 0:
+                    for k in range(n_threads + 1):
+                        continuity_bounds[0, k] = continuity_bounds[1, k]
 
 
 def run_inertial_substeps(
@@ -2184,7 +2303,7 @@ def run_inertial_substeps(
     ret: RetentionCoupling,
     buffers: SubstepBuffers,
     schedule: TeamSchedule,
-    n_threads: int,
+    ranges: TeamRanges,
     initialize_stages: bool = True,
 ) -> int:
     """Advances local inertial routing over one routing timestep in adaptive substeps.
@@ -2193,8 +2312,8 @@ def run_inertial_substeps(
     inflow limiter at confluences, retention basin diversions and releases, and
     continuity, stage and the CFL timestep of the next substep; the inflow into
     downstream waterbodies is added after each substep. The substeps run on a team
-    of n_threads threads (see _run_inertial_substeps_team); the result does not
-    depend on n_threads.
+    of threads (see _run_inertial_substeps_team), one for each share in ranges; the
+    result does not depend on the number of threads.
 
     Args:
         num_inertial_substeps: Initial number of sub-timesteps predicted by macro CFL.
@@ -2217,15 +2336,26 @@ def run_inertial_substeps(
         ret: Flood retention basin state arrays, capacities, and control parameters.
         buffers: Pre-allocated workspace scratch buffers.
         schedule: Work tables of the thread team, from build_team_schedule.
-        n_threads: Number of threads of the team; numba must have exactly this
-            many threads when it is above 1.
+        ranges: Shares of the threads of the team, from new_team_ranges and kept
+            between calls (updated in place). Its number of threads is the size of
+            the team; numba must have exactly this many threads when it is above 1.
         initialize_stages: Whether to calculate reach stages from storage initially
             (set False if already computed in macro CFL).
 
     Returns:
         Total number of internal adaptive substeps executed.
+
+    Raises:
+        ValueError: If the schedule was built for another number of retention basins.
     """
+    n_threads: int = ranges.momentum.shape[1] - 1
     check_team_size(n_threads)
+    basin_order: ArrayInt32 = schedule.retention_basin_order
+    if basin_order.size != ret.max_storage_m3.size:
+        raise ValueError(
+            f"The team schedule was built for {basin_order.size} retention basins, "
+            f"but there are {ret.max_storage_m3.size}."
+        )
     if initialize_stages:
         _compute_stage_from_storage_inertial(
             n_inertial,
@@ -2235,13 +2365,31 @@ def run_inertial_substeps(
             geom.geom_floodplain_areas,
             geom.geom_floodplain_widths,
         )
+    # The team gets the retention basins in the order in which its threads use them
+    # (copies of these small arrays), so that threads do not write to basins that
+    # share a cache line.
+    team_ret: RetentionCoupling = ret._replace(
+        storage_m3=ret.storage_m3[basin_order],
+        inflow_m3=ret.inflow_m3[basin_order],
+        outflow_m3=ret.outflow_m3[basin_order],
+        max_storage_m3=ret.max_storage_m3[basin_order],
+        controlled_retention=ret.controlled_retention[basin_order],
+        activation_threshold_m3_s=ret.activation_threshold_m3_s[basin_order],
+    )
+    team_buffers: SubstepBuffers = buffers._replace(
+        retention_inflow_limit_sub_buf=buffers.retention_inflow_limit_sub_buf[
+            basin_order
+        ],
+        retention_max_outflow_limit_sub_buf=buffers.retention_max_outflow_limit_sub_buf[
+            basin_order
+        ],
+    )
     barrier: ArrayInt64 = new_barrier()
     substep_count: ArrayInt64 = np.zeros(1, dtype=np.int64)
     _run_inertial_substeps_team(
         n_threads,
         barrier,
-        new_ranges(n_inertial, n_threads),
-        new_ranges(topo.confluence_reach_k.size, n_threads),
+        ranges,
         substep_count,
         num_inertial_substeps,
         dt_f32,
@@ -2260,9 +2408,18 @@ def run_inertial_substeps(
         geom,
         topo,
         wb,
-        ret,
-        buffers,
+        team_ret,
+        team_buffers,
         schedule,
     )
     raise_if_aborted(barrier)
+    ret.storage_m3[basin_order] = team_ret.storage_m3
+    ret.inflow_m3[basin_order] = team_ret.inflow_m3
+    ret.outflow_m3[basin_order] = team_ret.outflow_m3
+    buffers.retention_inflow_limit_sub_buf[basin_order] = (
+        team_buffers.retention_inflow_limit_sub_buf
+    )
+    buffers.retention_max_outflow_limit_sub_buf[basin_order] = (
+        team_buffers.retention_max_outflow_limit_sub_buf
+    )
     return int(substep_count[0])

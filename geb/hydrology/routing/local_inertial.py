@@ -48,12 +48,14 @@ from .topology import (
     RetentionCoupling,
     RetentionLinks,
     RoutingTopology,
+    TeamRanges,
     TeamSchedule,
     WaterbodyCoupling,
     WaterbodyLinks,
     build_routing_topology,
     build_team_schedule,
     get_downstream_bed_elevation,
+    new_team_ranges,
 )
 
 __all__: list[str] = [
@@ -667,6 +669,15 @@ class LocalInertial:
             waterbody_links=self._wb_links,
             retention_links=self._ret_links,
             n_waterbodies=n_wb,
+            n_retention_basins=n_ret,
+        )
+        # Small domains run on a team of one thread.
+        self._team_ranges: TeamRanges = new_team_ranges(
+            topology=self._topology,
+            schedule=self._team_schedule,
+            n_threads=(
+                self._n_threads if n_inertial >= INERTIAL_PARALLEL_THRESHOLD else 1
+            ),
         )
         # Kinematic reaches draining into an inertial reach.
         self._kin_to_inertial: ArrayInt32 = np.unique(
@@ -1271,9 +1282,6 @@ class LocalInertial:
                 if is_parallel_inertial
                 else _compute_inertial_substeps_cfl_serial
             )
-            # Small domains run on a team of one thread.
-            n_team_threads: int = self._n_threads if is_parallel_inertial else 1
-
             try:
                 diagnostics: RoutingStepDiagnostics = compute_cfl(
                     dt_f32=dt_f32,
@@ -1315,7 +1323,7 @@ class LocalInertial:
                     ret=ret_coupling,
                     buffers=self._substep_buffers,
                     schedule=self._team_schedule,
-                    n_threads=n_team_threads,
+                    ranges=self._team_ranges,
                     initialize_stages=False,
                 )
             finally:

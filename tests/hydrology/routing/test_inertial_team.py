@@ -38,10 +38,11 @@ from geb.hydrology.routing.inertial_kernel import (
     _evaluate_reach_cfl_dt_from_depth,
     _reach_cfl_dt_if_below,
     _reach_room_for_stage_rise_m3,
+    _release_waterbody_substep,
     _route_retention_link,
     _solve_reach_momentum,
     _update_reach_continuity_and_cfl,
-    _update_waterbody_substep,
+    _waterbody_stage,
     run_inertial_substeps,
 )
 from geb.hydrology.routing.solver import (
@@ -60,6 +61,7 @@ from geb.hydrology.routing.topology import (
     WaterbodyCoupling,
     WaterbodyLinks,
     build_team_schedule,
+    new_team_ranges,
 )
 
 # Downstream reach of each reach (-1: outlet or lake) and the boundary types.
@@ -71,6 +73,7 @@ BOUNDARY += [BOUNDARY_OCEAN]
 LAKE_OF_REACH: dict[int, int] = {12: 0, 13: 0}
 N_REACHES: int = len(DOWNSTREAM)
 N_WATERBODIES: int = 3
+N_RETENTION_BASINS: int = 4
 
 
 def _build_topology() -> InertialTopology:
@@ -173,7 +176,7 @@ WATERBODY_LINKS: WaterbodyLinks = WaterbodyLinks(
     wb_to_wb_tgt_wb=np.zeros(0, dtype=np.int32),
     wb_terminal_wb_ids=np.zeros(0, dtype=np.int32),
 )
-# basin 0 at reaches 4 and 6; reach 4 also has basin 2
+# basin 0 at reaches 4 and 6; reach 4 also has basin 2; basin 3 has no link
 RETENTION_LINKS: RetentionLinks = RetentionLinks(
     inertial_retention_k=np.array([4, 10, 6, 4], dtype=np.int32),
     inertial_retention_id=np.array([0, 1, 0, 2], dtype=np.int32),
@@ -207,14 +210,14 @@ def _build_state() -> dict:
         **WATERBODY_LINKS._asdict(),
     )
     ret: RetentionCoupling = RetentionCoupling(
-        storage_m3=np.array([0.0, 100.0, 50.0], dtype=np.float32),
-        inflow_m3=np.zeros(3, dtype=np.float32),
-        outflow_m3=np.zeros(3, dtype=np.float32),
-        max_storage_m3=np.array([5e4, 2e4, 1e4], dtype=np.float32),
+        storage_m3=np.array([0.0, 100.0, 50.0, 25.0], dtype=np.float32),
+        inflow_m3=np.zeros(N_RETENTION_BASINS, dtype=np.float32),
+        outflow_m3=np.zeros(N_RETENTION_BASINS, dtype=np.float32),
+        max_storage_m3=np.array([5e4, 2e4, 1e4, 3e4], dtype=np.float32),
         inertial_retention_k=RETENTION_LINKS.inertial_retention_k,
         inertial_retention_id=RETENTION_LINKS.inertial_retention_id,
-        controlled_retention=np.array([False, True, False]),
-        activation_threshold_m3_s=np.array([0.5, 0.5, 0.2], dtype=np.float32),
+        controlled_retention=np.array([False, True, False, True]),
+        activation_threshold_m3_s=np.array([0.5, 0.5, 0.2, 0.3], dtype=np.float32),
         release_threshold_factor=np.float32(0.5),
     )
     buffers: SubstepBuffers = SubstepBuffers(
@@ -223,8 +226,10 @@ def _build_state() -> dict:
         wb_release_volume_substep=np.zeros(n, dtype=np.float32),
         total_flow_rate_buf=np.zeros(n, dtype=np.float32),
         discharge_vol_sum_inertial=np.zeros(n, dtype=np.float32),
-        retention_inflow_limit_sub_buf=np.zeros(3, dtype=np.float64),
-        retention_max_outflow_limit_sub_buf=np.zeros(3, dtype=np.float64),
+        retention_inflow_limit_sub_buf=np.zeros(N_RETENTION_BASINS, dtype=np.float64),
+        retention_max_outflow_limit_sub_buf=np.zeros(
+            N_RETENTION_BASINS, dtype=np.float64
+        ),
         wb_outflow_avail_buf=np.zeros(N_WATERBODIES, dtype=np.float64),
         wb_extra_lateral_accum_m3=np.zeros(n, dtype=np.float64),
         terminal_wb_outflow_accum_m3=np.zeros(1, dtype=np.float32),
@@ -287,7 +292,9 @@ def _serial_reference(
     waterbodies after each substep in link order.
 
     counts[0] counts the limited confluences; counts[1] those whose own outflow was
-    limited earlier in the same substep (the chains the team recomputes).
+    limited earlier in the same substep (the chains the team recomputes); counts[2]
+    the limited inflows from a reach with a retention link (which the team scales
+    with the link).
 
     Returns:
         Number of substeps.
@@ -299,6 +306,9 @@ def _serial_reference(
     buffers.wb_extra_lateral_accum_m3.fill(0.0)
     buffers.wb_release_volume_substep.fill(0.0)
     limited = np.zeros(n_inertial, dtype=np.bool_)
+    skip_no_reach = np.zeros(n_inertial, dtype=np.bool_)
+    has_retention_link = np.zeros(n_inertial, dtype=np.bool_)
+    has_retention_link[ret.inertial_retention_k] = True
     dt_substep: np.float32 = dt_f32 / np.float32(num_inertial_substeps)
     t_elapsed: np.float32 = np.float32(0.0)
     substep_count: int = 0
@@ -324,10 +334,16 @@ def _serial_reference(
             )
         buffers.wb_release_volume_substep.fill(0.0)
         for wb_id in range(wb.storage_m3.size):
-            _update_waterbody_substep(
+            buffers.stage_buf[n_inertial + wb_id] = _waterbody_stage(
+                wb_id,
+                wb.storage_m3,
+                wb.lake_area,
+                wb.outflow_height,
+                wb.outflow_bed_elev,
+            )
+            _release_waterbody_substep(
                 wb_id,
                 -1,
-                n_inertial,
                 substep_fraction_f64,
                 dt_substep,
                 wb.storage_m3,
@@ -336,8 +352,6 @@ def _serial_reference(
                 wb.lake_area,
                 wb.lake_factor,
                 wb.outflow_height,
-                wb.outflow_bed_elev,
-                buffers.stage_buf,
                 buffers.wb_outflow_avail_buf,
                 buffers.wb_release_volume_substep,
                 buffers.wb_extra_lateral_accum_m3,
@@ -399,9 +413,16 @@ def _serial_reference(
                 up = topo.inertial_up_reach_idx[reach]
                 if up >= 0:
                     limited[up] = True
+                    if has_retention_link[up] and substep_discharge_m3_s[up] > 0.0:
+                        counts[2] += 1
                 else:
                     for i in range(-up - 2, topo.inertial_up_offsets[reach + 1]):
-                        limited[topo.inertial_up_indices[i]] = True
+                        up_k = topo.inertial_up_indices[i]
+                        limited[up_k] = True
+                        if has_retention_link[up_k] and (
+                            substep_discharge_m3_s[up_k] > 0.0
+                        ):
+                            counts[2] += 1
             _apply_confluence_inflow_scale(
                 reach,
                 scale,
@@ -409,6 +430,7 @@ def _serial_reference(
                 topo.inertial_up_reach_idx,
                 topo.inertial_up_offsets,
                 topo.inertial_up_indices,
+                skip_no_reach,
             )
         for link in range(ret.inertial_retention_k.size):
             _route_retention_link(
@@ -498,7 +520,11 @@ def _arrays(state: dict) -> dict[str, np.ndarray]:
 def test_team_schedule_tables() -> None:
     """The tables group the network as intended."""
     schedule = build_team_schedule(
-        _build_topology(), WATERBODY_LINKS, RETENTION_LINKS, N_WATERBODIES
+        _build_topology(),
+        WATERBODY_LINKS,
+        RETENTION_LINKS,
+        N_WATERBODIES,
+        N_RETENTION_BASINS,
     )
     # 5 -> 3 -> 1 -> 0 and 9 -> 2 -> 0
     assert schedule.confluence_chain_ds_k[5] == 3
@@ -515,13 +541,158 @@ def test_team_schedule_tables() -> None:
             schedule.waterbody_group_offsets[:-1], schedule.waterbody_group_offsets[1:]
         )
     ]
-    assert groups == [[0, 1], [2]]
-    assert schedule.waterbody_group_target_k.tolist() == [8, -1]
+    # in the order of the home reach: lake 2 at reach 0, lakes 0 and 1 at reach 8
+    assert groups == [[2], [0, 1]]
+    assert schedule.waterbody_group_target_k.tolist() == [-1, 8]
+    assert schedule.waterbody_group_reach_offsets.tolist() == [0] + [1] * 8 + [2] * 7
     assert schedule.waterbody_inflow_offsets.tolist() == [0, 2, 2, 2]
     assert schedule.waterbody_inflow_reach_k.tolist() == [12, 13]
     # links 0, 2 (basin 0) and 3 (reach 4) form one group, in link order
+    # (lowest reach 4), before link 1 (reach 10)
     assert schedule.retention_group_offsets.tolist() == [0, 3, 4]
     assert schedule.retention_group_link_idx.tolist() == [0, 2, 3, 1]
+    # reaches 4, 6 and 10 flow into the confluences 1, 3 and 9; the limit on reach 4
+    # is applied by its first link only
+    confluences: list[int] = _build_topology().confluence_reach_k.tolist()
+    assert schedule.retention_link_confluence.tolist() == [
+        confluences.index(1),
+        confluences.index(9),
+        confluences.index(3),
+        -1,
+    ]
+    assert np.flatnonzero(schedule.is_retention_reach).tolist() == [4, 6, 10]
+    # basins in the order of use (links 0, 2, 3, 1), the unused basin 3 last
+    assert schedule.retention_basin_order.tolist() == [0, 2, 1, 3]
+    assert schedule.retention_link_basin.tolist() == [0, 2, 0, 1]
+
+
+def test_team_schedule_orders_groups_by_reach() -> None:
+    """Waterbody and retention groups follow the reaches, whatever the link order."""
+    topology: InertialTopology = _build_topology()
+    waterbody_links = WATERBODY_LINKS._replace(
+        # lake 1 releases into reach 2, lake 0 into reach 11; lake 2 receives reach 14
+        lake_outflow_target_k=np.array([11, 2], dtype=np.int32),
+        lake_outflow_wb_id=np.array([0, 1], dtype=np.int32),
+        inertial_wb_ds_k=np.array([12, 14, 13], dtype=np.int32),
+        inertial_wb_ds_id=np.array([0, 2, 0], dtype=np.int32),
+    )
+    retention_links = RetentionLinks(
+        inertial_retention_k=np.array([13, 7, 2, 7], dtype=np.int32),
+        inertial_retention_id=np.array([3, 1, 0, 2], dtype=np.int32),
+    )
+    schedule = build_team_schedule(
+        topology, waterbody_links, retention_links, N_WATERBODIES, 5
+    )
+    group_first = schedule.waterbody_group_offsets[:-1]
+    assert schedule.waterbody_group_wb_id[group_first].tolist() == [1, 0, 2]
+    assert schedule.waterbody_group_target_k.tolist() == [2, 11, -1]
+    # the groups of the reaches a to b are offsets[a] to offsets[b]
+    offsets = schedule.waterbody_group_reach_offsets
+    assert offsets.size == N_REACHES + 1
+    assert (offsets[2], offsets[3]) == (0, 1)
+    assert (offsets[11], offsets[12]) == (1, 2)
+    assert (offsets[14], offsets[15]) == (2, 3)
+    # retention groups by lowest reach: link 2 (reach 2), links 1 and 3 (reach 7),
+    # link 0 (reach 13)
+    assert schedule.retention_group_offsets.tolist() == [0, 1, 3, 4]
+    assert schedule.retention_group_link_idx.tolist() == [2, 1, 3, 0]
+    assert schedule.retention_basin_order.tolist() == [0, 1, 2, 3, 4]
+    assert schedule.retention_link_basin.tolist() == [3, 1, 0, 2]
+    # reach 13 flows into a lake and has no confluence below it
+    assert schedule.retention_link_confluence[0] == -1
+    assert schedule.retention_link_confluence[3] == -1  # reach 7 again
+
+
+def test_team_schedule_rejects_unknown_basin() -> None:
+    """A retention link to a basin that does not exist is an error at setup."""
+    with pytest.raises(ValueError, match="retention basin outside"):
+        build_team_schedule(
+            _build_topology(), WATERBODY_LINKS, RETENTION_LINKS, N_WATERBODIES, 2
+        )
+
+
+def test_run_rejects_schedule_of_other_basins() -> None:
+    """The schedule must be built for the number of retention basins of the state."""
+    state: dict = _build_state()
+    schedule = build_team_schedule(
+        state["topo"], WATERBODY_LINKS, RETENTION_LINKS, N_WATERBODIES, 7
+    )
+    ranges = new_team_ranges(state["topo"], schedule, 1)
+    with pytest.raises(ValueError, match="retention basins"):
+        run_inertial_substeps(**state, schedule=schedule, ranges=ranges)
+
+
+def _random_bounds(rng: np.random.Generator, n: int, n_threads: int) -> np.ndarray:
+    """Random shares of n items, some of them empty.
+
+    Returns:
+        Bounds of the threads, from 0 to n.
+    """
+    inner = np.sort(rng.integers(0, n + 1, n_threads - 1))
+    if rng.random() < 0.3:  # everything for one thread
+        inner[:] = rng.choice([0, n])
+    return np.concatenate([[0], inner, [n]]).astype(np.int64)
+
+
+def test_team_result_does_not_depend_on_ranges() -> None:
+    """Any division of each phase over the threads gives the serial result.
+
+    Each phase has its own shares: a thread then handles other reaches in the
+    continuity phase than in the momentum phase, and the confluences, waterbodies
+    and retention links of other threads' reaches.
+    """
+    n_threads: int = 4
+    if n_threads > numba.config.NUMBA_NUM_THREADS:  # ty: ignore[missing-attribute]
+        pytest.skip(f"numba has fewer than {n_threads} threads")
+    rng = np.random.default_rng(5)
+    initial: dict = _build_state()
+    schedule = build_team_schedule(
+        initial["topo"],
+        WATERBODY_LINKS,
+        RETENTION_LINKS,
+        N_WATERBODIES,
+        N_RETENTION_BASINS,
+    )
+    ranges = new_team_ranges(initial["topo"], schedule, n_threads)
+    sizes: list[int] = [int(bounds[0, -1]) for bounds in ranges]
+    assert sizes == [N_REACHES, initial["topo"].confluence_reach_k.size, 2, N_REACHES]
+    reference: dict = copy.deepcopy(initial)
+    _compute_stage_from_storage_inertial(
+        reference["n_inertial"],
+        reference["river_storage_m3_inertial"],
+        reference["geom"].geom_inbank,
+        reference["buffers"].stage_buf,
+        reference["geom"].geom_floodplain_areas,
+        reference["geom"].geom_floodplain_widths,
+    )
+    n_reference: int = _serial_reference(
+        **reference, counts=np.zeros(3, dtype=np.int64)
+    )
+    assert n_reference > 10
+    original_threads: int = numba.get_num_threads()
+    numba.set_num_threads(n_threads)
+    try:
+        for _ in range(40):
+            for bounds, n_items in zip(ranges, sizes):
+                bounds[0] = _random_bounds(rng, n_items, n_threads)
+                bounds[1] = _random_bounds(rng, n_items, n_threads)
+            team: dict = copy.deepcopy(initial)
+            n_team: int = run_inertial_substeps(
+                **team, schedule=schedule, ranges=ranges
+            )
+            assert n_team == n_reference
+            for name, expected in _arrays(reference).items():
+                got = _arrays(team)[name]
+                assert np.array_equal(got.view(np.uint8), expected.view(np.uint8)), (
+                    f"{name} differs"
+                )
+            # the kernel leaves valid shares for the next call, the latest in row 0
+            for bounds, n_items in zip(ranges, sizes):
+                assert bounds.shape == (2, n_threads + 1)
+                assert np.all(bounds[:, 0] == 0) and np.all(bounds[:, -1] == n_items)
+                assert np.all(np.diff(bounds, axis=1) >= 0)
+    finally:
+        numba.set_num_threads(original_threads)
 
 
 @pytest.mark.parametrize("n_threads", [1, 2, 4])
@@ -532,9 +703,14 @@ def test_team_equals_serial_order(n_threads: int) -> None:
     reference: dict = _build_state()
     team: dict = copy.deepcopy(reference)
     schedule = build_team_schedule(
-        team["topo"], WATERBODY_LINKS, RETENTION_LINKS, N_WATERBODIES
+        team["topo"],
+        WATERBODY_LINKS,
+        RETENTION_LINKS,
+        N_WATERBODIES,
+        N_RETENTION_BASINS,
     )
-    counts: np.ndarray = np.zeros(2, dtype=np.int64)
+    ranges = new_team_ranges(team["topo"], schedule, n_threads)
+    counts: np.ndarray = np.zeros(3, dtype=np.int64)
     original_threads: int = numba.get_num_threads()
     numba.set_num_threads(n_threads)
     try:
@@ -553,7 +729,7 @@ def test_team_equals_serial_order(n_threads: int) -> None:
             )
             n_reference: int = _serial_reference(**reference, counts=counts)
             n_team: int = run_inertial_substeps(
-                **team, schedule=schedule, n_threads=n_threads, initialize_stages=True
+                **team, schedule=schedule, ranges=ranges, initialize_stages=True
             )
             assert n_team == n_reference
             for name, expected in _arrays(reference).items():
@@ -570,6 +746,7 @@ def test_team_equals_serial_order(n_threads: int) -> None:
     # the cases the team must reproduce did occur
     assert counts[0] > 0, "no confluence was limited"
     assert counts[1] > 0, "no chain of limited confluences"
+    assert counts[2] > 0, "no limited inflow from a reach with a retention link"
     assert reference["wb"].outflow_m3[0] > 0.0 and reference["wb"].outflow_m3[1] > 0.0
     assert reference["wb"].inflow_m3[0] > 0.0
     assert reference["ret"].inflow_m3[0] > 0.0
@@ -579,12 +756,15 @@ def test_team_size_must_match_numba_threads() -> None:
     """A team larger than one needs exactly that many numba threads."""
     state: dict = _build_state()
     schedule = build_team_schedule(
-        state["topo"], WATERBODY_LINKS, RETENTION_LINKS, N_WATERBODIES
+        state["topo"],
+        WATERBODY_LINKS,
+        RETENTION_LINKS,
+        N_WATERBODIES,
+        N_RETENTION_BASINS,
     )
+    ranges = new_team_ranges(state["topo"], schedule, numba.get_num_threads() + 1)
     with pytest.raises(ValueError, match="numba.get_num_threads"):
-        run_inertial_substeps(
-            **state, schedule=schedule, n_threads=numba.get_num_threads() + 1
-        )
+        run_inertial_substeps(**state, schedule=schedule, ranges=ranges)
 
 
 @njit

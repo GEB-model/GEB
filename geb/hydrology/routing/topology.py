@@ -11,8 +11,10 @@ from geb.geb_types import (
     ArrayFloat64,
     ArrayInt32,
     TwoDArrayInt32,
+    TwoDArrayInt64,
 )
 from geb.numba_config import NUMBA_CACHE
+from geb.numba_team import new_ranges
 
 __all__: list[str] = [
     "BOUNDARY_INTERNAL",
@@ -24,12 +26,14 @@ __all__: list[str] = [
     "RetentionCoupling",
     "RetentionLinks",
     "RoutingTopology",
+    "TeamRanges",
     "TeamSchedule",
     "WaterbodyCoupling",
     "WaterbodyLinks",
     "build_routing_topology",
     "build_team_schedule",
     "compute_retention_routing",
+    "new_team_ranges",
 ]
 
 # Downstream boundary classification codes for hydrodynamic inertial reaches.
@@ -618,16 +622,38 @@ class TeamSchedule(NamedTuple):
         waterbody_group_wb_id: Waterbodies of each group. A group holds the
             waterbodies that release into the same reach, in the order of their
             first outflow link (a waterbody releases through its first link only);
-            each other waterbody is a group of its own.
+            each other waterbody is a group of its own. The groups are in the order
+            of their home reach: the reach that receives the releases, otherwise
+            the first reach flowing into the waterbody (reach 0 if none).
         waterbody_group_target_k: Reach that receives the releases of each group
             (-1 if none).
+        waterbody_group_reach_offsets: Per reach, the first waterbody group whose
+            home reach it is (number of reaches + 1). The thread that handles
+            reaches a to b handles groups waterbody_group_reach_offsets[a] to
+            waterbody_group_reach_offsets[b], so every group has one thread, for
+            any division of the reaches.
         waterbody_inflow_offsets: Offsets of the reaches flowing into each
             waterbody in waterbody_inflow_reach_k (number of waterbodies + 1).
         waterbody_inflow_reach_k: Reaches flowing into each waterbody, in link order.
         retention_group_offsets: Offsets of the retention link groups in
             retention_group_link_idx (number of groups + 1).
         retention_group_link_idx: Retention links grouped so that links sharing a
-            basin or a reach are in one group, in link order.
+            basin or a reach are in one group, in link order. The groups are in the
+            order of their lowest reach.
+        retention_link_confluence: Per retention link, the index (in
+            confluence_reach_k) of the confluence directly downstream of the reach
+            of the link, or -1 if there is none or an earlier link of the group has
+            the same reach. The inflow limit of that confluence is applied to the
+            reach by the thread that routes the link, just before the link, so that
+            the limits and the retention links can run in one phase.
+        is_retention_reach: Per reach, whether it has a retention link. The
+            confluence limits skip these reaches (see retention_link_confluence).
+        retention_basin_order: Retention basins in the order in which the groups
+            use them (unused basins last). The kernel gets the basin arrays in this
+            order, so that the basins of one thread are neighbours in memory and
+            threads do not write to the same cache lines.
+        retention_link_basin: Per retention link, the position of its basin in
+            retention_basin_order.
     """
 
     confluence_chain_ds_k: ArrayInt32
@@ -635,10 +661,37 @@ class TeamSchedule(NamedTuple):
     waterbody_group_offsets: ArrayInt32
     waterbody_group_wb_id: ArrayInt32
     waterbody_group_target_k: ArrayInt32
+    waterbody_group_reach_offsets: ArrayInt32
     waterbody_inflow_offsets: ArrayInt32
     waterbody_inflow_reach_k: ArrayInt32
     retention_group_offsets: ArrayInt32
     retention_group_link_idx: ArrayInt32
+    retention_link_confluence: ArrayInt32
+    is_retention_reach: ArrayBool
+    retention_basin_order: ArrayInt32
+    retention_link_basin: ArrayInt32
+
+
+class TeamRanges(NamedTuple):
+    """Shares of the threads of the team in each phase of a substep.
+
+    Each array has shape (2, number of threads + 1): thread t handles items
+    bounds[p, t] to bounds[p, t + 1] in the substeps of parity p (see new_ranges).
+    The kernel moves the bounds towards equal busy times while it runs, each phase
+    by itself, and leaves the latest bounds in row 0, so that the next call starts
+    balanced. The results do not depend on the bounds.
+
+    Attributes:
+        momentum: Bounds over the reaches in the momentum phase.
+        confluence: Bounds over the confluences.
+        retention: Bounds over the retention link groups.
+        continuity: Bounds over the reaches in the continuity phase.
+    """
+
+    momentum: TwoDArrayInt64
+    confluence: TwoDArrayInt64
+    retention: TwoDArrayInt64
+    continuity: TwoDArrayInt64
 
 
 def _offsets_from_groups(groups: list[list[int]]) -> tuple[ArrayInt32, ArrayInt32]:
@@ -663,6 +716,7 @@ def build_team_schedule(
     waterbody_links: WaterbodyLinks,
     retention_links: RetentionLinks,
     n_waterbodies: int,
+    n_retention_basins: int,
 ) -> TeamSchedule:
     """Builds the work tables of the thread team of the local inertial substep kernel.
 
@@ -671,12 +725,14 @@ def build_team_schedule(
         waterbody_links: Links between inertial reaches and waterbodies.
         retention_links: Links between inertial reaches and retention basins.
         n_waterbodies: Number of waterbodies.
+        n_retention_basins: Number of retention basins.
 
     Returns:
         The work tables.
 
     Raises:
-        ValueError: If a link refers to a reach or waterbody that does not exist.
+        ValueError: If a link refers to a reach, waterbody or retention basin that
+            does not exist.
     """
     n_inertial: int = topology.ds_inertial_k.size
     for name, reaches in (
@@ -696,6 +752,14 @@ def build_team_schedule(
             raise ValueError(
                 f"{name} refers to a waterbody outside 0..{n_waterbodies - 1}."
             )
+    basin_of_link: ArrayInt32 = retention_links.inertial_retention_id
+    if basin_of_link.size and (
+        basin_of_link.min() < 0 or basin_of_link.max() >= n_retention_basins
+    ):
+        raise ValueError(
+            "inertial_retention_id refers to a retention basin outside "
+            f"0..{n_retention_basins - 1}."
+        )
 
     # Confluences: the limiter of confluence d scales the outflow of its upstream
     # reaches. When such an upstream reach is itself a confluence that comes later
@@ -704,6 +768,8 @@ def build_team_schedule(
     position: ArrayInt32 = np.full(n_inertial, -1, dtype=np.int32)
     position[confluence_reach_k] = np.arange(confluence_reach_k.size, dtype=np.int32)
     confluence_chain_ds_k: ArrayInt32 = np.full(n_inertial, -1, dtype=np.int32)
+    # Index of the confluence directly downstream of each reach (-1 if none).
+    downstream_confluence: ArrayInt32 = np.full(n_inertial, -1, dtype=np.int32)
     for downstream_position, downstream_k in enumerate(confluence_reach_k):
         upstream_reach_k: int = int(topology.inertial_up_reach_idx[downstream_k])
         if upstream_reach_k >= 0:
@@ -715,6 +781,7 @@ def build_team_schedule(
         else:
             upstream_reaches = []
         for reach_k in upstream_reaches:
+            downstream_confluence[reach_k] = downstream_position
             if position[reach_k] > downstream_position:
                 confluence_chain_ds_k[reach_k] = downstream_k
     # Chain lengths in confluence order: the downstream confluence comes first.
@@ -742,9 +809,6 @@ def build_team_schedule(
         if wb_id not in first_link_of_waterbody:
             waterbody_groups.append([wb_id])
             group_targets.append(-1)
-    waterbody_group_offsets, waterbody_group_wb_id = _offsets_from_groups(
-        waterbody_groups
-    )
 
     # Reaches flowing into each waterbody, in link order.
     inflow_order: ArrayInt32 = np.argsort(
@@ -757,6 +821,28 @@ def build_team_schedule(
     waterbody_inflow_reach_k: ArrayInt32 = waterbody_links.inertial_wb_ds_k[
         inflow_order
     ].astype(np.int32)
+
+    # The groups in the order of their home reach, so that the thread of a range of
+    # reaches has the waterbodies that release into or receive from these reaches.
+    group_home_reaches: list[int] = []
+    for group, target_k in zip(waterbody_groups, group_targets):
+        first_inflow: int = int(waterbody_inflow_offsets[group[0]])
+        if target_k >= 0:
+            group_home_reaches.append(target_k)
+        elif waterbody_inflow_offsets[group[0] + 1] > first_inflow:
+            group_home_reaches.append(int(waterbody_inflow_reach_k[first_inflow]))
+        else:
+            group_home_reaches.append(0)
+    group_order: list[int] = sorted(
+        range(len(waterbody_groups)), key=group_home_reaches.__getitem__
+    )
+    waterbody_group_offsets, waterbody_group_wb_id = _offsets_from_groups(
+        [waterbody_groups[group_idx] for group_idx in group_order]
+    )
+    waterbody_group_reach_offsets: ArrayInt32 = np.searchsorted(
+        np.array([group_home_reaches[group_idx] for group_idx in group_order]),
+        np.arange(n_inertial + 1),
+    ).astype(np.int32)
 
     # Retention links that share a basin or a reach are routed one after the other
     # in link order (union-find over the links).
@@ -781,8 +867,41 @@ def build_team_schedule(
     links_per_root: dict[int, list[int]] = {}
     for link_idx in range(n_links):
         links_per_root.setdefault(find(link_idx), []).append(link_idx)
+    # The groups in the order of their lowest reach (the reaches are in stream
+    # order), so that the groups of one thread lie close together in the network.
+    reach_of_link: ArrayInt32 = retention_links.inertial_retention_k
     retention_group_offsets, retention_group_link_idx = _offsets_from_groups(
-        list(links_per_root.values())
+        sorted(
+            links_per_root.values(),
+            key=lambda group: int(reach_of_link[group].min()),
+        )
+    )
+
+    # The confluence limit on the reach of a link is applied with the link, once
+    # per reach: by the first link of the reach in the order of the group.
+    is_retention_reach: ArrayBool = np.zeros(n_inertial, dtype=np.bool_)
+    is_retention_reach[reach_of_link] = True
+    retention_link_confluence: ArrayInt32 = np.full(n_links, -1, dtype=np.int32)
+    reaches_with_limit: set[int] = set()
+    for link_idx in retention_group_link_idx.tolist():
+        reach_k = int(reach_of_link[link_idx])
+        if reach_k not in reaches_with_limit:
+            reaches_with_limit.add(reach_k)
+            retention_link_confluence[link_idx] = downstream_confluence[reach_k]
+
+    # Basins in the order in which the groups use them, unused basins last.
+    basins_in_use: list[int] = list(
+        dict.fromkeys(basin_of_link[retention_group_link_idx].tolist())
+    )
+    used: set[int] = set(basins_in_use)
+    retention_basin_order: ArrayInt32 = np.array(
+        basins_in_use
+        + [basin for basin in range(n_retention_basins) if basin not in used],
+        dtype=np.int32,
+    )
+    basin_position: ArrayInt32 = np.empty(n_retention_basins, dtype=np.int32)
+    basin_position[retention_basin_order] = np.arange(
+        n_retention_basins, dtype=np.int32
     )
 
     return TeamSchedule(
@@ -790,11 +909,48 @@ def build_team_schedule(
         max_confluence_chain_length=max_confluence_chain_length,
         waterbody_group_offsets=waterbody_group_offsets,
         waterbody_group_wb_id=waterbody_group_wb_id,
-        waterbody_group_target_k=np.array(group_targets, dtype=np.int32),
+        waterbody_group_target_k=np.array(
+            [group_targets[group_idx] for group_idx in group_order], dtype=np.int32
+        ),
+        waterbody_group_reach_offsets=waterbody_group_reach_offsets,
         waterbody_inflow_offsets=waterbody_inflow_offsets,
         waterbody_inflow_reach_k=waterbody_inflow_reach_k,
         retention_group_offsets=retention_group_offsets,
         retention_group_link_idx=retention_group_link_idx,
+        retention_link_confluence=retention_link_confluence,
+        is_retention_reach=is_retention_reach,
+        retention_basin_order=retention_basin_order,
+        retention_link_basin=basin_position[basin_of_link].astype(np.int32),
+    )
+
+
+def new_team_ranges(
+    topology: InertialTopology, schedule: TeamSchedule, n_threads: int
+) -> TeamRanges:
+    """Creates the shares of a team of n_threads threads, all equal.
+
+    Keep the result with the schedule and pass it to every call of
+    run_inertial_substeps: the kernel balances the shares while it runs.
+
+    Args:
+        topology: Connectivity of the inertial reaches.
+        schedule: Work tables of the team, from build_team_schedule.
+        n_threads: Number of threads of the team.
+
+    Returns:
+        The shares.
+
+    Raises:
+        ValueError: If n_threads is below 1.
+    """
+    if n_threads < 1:
+        raise ValueError(f"A thread team needs at least 1 thread, got {n_threads}.")
+    n_inertial: int = topology.ds_inertial_k.size
+    return TeamRanges(
+        momentum=new_ranges(n_inertial, n_threads),
+        confluence=new_ranges(topology.confluence_reach_k.size, n_threads),
+        retention=new_ranges(schedule.retention_group_offsets.size - 1, n_threads),
+        continuity=new_ranges(n_inertial, n_threads),
     )
 
 
