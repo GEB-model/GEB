@@ -1283,8 +1283,9 @@ def infiltration(
         rainfall_lookup_table_row: ArrayFloat32 = np.full(
             n_substeps, 1.0 / n_substeps, dtype=np.float32
         )
-    # Allocated once, refilled every substep.
-    permeable_fractions = np.empty_like(w)
+    # Refilled every substep; on the stack, as a heap array here would be allocated and
+    # freed for every land unit and hour inside the parallel cell loop.
+    permeable_fractions = stack_empty(N_SOIL_LAYERS, np.float32)
     for substep_i in range(n_substeps):
         # Calculate the amount of water available for infiltration in this substep based on the rainfall distribution.
         rainfall_ratio_substep: np.float32 = rainfall_lookup_table_row[substep_i]
