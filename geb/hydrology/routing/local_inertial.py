@@ -175,8 +175,8 @@ def determine_optimal_inertial_threads(
 ) -> int:
     """Determines the optimal number of OpenMP worker threads for local inertial routing.
 
-    Balances parallel scaling efficiency against OpenMP fork-join dispatch overhead and
-    cross-core cache invalidation. In high-performance computing environments (e.g., Slurm),
+    Balances parallel scaling efficiency against the synchronisation cost of the thread
+    team. In high-performance computing environments (e.g., Slurm),
     respects allocated CPU quotas (via SLURM_CPUS_PER_TASK and CPU affinity masks)
     while capping at physical core boundaries to prevent simultaneous multithreading (SMT)
     hyperthread L1 cache thrashing.
@@ -239,10 +239,11 @@ def determine_optimal_inertial_threads(
         available_cpus = allocated_cpus
     available_cpus = max(1, available_cpus)
 
-    # Grain size heuristic: allocate at least ~1,000 reaches per thread to outweigh OpenMP overhead
+    # Grain size heuristic: at least ~1,000 reaches per thread to outweigh the barrier cost
+    # of the thread team (the Rhine-Meuse network, 42,674 reaches, still speeds up from 16
+    # to 32 threads)
     grain_threads: int = max(1, n_inertial // 1000)
-    # Benchmark results show parallel speedup peaks around 16 cores before cross-CCX memory bus saturates
-    optimal_threads: int = min(grain_threads, 16, available_cpus)
+    optimal_threads: int = min(grain_threads, available_cpus)
     return max(1, optimal_threads)
 
 

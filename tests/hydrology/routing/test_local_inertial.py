@@ -4864,7 +4864,16 @@ def test_determine_optimal_inertial_threads_auto() -> None:
     assert threads_1k == 1
 
     threads_large: int = determine_optimal_inertial_threads(n_inertial=35000)
-    assert 1 <= threads_large <= 16
+    assert 1 <= threads_large <= 35
+
+
+def test_determine_optimal_inertial_threads_no_fixed_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Large networks use all allocated cores; the grain size is the only limit."""
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "32")
+    assert determine_optimal_inertial_threads(n_inertial=42674) == 32
+    assert determine_optimal_inertial_threads(n_inertial=20000) == 20
 
 
 def test_determine_optimal_inertial_threads_user_cap(
