@@ -677,6 +677,7 @@ def distribute_soil_water_ross(
 
     # Use stack-backed scratch arrays to avoid per-call heap/NRT allocation overhead.
     effective_saturation = stack_empty(N_SOIL_LAYERS, np.float32)
+    suction_head_ratio = stack_empty(N_SOIL_LAYERS, np.float32)
     liquid_fractions = stack_empty(N_SOIL_LAYERS, np.float32)
     K = stack_empty(N_SOIL_LAYERS, np.float32)
     phi = stack_empty(N_SOIL_LAYERS, np.float32)
@@ -730,11 +731,21 @@ def distribute_soil_water_ross(
 
         pore_size_index_i: np.float32 = pore_size_index[i]
 
+        # The one power of this layer: the suction head relative to the bubbling
+        # pressure (Brooks and Corey), S^(-1/lambda). The powers of the conductivity
+        # and of the matric flux potential follow from it without another power:
+        # S^(3 + 2/lambda) = S^3 / ratio^2 and S^(3 + 1/lambda) = S^3 / ratio.
+        # Where the ratio or its square is too large for float32 (dry soil with a
+        # small lambda) the quotients are zero, as the powers themselves would be.
+        suction_head_ratio[i] = s_eff ** (-inverse_lambda[i])
+        s_eff_cubed: np.float32 = s_eff * s_eff * s_eff
+
         # Campbell conductivity function
         # Campbell, G. S. (1974). A simple method for determining unsaturated conductivity
         # from moisture retention data. Soil science, 117(6), 311-314.
-        s_eff_pow_pore_size = s_eff**pore_size_index_i
-        K[i] = sat_cond_s * s_eff_pow_pore_size
+        K[i] = sat_cond_s * (
+            s_eff_cubed / (suction_head_ratio[i] * suction_head_ratio[i])
+        )
 
         # Ross (2003) rewrites the Richards equation using the matric flux
         # potential, a Kirchhoff-style transform of hydraulic conductivity.
@@ -753,7 +764,7 @@ def distribute_soil_water_ross(
         )
         # Then equation 2 gives:
         phi_exponent_i = pore_size_index_i - inverse_lambda[i]
-        phi[i] = phi_e_val * (s_eff**phi_exponent_i)
+        phi[i] = phi_e_val * (s_eff_cubed / suction_head_ratio[i])
 
         # Derivatives of K and phi with respect to saturation, needed for the implicit solver.
         dK_dS[i] = pore_size_index_i * (K[i] / s_eff)
@@ -809,8 +820,8 @@ def distribute_soil_water_ross(
         # conductivity term is taken from layer i versus layer i+1.
         # The model stores suction head as a negative pressure head, but this
         # formulation uses its magnitude as a capillary length scale.
-        suction_head_magnitude_m = bubbling_pressure_m_positive[i] * (
-            effective_saturation[i] ** (-inverse_lambda[i])
+        suction_head_magnitude_m = (
+            bubbling_pressure_m_positive[i] * suction_head_ratio[i]
         )
         # Dimensionless ratio (m/m): larger values push the Ross blend toward
         # a stronger upwind-like treatment of the conductivity term.
