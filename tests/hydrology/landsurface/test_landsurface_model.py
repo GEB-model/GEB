@@ -22,6 +22,7 @@ from geb.hydrology.landsurface.evapotranspiration import (
 )
 from geb.hydrology.landsurface.landsurface_model import (
     LandSurfaceInputs,
+    LandSurfaceOutputs,
     allocate_land_surface_fluxes,
     land_surface_model,
 )
@@ -638,35 +639,34 @@ def test_get_forest_leaf_area_index_with_evergreen() -> None:
 def test_get_surface_crust_factor() -> None:
     """No crust under forest, crust in proportion to exposed soil elsewhere."""
     from geb.hydrology.landcovers import FOREST, GRASSLAND_LIKE, SEALED
-    from geb.hydrology.landsurface.water import get_surface_crust_factor
+    from geb.hydrology.landsurface.water import (
+        get_soil_cover_fraction,
+        get_surface_crust_factor,
+    )
 
     lai = np.float32(2.0)
     developed = np.float32(10.0)  # m of rain on exposed soil: fully developed crust
     assert get_surface_crust_factor(
-        np.int32(FOREST),
-        lai,
+        np.float32(get_soil_cover_fraction(np.int32(FOREST), lai)),
         developed,
         bare_soil_crust_factor=np.float32(0.2),
         crust_formation_rain_m=np.float32(0.05),
     ) == np.float32(1.0)
     # sealed land: the grass of the unpaved 65 % protects its soil
     assert get_surface_crust_factor(
-        np.int32(SEALED),
-        np.float32(0.65) * lai,
+        np.float32(get_soil_cover_fraction(np.int32(SEALED), np.float32(0.65) * lai)),
         developed,
         bare_soil_crust_factor=np.float32(0.2),
         crust_formation_rain_m=np.float32(0.05),
     ) == pytest.approx(0.2 + 0.8 * (1 - np.exp(-1.4)), rel=1e-5)
     assert get_surface_crust_factor(
-        np.int32(GRASSLAND_LIKE),
-        np.float32(0.0),
+        np.float32(get_soil_cover_fraction(np.int32(GRASSLAND_LIKE), np.float32(0.0))),
         developed,
         bare_soil_crust_factor=np.float32(0.2),
         crust_formation_rain_m=np.float32(0.05),
     ) == pytest.approx(0.2)
     assert get_surface_crust_factor(
-        np.int32(GRASSLAND_LIKE),
-        lai,
+        np.float32(get_soil_cover_fraction(np.int32(GRASSLAND_LIKE), lai)),
         developed,
         bare_soil_crust_factor=np.float32(0.2),
         crust_formation_rain_m=np.float32(0.05),
@@ -676,21 +676,22 @@ def test_get_surface_crust_factor() -> None:
 def test_surface_crust_develops_with_rain_on_exposed_soil() -> None:
     """Loose bare soil has no crust; the crust develops with rain on the exposed soil."""
     from geb.hydrology.landcovers import GRASSLAND_LIKE
-    from geb.hydrology.landsurface.water import get_surface_crust_factor
+    from geb.hydrology.landsurface.water import (
+        get_soil_cover_fraction,
+        get_surface_crust_factor,
+    )
 
     bare = np.float32(0.0)
     # freshly loosened by frost or tillage: no crust
     assert get_surface_crust_factor(
-        np.int32(GRASSLAND_LIKE),
-        bare,
+        np.float32(get_soil_cover_fraction(np.int32(GRASSLAND_LIKE), bare)),
         np.float32(0.0),
         bare_soil_crust_factor=np.float32(0.2),
         crust_formation_rain_m=np.float32(0.05),
     ) == pytest.approx(1.0)
     # after the formation rain (50 mm) the crust is 63 % developed
     assert get_surface_crust_factor(
-        np.int32(GRASSLAND_LIKE),
-        bare,
+        np.float32(get_soil_cover_fraction(np.int32(GRASSLAND_LIKE), bare)),
         np.float32(0.05),
         bare_soil_crust_factor=np.float32(0.2),
         crust_formation_rain_m=np.float32(0.05),
@@ -698,8 +699,7 @@ def test_surface_crust_develops_with_rain_on_exposed_soil() -> None:
     # more rain, lower conductivity
     factors = [
         get_surface_crust_factor(
-            np.int32(GRASSLAND_LIKE),
-            bare,
+            np.float32(get_soil_cover_fraction(np.int32(GRASSLAND_LIKE), bare)),
             np.float32(rain),
             bare_soil_crust_factor=np.float32(0.2),
             crust_formation_rain_m=np.float32(0.05),
@@ -1309,3 +1309,254 @@ def test_share_of_run_on_soaking_in_falls_with_the_run_on() -> None:
         )
         shares.append(to_soil[1, 0] / (to_soil[1, 0] + passing_through[1, 0]))
     assert shares[1] < shares[0]
+
+
+def test_run_land_surface_with_run_on_reuses_work_arrays() -> None:
+    """The (HRU, 24) arrays are kept between days and leave nothing of the day before."""
+    zone = np.array([2, 1, 0, 2, 0], dtype=np.int32)
+
+    def make_land_surface(n_HRU: int) -> LandSurface:
+        land_surface: LandSurface = object.__new__(LandSurface)
+        land_surface.HRU = MagicMock()
+        land_surface.HRU.var.elevation_zone = zone[:n_HRU]
+        land_surface.HRU.var.HRU_to_grid = np.array([0, 0, 0, 1, 1], dtype=np.int32)[
+            :n_HRU
+        ]
+        land_surface.HRU.var.cell_area = np.array(
+            [100.0, 100.0, 200.0, 50.0, 50.0], dtype=np.float32
+        )[:n_HRU]
+        land_surface.HRU.var.hillslope_length_m = np.full(n_HRU, 10.0, dtype=np.float32)
+        land_surface.HRU.var.vertical_saturated_hydraulic_conductivity_m_per_s = (
+            np.full((n_HRU, 6), 1e-6, dtype=np.float32)
+        )
+        return land_surface
+
+    def run(land_surface: LandSurface, runoff_depth_m: float) -> LandSurfaceOutputs:
+        n_HRU: int = land_surface.HRU.var.elevation_zone.size
+
+        def fake_land_surface_model(**kwargs: Any) -> None:
+            active = kwargs["active_hru_indices"]
+            fluxes = kwargs["fluxes"]
+            # as the model: every hour of the active land units is written
+            fluxes.runoff_m[active] = 0.0
+            fluxes.runoff_m[active, 0] = runoff_depth_m + kwargs["run_on_m"][active, 0]
+            fluxes.interflow_m[active] = runoff_depth_m
+            fluxes.potential_open_water_evaporation_m[active] = runoff_depth_m
+            fluxes.evapotranspiration_m[active] = runoff_depth_m
+
+        inputs = LandSurfaceInputs(
+            **{field: cast(Any, None) for field in LandSurfaceInputs._fields}
+        )._replace(
+            macropore_infiltration_capacity_m_per_s=np.zeros(n_HRU, dtype=np.float32)
+        )
+        with patch(
+            "geb.hydrology.landsurface.landsurface_model.land_surface_model",
+            side_effect=fake_land_surface_model,
+        ):
+            return land_surface.run_land_surface_with_run_on(inputs)
+
+    hourly_names = (
+        "runoff_m",
+        "interflow_m",
+        "potential_open_water_evaporation_m",
+        "evapotranspiration_m",
+    )
+    land_surface = make_land_surface(5)
+    first_day = run(land_surface, 0.03)
+    first_day_arrays = {name: getattr(first_day, name) for name in hourly_names}
+    first_day_run_on = land_surface.run_on_total_m
+    assert first_day_run_on[:, 0].max() > 0.0
+    second_day = run(land_surface, 0.01)
+
+    # the same memory is used on the second day
+    for name in hourly_names:
+        assert getattr(second_day, name) is first_day_arrays[name]
+    assert land_surface.run_on_total_m is first_day_run_on
+
+    # and the second day equals a first day with the same runoff
+    fresh_land_surface = make_land_surface(5)
+    fresh = run(fresh_land_surface, 0.01)
+    for name in hourly_names:
+        np.testing.assert_array_equal(getattr(second_day, name), getattr(fresh, name))
+    np.testing.assert_array_equal(
+        land_surface.run_on_total_m, fresh_land_surface.run_on_total_m
+    )
+    np.testing.assert_array_equal(
+        land_surface.runoff_to_lower_zone_m, fresh_land_surface.runoff_to_lower_zone_m
+    )
+
+    # the daily fluxes are new arrays every day: some are kept as state for the next
+    # day (the reference evapotranspiration)
+    assert (
+        second_day.reference_evapotranspiration_grass_m
+        is not first_day.reference_evapotranspiration_grass_m
+    )
+
+    # another number of land units: new arrays of that size
+    smaller = make_land_surface(3)
+    smaller._hourly_work_arrays = land_surface._hourly_work_arrays
+    outputs_smaller = run(smaller, 0.01)
+    assert outputs_smaller.runoff_m.shape == (3, 24)
+    assert land_surface.run_on_total_m.shape == (5, 24)
+
+
+def test_allocate_land_surface_fluxes_refuses_wrong_hourly_arrays() -> None:
+    """Hourly arrays of another size or type are an error."""
+    from geb.hydrology.landsurface.landsurface_model import HOURLY_LAND_SURFACE_FLUXES
+
+    hourly = {
+        name: np.empty((4, 24), dtype=np.float32) for name in HOURLY_LAND_SURFACE_FLUXES
+    }
+    fluxes = allocate_land_surface_fluxes(4, hourly)
+    assert fluxes.runoff_m is hourly["runoff_m"]
+    assert fluxes.rain_m.shape == (4,)
+    with pytest.raises(ValueError, match="shape"):
+        allocate_land_surface_fluxes(5, hourly)
+    wrong_type: dict[str, Any] = {
+        **hourly,
+        "interflow_m": np.empty((4, 24), dtype=np.float64),
+    }
+    with pytest.raises(ValueError, match="interflow_m"):
+        allocate_land_surface_fluxes(4, wrong_type)
+
+
+def _land_surface_for_macropores(n_HRU: int) -> LandSurface:
+    """A LandSurface with random soil properties for the macropore capacity.
+
+    Args:
+        n_HRU: Number of HRUs.
+
+    Returns:
+        LandSurface with grassland HRUs without farmers.
+    """
+    from geb.hydrology.landcovers import GRASSLAND_LIKE
+
+    rng = np.random.default_rng(42)
+    land_surface = _land_surface_with_mock_hydrology(n_HRU)
+    var = land_surface.HRU.var
+    var.land_use_type = np.full(n_HRU, GRASSLAND_LIKE, dtype=np.int32)
+    var.land_owners = np.full(n_HRU, -1, dtype=np.int32)
+    var.soil_layer_height_m = np.tile(
+        np.array([0.05, 0.10, 0.15, 0.30, 0.40, 1.00, 2.00], dtype=np.float32)[
+            :N_SOIL_LAYERS
+        ],
+        (n_HRU, 1),
+    )
+    var.clay_percentage = rng.uniform(5.0, 60.0, (n_HRU, N_SOIL_LAYERS)).astype(
+        np.float32
+    )
+    var.bulk_density_kg_per_dm3 = rng.uniform(1.0, 1.7, (n_HRU, N_SOIL_LAYERS)).astype(
+        np.float32
+    )
+    var.water_content_wilting_point_m = (
+        rng.uniform(0.08, 0.15, (n_HRU, N_SOIL_LAYERS)) * var.soil_layer_height_m
+    ).astype(np.float32)
+    var.water_content_field_capacity_m = (
+        rng.uniform(0.25, 0.35, (n_HRU, N_SOIL_LAYERS)) * var.soil_layer_height_m
+    ).astype(np.float32)
+    var.water_content_m = (
+        rng.uniform(0.08, 0.35, (n_HRU, N_SOIL_LAYERS)) * var.soil_layer_height_m
+    ).astype(np.float32)
+    return land_surface
+
+
+def _macropore_infiltration_capacity_without_kept_values(
+    land_surface: LandSurface,
+) -> np.ndarray:
+    """The macropore capacity of grassland computed from the soil properties directly.
+
+    Args:
+        land_surface: LandSurface from _land_surface_for_macropores.
+
+    Returns:
+        Macropore infiltration capacity per HRU (m/s).
+    """
+    from geb.hydrology.landsurface.water import (
+        get_crack_open_fraction,
+        get_macropore_conductivity_jarvis,
+    )
+
+    var = land_surface.HRU.var
+    thickness_m = var.soil_layer_height_m[:, :3]
+    return get_macropore_conductivity_jarvis(
+        clay_percentage=(var.clay_percentage[:, :3] * thickness_m).sum(axis=1)
+        / thickness_m.sum(axis=1),
+        bulk_density_kg_per_dm3=(var.bulk_density_kg_per_dm3[:, :3] * thickness_m).sum(
+            axis=1
+        )
+        / thickness_m.sum(axis=1),
+        is_arable=var.land_owners != -1,
+        crack_open_fraction=get_crack_open_fraction(
+            water_content_m=var.water_content_m[:, :3].sum(axis=1),
+            water_content_field_capacity_m=var.water_content_field_capacity_m[
+                :, :3
+            ].sum(axis=1),
+            water_content_wilting_point_m=var.water_content_wilting_point_m[:, :3].sum(
+                axis=1
+            ),
+        ),
+    ).astype(np.float32)
+
+
+def test_macropore_infiltration_capacity_keeps_static_topsoil_properties() -> None:
+    """The kept topsoil properties give the same capacity, to the bit, also as the soil wets."""
+    land_surface = _land_surface_for_macropores(1000)
+    capacity = land_surface.get_macropore_infiltration_capacity_m_per_s()
+    assert capacity.dtype == np.float32
+    assert (capacity > 0.0).all()
+    np.testing.assert_array_equal(
+        capacity, _macropore_infiltration_capacity_without_kept_values(land_surface)
+    )
+    kept = land_surface._get_static_topsoil_properties()
+    assert land_surface._get_static_topsoil_properties() is kept
+
+    # the water content is not kept: wetter topsoil, closed cracks (in place, as the
+    # land surface model updates it)
+    land_surface.HRU.var.water_content_m[:, :3] = (
+        land_surface.HRU.var.water_content_field_capacity_m[:, :3]
+    )
+    wet_capacity = land_surface.get_macropore_infiltration_capacity_m_per_s()
+    assert land_surface._get_static_topsoil_properties() is kept
+    np.testing.assert_array_equal(
+        wet_capacity, _macropore_infiltration_capacity_without_kept_values(land_surface)
+    )
+    assert (wet_capacity <= capacity).all() and (wet_capacity < capacity).any()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "soil_layer_height_m",
+        "clay_percentage",
+        "bulk_density_kg_per_dm3",
+        "water_content_field_capacity_m",
+        "water_content_wilting_point_m",
+    ],
+)
+def test_static_topsoil_properties_follow_replaced_soil_properties(name: str) -> None:
+    """A soil property array replaced by another one is used at the next call."""
+    land_surface = _land_surface_for_macropores(1000)
+    land_surface.get_macropore_infiltration_capacity_m_per_s()
+    kept = land_surface._get_static_topsoil_properties()
+
+    changed = getattr(land_surface.HRU.var, name).copy()
+    changed[:, :3] *= np.linspace(0.9, 1.0, 3, dtype=np.float32)
+    setattr(land_surface.HRU.var, name, changed)
+    capacity = land_surface.get_macropore_infiltration_capacity_m_per_s()
+    assert land_surface._get_static_topsoil_properties() is not kept
+    np.testing.assert_array_equal(
+        capacity, _macropore_infiltration_capacity_without_kept_values(land_surface)
+    )
+
+
+def test_static_topsoil_properties_reset_after_change_in_place() -> None:
+    """After a change in place the kept values are stale until they are reset."""
+    land_surface = _land_surface_for_macropores(1000)
+    before = land_surface.get_macropore_infiltration_capacity_m_per_s()
+    land_surface.HRU.var.clay_percentage[:, :3] *= np.float32(0.5)
+    land_surface.reset_static_topsoil_properties()
+    after = land_surface.get_macropore_infiltration_capacity_m_per_s()
+    np.testing.assert_array_equal(
+        after, _macropore_infiltration_capacity_without_kept_values(land_surface)
+    )
+    assert (after != before).any()

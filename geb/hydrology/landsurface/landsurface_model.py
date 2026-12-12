@@ -29,7 +29,7 @@ balance_checks.py.
 """
 
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numba
 import numpy as np
@@ -103,6 +103,7 @@ from .evapotranspiration import (
     resolve_crop_group_number,
 )
 from .interception import (
+    get_rain_canopy_cover_fraction,
     interception,
 )
 from .potential_evapotranspiration import (
@@ -123,6 +124,7 @@ from .potential_evapotranspiration import (
 from .redistribution import (
     FIELD_DRAIN_DEPTH_M,
     distribute_soil_water_ross,
+    set_redistribution_soil_constants,
 )
 from .run_on import get_cell_land_unit_offsets, pass_run_on_to_lower_zone
 from .snow_glaciers import (
@@ -146,6 +148,7 @@ from .water import (
     generate_rainfall_lookup_table,
     get_base_perched_fraction,
     get_hillslope_store_filling,
+    get_soil_cover_fraction,
     get_substrate_conductivity,
     get_surface_crust_factor,
     infiltration,
@@ -159,7 +162,7 @@ if TYPE_CHECKING:
 class LandSurfaceFluxes(NamedTuple):
     """The daily fluxes that `land_surface_model` fills, for all land units.
 
-    Allocated once per day (allocate_land_surface_fluxes) and filled zone by zone: each
+    Set up once per day (allocate_land_surface_fluxes) and filled zone by zone: each
     call writes only its land units, so no outputs need merging afterwards.
     """
 
@@ -199,27 +202,56 @@ class LandSurfaceFluxes(NamedTuple):
 LAND_SURFACE_PARALLEL_CHUNK_SIZE: int = 128
 
 
-def allocate_land_surface_fluxes(n_HRU: int) -> LandSurfaceFluxes:
+# The fluxes of LandSurfaceFluxes with a value per hour, shape (HRU, 24)
+HOURLY_LAND_SURFACE_FLUXES: tuple[str, ...] = (
+    "runoff_m",
+    "interflow_m",
+    "potential_open_water_evaporation_m",
+    "evapotranspiration_m",
+)
+# The other (HRU, 24) arrays of LandSurface.run_land_surface_with_run_on
+RUN_ON_WORK_ARRAYS: tuple[str, ...] = (
+    "run_on_m",
+    "run_on_passing_through_m",
+    "runoff_to_lower_zone_m",
+)
+
+
+def allocate_land_surface_fluxes(
+    n_HRU: int, hourly_fluxes: dict[str, TwoDArrayFloat32] | None = None
+) -> LandSurfaceFluxes:
     """Allocate the daily flux arrays of `land_surface_model` (uninitialised).
 
     Args:
         n_HRU: Number of land units.
+        hourly_fluxes: Arrays of shape (n_HRU, 24) to use for the hourly fluxes
+            (HOURLY_LAND_SURFACE_FLUXES) instead of new ones.
 
     Returns:
         The flux arrays: (n_HRU, 24) for the hourly ones, (n_HRU,) for the daily ones.
+
+    Raises:
+        ValueError: If a given hourly array has another shape or type.
     """
-    hourly = {
-        "runoff_m",
-        "interflow_m",
-        "potential_open_water_evaporation_m",
-        "evapotranspiration_m",
+    if hourly_fluxes is None:
+        hourly_fluxes = {
+            name: np.empty((n_HRU, 24), dtype=np.float32)
+            for name in HOURLY_LAND_SURFACE_FLUXES
+        }
+    for name in HOURLY_LAND_SURFACE_FLUXES:
+        array = hourly_fluxes[name]
+        if array.shape != (n_HRU, 24) or array.dtype != np.float32:
+            raise ValueError(
+                f"Hourly flux {name} must be float32 with shape ({n_HRU}, 24), "
+                f"got {array.dtype} with shape {array.shape}"
+            )
+    fluxes: dict[str, Any] = {
+        name: hourly_fluxes[name]
+        if name in HOURLY_LAND_SURFACE_FLUXES
+        else np.empty(n_HRU, dtype=np.float32)
+        for name in LandSurfaceFluxes._fields
     }
-    return LandSurfaceFluxes(
-        *[
-            np.empty((n_HRU, 24) if name in hourly else n_HRU, dtype=np.float32)
-            for name in LandSurfaceFluxes._fields
-        ]
-    )
+    return LandSurfaceFluxes(**fluxes)
 
 
 @njit(parallel=True, cache=NUMBA_CACHE)
@@ -509,47 +541,67 @@ def land_surface_model(
         snow_enthalpy_layers_J_per_m2 = stack_empty(N_SNOW_LAYERS, np.float32)
         snow_density_layers_kg_per_m3 = stack_empty(N_SNOW_LAYERS, np.float32)
 
-        # Packed static soil properties views for cell i:
-        # Properties across all 14 variables are packed contiguously in memory (num_cells, 14, 6)
-        # to ensure that an entire HRU's static properties (84 float32 values = 336 bytes) fit within
-        # 6 consecutive cache lines, avoiding 14 scattered pointer dereferences across DRAM per cell.
-        wres = packed_soil_properties[i, SOIL_PROP_WATER_CONTENT_RESIDUAL_M]
-        wilting_point_m = packed_soil_properties[
-            i, SOIL_PROP_WATER_CONTENT_WILTING_POINT_M
-        ]
-        field_capacity_m = packed_soil_properties[
-            i, SOIL_PROP_WATER_CONTENT_FIELD_CAPACITY_M
-        ]
-        saturated_water_content_m = packed_soil_properties[
-            i, SOIL_PROP_WATER_CONTENT_SATURATED_M
-        ]
-        solid_heat_capacity = packed_soil_properties[
-            i, SOIL_PROP_SOLID_HEAT_CAPACITY_J_PER_M2_K
-        ]
-        thermal_cond_unfrozen = packed_soil_properties[
-            i,
-            SOIL_PROP_THERMAL_CONDUCTIVITY_SATURATED_UNFROZEN_W_PER_M_K,
-        ]
-        thermal_cond_frozen = packed_soil_properties[
-            i, SOIL_PROP_THERMAL_CONDUCTIVITY_SATURATED_FROZEN_W_PER_M_K
-        ]
-        thermal_cond_dry = packed_soil_properties[
-            i, SOIL_PROP_THERMAL_CONDUCTIVITY_DRY_SOIL_W_PER_M_K
-        ]
-        sand_percentage_cell = packed_soil_properties[i, SOIL_PROP_SAND_PERCENTAGE]
-        soil_layer_height_cell = packed_soil_properties[
-            i, SOIL_PROP_SOIL_LAYER_HEIGHT_M
-        ]
-        bubbling_pressure_cell = packed_soil_properties[
-            i, SOIL_PROP_BUBBLING_PRESSURE_M_POSITIVE
-        ]
-        lambda_pore_size_cell = packed_soil_properties[
-            i, SOIL_PROP_LAMBDA_PORE_SIZE_DISTRIBUTION
-        ]
-        horizontal_conductivity_cell = packed_soil_properties[
-            i,
-            SOIL_PROP_HORIZONTAL_SATURATED_HYDRAULIC_CONDUCTIVITY_M_PER_S,
-        ]
+        # The soil properties of this land unit, copied to the stack for the day: the
+        # compiler can then keep them in registers over the 24 hours, which it cannot
+        # for views of the shared array (packed per land unit, so the 14 properties
+        # of its layers are read from consecutive cache lines).
+        wres = stack_empty(N_SOIL_LAYERS, np.float32)
+        wilting_point_m = stack_empty(N_SOIL_LAYERS, np.float32)
+        field_capacity_m = stack_empty(N_SOIL_LAYERS, np.float32)
+        saturated_water_content_m = stack_empty(N_SOIL_LAYERS, np.float32)
+        solid_heat_capacity = stack_empty(N_SOIL_LAYERS, np.float32)
+        thermal_cond_unfrozen = stack_empty(N_SOIL_LAYERS, np.float32)
+        thermal_cond_frozen = stack_empty(N_SOIL_LAYERS, np.float32)
+        thermal_cond_dry = stack_empty(N_SOIL_LAYERS, np.float32)
+        sand_percentage_cell = stack_empty(N_SOIL_LAYERS, np.float32)
+        soil_layer_height_cell = stack_empty(N_SOIL_LAYERS, np.float32)
+        bubbling_pressure_cell = stack_empty(N_SOIL_LAYERS, np.float32)
+        lambda_pore_size_cell = stack_empty(N_SOIL_LAYERS, np.float32)
+        horizontal_conductivity_cell = stack_empty(N_SOIL_LAYERS, np.float32)
+        vertical_conductivity_cell = stack_empty(N_SOIL_LAYERS, np.float32)
+        for layer in range(N_SOIL_LAYERS):
+            wres[layer] = packed_soil_properties[
+                i, SOIL_PROP_WATER_CONTENT_RESIDUAL_M, layer
+            ]
+            wilting_point_m[layer] = packed_soil_properties[
+                i, SOIL_PROP_WATER_CONTENT_WILTING_POINT_M, layer
+            ]
+            field_capacity_m[layer] = packed_soil_properties[
+                i, SOIL_PROP_WATER_CONTENT_FIELD_CAPACITY_M, layer
+            ]
+            saturated_water_content_m[layer] = packed_soil_properties[
+                i, SOIL_PROP_WATER_CONTENT_SATURATED_M, layer
+            ]
+            solid_heat_capacity[layer] = packed_soil_properties[
+                i, SOIL_PROP_SOLID_HEAT_CAPACITY_J_PER_M2_K, layer
+            ]
+            thermal_cond_unfrozen[layer] = packed_soil_properties[
+                i, SOIL_PROP_THERMAL_CONDUCTIVITY_SATURATED_UNFROZEN_W_PER_M_K, layer
+            ]
+            thermal_cond_frozen[layer] = packed_soil_properties[
+                i, SOIL_PROP_THERMAL_CONDUCTIVITY_SATURATED_FROZEN_W_PER_M_K, layer
+            ]
+            thermal_cond_dry[layer] = packed_soil_properties[
+                i, SOIL_PROP_THERMAL_CONDUCTIVITY_DRY_SOIL_W_PER_M_K, layer
+            ]
+            sand_percentage_cell[layer] = packed_soil_properties[
+                i, SOIL_PROP_SAND_PERCENTAGE, layer
+            ]
+            soil_layer_height_cell[layer] = packed_soil_properties[
+                i, SOIL_PROP_SOIL_LAYER_HEIGHT_M, layer
+            ]
+            bubbling_pressure_cell[layer] = packed_soil_properties[
+                i, SOIL_PROP_BUBBLING_PRESSURE_M_POSITIVE, layer
+            ]
+            lambda_pore_size_cell[layer] = packed_soil_properties[
+                i, SOIL_PROP_LAMBDA_PORE_SIZE_DISTRIBUTION, layer
+            ]
+            horizontal_conductivity_cell[layer] = packed_soil_properties[
+                i, SOIL_PROP_HORIZONTAL_SATURATED_HYDRAULIC_CONDUCTIVITY_M_PER_S, layer
+            ]
+            vertical_conductivity_cell[layer] = packed_soil_properties[
+                i, SOIL_PROP_VERTICAL_SATURATED_HYDRAULIC_CONDUCTIVITY_M_PER_S, layer
+            ]
         # Specific retention: the water left when a saturated zone in the soil has
         # drained; the hillslope store (interflow and saturated area) holds the water
         # above it (the specific yield).
@@ -563,9 +615,25 @@ def land_surface_model(
             lambda_=lambda_pore_size_cell,
             water_content_specific_retention_m=specific_retention_m,
         )
-        vertical_conductivity_cell = packed_soil_properties[
-            i, SOIL_PROP_VERTICAL_SATURATED_HYDRAULIC_CONDUCTIVITY_M_PER_S
-        ]
+        # soil constants of the redistribution between the layers, the same every hour
+        structure_decay_at_layer_centre = stack_empty(N_SOIL_LAYERS, np.float32)
+        structure_decay_at_layer_bottom = stack_empty(N_SOIL_LAYERS, np.float32)
+        pore_size_index_cell = stack_empty(N_SOIL_LAYERS, np.float32)
+        inverse_lambda_cell = stack_empty(N_SOIL_LAYERS, np.float32)
+        retention_saturation_cell = stack_empty(N_SOIL_LAYERS, np.float32)
+        set_redistribution_soil_constants(
+            soil_layer_height_m=soil_layer_height_cell,
+            lambda_=lambda_pore_size_cell,
+            water_content_specific_retention_m=specific_retention_m,
+            water_content_residual_m=wres,
+            water_content_saturated_m=saturated_water_content_m,
+            interflow_structural_depth_m=interflow_structural_depth_m,
+            structure_decay_at_layer_centre=structure_decay_at_layer_centre,
+            structure_decay_at_layer_bottom=structure_decay_at_layer_bottom,
+            pore_size_index=pore_size_index_cell,
+            inverse_lambda=inverse_lambda_cell,
+            retention_saturation=retention_saturation_cell,
+        )
 
         snow_water_equivalent_top_m_cell = snow_water_equivalent_m[i, 0]
         snow_water_equivalent_bottom_m_cell = snow_water_equivalent_m[i, 1]
@@ -578,6 +646,13 @@ def land_surface_model(
 
         topwater_m_cell: np.float32 = topwater_m[i]
         interception_storage_m_cell: np.float32 = interception_storage_m[i]
+        # the leaf area is the same all day, and so is the cover it gives
+        rain_canopy_cover_fraction_cell: np.float32 = get_rain_canopy_cover_fraction(
+            leaf_area_index[i]
+        )
+        soil_cover_fraction_cell: np.float32 = get_soil_cover_fraction(
+            land_use_type[i], leaf_area_index[i]
+        )
 
         # Initialize daily outputs inside prange for NUMA first-touch placement
         capillar_rise_m[i] = np.float32(0.0)
@@ -621,11 +696,14 @@ def land_surface_model(
         # in the last hour of the night, so no state is carried between days.
         soil_surface_evaporation_previous_hour_m: np.float32 = np.float32(0.0)
 
-        # The soil layers of this land unit, as row views made once per land unit rather
-        # than every hour: each view takes an atomic reference count on the shared parent
-        # array, which all threads contend for.
-        water_content_row_m: ArrayFloat32 = water_content_m[i, :]
-        soil_enthalpy_row_J_per_m2: ArrayFloat32 = soil_enthalpy_J_per_m2[i, :]
+        # The soil layers of this land unit, copied to the stack for the day and
+        # written back after the last hour. All hourly code below works on these
+        # copies; water_content_m[i] and soil_enthalpy_J_per_m2[i] are stale until then.
+        water_content_row_m = stack_empty(N_SOIL_LAYERS, np.float32)
+        soil_enthalpy_row_J_per_m2 = stack_empty(N_SOIL_LAYERS, np.float32)
+        for layer in range(N_SOIL_LAYERS):
+            water_content_row_m[layer] = water_content_m[i, layer]
+            soil_enthalpy_row_J_per_m2[layer] = soil_enthalpy_J_per_m2[i, layer]
 
         for hour in range(24):
             # Climate values for current hour (direct grid lookup [grid_i, hour])
@@ -723,7 +801,9 @@ def land_surface_model(
 
             soil_enthalpy_before_solver_J_per_m2 = np.float32(0)
             for layer in range(N_SOIL_LAYERS):
-                soil_enthalpy_before_solver_J_per_m2 += soil_enthalpy_J_per_m2[i, layer]
+                soil_enthalpy_before_solver_J_per_m2 += soil_enthalpy_row_J_per_m2[
+                    layer
+                ]
 
             (
                 soil_heat_flux_W_per_m2_cell,
@@ -759,7 +839,7 @@ def land_surface_model(
 
             soil_enthalpy_J_per_m2_cell = np.float32(0.0)
             for layer in range(N_SOIL_LAYERS):
-                soil_enthalpy_J_per_m2_cell += soil_enthalpy_J_per_m2[i, layer]
+                soil_enthalpy_J_per_m2_cell += soil_enthalpy_row_J_per_m2[layer]
 
             soil_boundary_enthalpy_flux_J_per_m2[i] += (
                 soil_enthalpy_J_per_m2_cell - soil_enthalpy_before_solver_J_per_m2
@@ -851,7 +931,7 @@ def land_surface_model(
                 potential_interception_evaporation_m=potential_interception_evaporation_m,
                 potential_transpiration_m=potential_transpiration_m_cell_hour,
                 potential_direct_evaporation_m=potential_direct_evaporation_m,
-                leaf_area_index=leaf_area_index[i],
+                canopy_cover_fraction=rain_canopy_cover_fraction_cell,
             )
 
             # dew is booked as negative evaporation: net latent heat flux, as measured
@@ -975,8 +1055,7 @@ def land_surface_model(
             elif snow_water_equivalent_top_m_cell <= np.float32(0.0):
                 crust_rain_m[i] += throughfall_m
             surface_crust_factor_cell: np.float32 = get_surface_crust_factor(
-                land_use_type[i],
-                leaf_area_index[i],
+                soil_cover_fraction_cell,
                 crust_rain_m[i],
                 bare_soil_crust_factor,
                 crust_formation_rain_m,
@@ -993,7 +1072,7 @@ def land_surface_model(
                 wetting_front_suction_head_m[i],
                 wetting_front_moisture_deficit[i],
                 green_ampt_active_layer_idx[i],
-                soil_enthalpy_J_per_m2[i, 0],
+                soil_enthalpy_row_J_per_m2[0],
                 karst_bypass_recharge_m,
             ) = infiltration(
                 seed=(unix_time_seconds + hour * np.int64(3600)) ^ np.int64(i),
@@ -1094,7 +1173,11 @@ def land_surface_model(
                 groundwater_depth_m=groundwater_depth_hour_m,
                 deep_soil_temperature_C=deep_soil_temperature_C[i],
                 max_capillary_rise_m=remaining_capillary_rise_m,
-                interflow_structural_depth_m=interflow_structural_depth_m,
+                structure_decay_at_layer_centre=structure_decay_at_layer_centre,
+                structure_decay_at_layer_bottom=structure_decay_at_layer_bottom,
+                pore_size_index=pore_size_index_cell,
+                inverse_lambda=inverse_lambda_cell,
+                retention_saturation=retention_saturation_cell,
                 base_perched_fraction=base_perched_fraction,
                 drain_spacing_m=drain_spacing_m[i],
                 structural_vertical_conductivity_m_per_s=structural_vertical_conductivity_cell_m_per_s,
@@ -1138,7 +1221,7 @@ def land_surface_model(
 
             top_soil_transpiration_m[i] += max(
                 np.float32(0.0),
-                water_content_before_transpiration_m[0] - water_content_m[i, 0],
+                water_content_before_transpiration_m[0] - water_content_row_m[0],
             )
             transpiration_enthalpy_loss_J_per_m2[i] += remove_transpiration_heat(
                 soil_enthalpy_J_per_m2=soil_enthalpy_row_J_per_m2,
@@ -1186,9 +1269,9 @@ def land_surface_model(
 
             _, frozen_fraction_top_layer = (
                 get_temperature_and_frozen_fraction_from_enthalpy_scalar(
-                    enthalpy_J_per_m2=soil_enthalpy_J_per_m2[i, 0],
+                    enthalpy_J_per_m2=soil_enthalpy_row_J_per_m2[0],
                     solid_heat_capacity_J_per_m2_K=solid_heat_capacity[0],
-                    water_content_m=water_content_m[i, 0],
+                    water_content_m=water_content_row_m[0],
                     topwater_m=topwater_m_cell,
                 )
             )
@@ -1198,11 +1281,14 @@ def land_surface_model(
                 + open_water_evaporation_m_cell_hour,
                 frozen_fraction_top_layer=frozen_fraction_top_layer,
             )
-            soil_enthalpy_J_per_m2[i, 0] -= evaporative_cooling_J_per_m2
+            soil_enthalpy_row_J_per_m2[0] -= evaporative_cooling_J_per_m2
             evaporative_cooling_enthalpy_loss_J_per_m2[i] += (
                 evaporative_cooling_J_per_m2
             )
 
+        for layer in range(N_SOIL_LAYERS):
+            water_content_m[i, layer] = water_content_row_m[layer]
+            soil_enthalpy_J_per_m2[i, layer] = soil_enthalpy_row_J_per_m2[layer]
         topwater_m[i] = topwater_m_cell
         interception_storage_m[i] = interception_storage_m_cell
 
@@ -1613,6 +1699,32 @@ class LandSurface(LandSurfaceSoilProperties, LandSurfaceBalanceChecks, Module):
 
         self.setup_soil_properties()
 
+    def _get_hourly_work_arrays(self, n_HRU: int) -> dict[str, TwoDArrayFloat32]:
+        """The (HRU, 24) arrays of run_land_surface_with_run_on, kept between days.
+
+        New arrays of this size (2 GB for 3 million land units) cost more in a day
+        than the run-on itself, as the system hands out fresh memory page by page.
+        They are made on the first day, and again if the number of land units changes.
+
+        Args:
+            n_HRU: Number of land units.
+
+        Returns:
+            Uninitialised float32 arrays of shape (n_HRU, 24), by name: the hourly
+            fluxes (HOURLY_LAND_SURFACE_FLUXES) and the run-on arrays
+            (RUN_ON_WORK_ARRAYS).
+        """
+        work_arrays: dict[str, TwoDArrayFloat32] | None = getattr(
+            self, "_hourly_work_arrays", None
+        )
+        if work_arrays is None or work_arrays["run_on_m"].shape[0] != n_HRU:
+            work_arrays = {
+                name: np.empty((n_HRU, 24), dtype=np.float32)
+                for name in HOURLY_LAND_SURFACE_FLUXES + RUN_ON_WORK_ARRAYS
+            }
+            self._hourly_work_arrays: dict[str, TwoDArrayFloat32] = work_arrays
+        return work_arrays
+
     def run_land_surface_with_run_on(
         self, land_surface_inputs: LandSurfaceInputs
     ) -> LandSurfaceOutputs:
@@ -1628,6 +1740,10 @@ class LandSurface(LandSurfaceSoilProperties, LandSurfaceBalanceChecks, Module):
 
         Sets ``run_on_total_m`` (all run-on per land unit and hour) and
         ``runoff_to_lower_zone_m`` (runoff that went to a lower zone), shape (HRU, 24).
+
+        These two and the hourly fluxes in the outputs (HOURLY_LAND_SURFACE_FLUXES)
+        are work arrays that the next call overwrites (_get_hourly_work_arrays): copy
+        what must be kept beyond the day.
 
         Args:
             land_surface_inputs: Inputs for land_surface_model (run_on_m and
@@ -1650,10 +1766,16 @@ class LandSurface(LandSurfaceSoilProperties, LandSurfaceBalanceChecks, Module):
         n_grid: int = int(HRU_to_grid.max()) + 1 if n_HRU > 0 else 0
         cell_offsets: ArrayInt64 = get_cell_land_unit_offsets(HRU_to_grid, n_grid)
 
-        fluxes: LandSurfaceFluxes = allocate_land_surface_fluxes(n_HRU)
-        run_on_m = np.zeros((n_HRU, 24), dtype=np.float32)
-        run_on_passing_through_m = np.zeros((n_HRU, 24), dtype=np.float32)
-        runoff_to_lower_zone_m = np.zeros((n_HRU, 24), dtype=np.float32)
+        work_arrays: dict[str, TwoDArrayFloat32] = self._get_hourly_work_arrays(n_HRU)
+        # every land unit and hour of the hourly fluxes is written by the zone calls
+        fluxes: LandSurfaceFluxes = allocate_land_surface_fluxes(n_HRU, work_arrays)
+        run_on_m: TwoDArrayFloat32 = work_arrays["run_on_m"]
+        run_on_passing_through_m: TwoDArrayFloat32 = work_arrays[
+            "run_on_passing_through_m"
+        ]
+        runoff_to_lower_zone_m: TwoDArrayFloat32 = work_arrays["runoff_to_lower_zone_m"]
+        for name in RUN_ON_WORK_ARRAYS:
+            work_arrays[name].fill(np.float32(0.0))
         hillslope_length_m = np.zeros(n_grid, dtype=np.float64)
         hillslope_length_m[HRU_to_grid] = self.HRU.var.hillslope_length_m
         # the most the land can take up in an hour where the flow paths wet it
@@ -1692,8 +1814,10 @@ class LandSurface(LandSurfaceSoilProperties, LandSurfaceBalanceChecks, Module):
                 runoff_to_lower_zone_m,
             )
 
-        # all run-on, whether it reached the soil or passed through
-        self.run_on_total_m: TwoDArrayFloat32 = run_on_m + run_on_passing_through_m
+        # all run-on, whether it reached the soil or passed through (summed in place:
+        # the run-on to the soil alone is not needed after the last zone)
+        np.add(run_on_m, run_on_passing_through_m, out=run_on_m)
+        self.run_on_total_m: TwoDArrayFloat32 = run_on_m
         self.runoff_to_lower_zone_m: TwoDArrayFloat32 = runoff_to_lower_zone_m
         # the state outputs are the input arrays, updated in place
         return LandSurfaceOutputs(

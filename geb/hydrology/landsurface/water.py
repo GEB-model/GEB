@@ -1317,6 +1317,11 @@ def infiltration(
         )
 
         for layer_idx in range(len(w)):
+            if soil_enthalpy_J_per_m2[layer_idx] >= np.float32(0.0):
+                # unfrozen: without ice the layer is fully permeable (the expressions
+                # below give exactly 1), so skip them
+                permeable_fractions[layer_idx] = np.float32(1.0)
+                continue
             topw = water_input_substep_m if layer_idx == 0 else np.float32(0.0)
             _, frozen_frac = get_temperature_and_frozen_fraction_from_enthalpy_scalar(
                 enthalpy_J_per_m2=soil_enthalpy_J_per_m2[layer_idx],
@@ -2410,8 +2415,7 @@ def get_soil_cover_fraction(
 
 @njit(cache=NUMBA_CACHE, inline="always")
 def get_surface_crust_factor(
-    land_use_type: np.int32,
-    leaf_area_index: np.float32,
+    soil_cover_fraction: np.float32,
     crust_rain_m: np.float32,
     bare_soil_crust_factor: np.float32,
     crust_formation_rain_m: np.float32,
@@ -2440,9 +2444,8 @@ def get_surface_crust_factor(
         al. (1995, Table 5).
 
     Args:
-        land_use_type: Land use type of the HRU.
-        leaf_area_index: Leaf area index of the HRU (-); for sealed land the mean over
-            the paved and the unpaved part.
+        soil_cover_fraction: Fraction of the soil surface protected from raindrop
+            impact (0-1; see get_soil_cover_fraction).
         crust_rain_m: Rain per unit area of exposed soil since the surface was last
             loosened (m).
         bare_soil_crust_factor: Crust factor of bare soil with a fully developed crust (-).
@@ -2451,11 +2454,13 @@ def get_surface_crust_factor(
     Returns:
         Crust factor (bare-soil factor to 1).
     """
-    cover: np.float32 = get_soil_cover_fraction(land_use_type, leaf_area_index)
     exposed_soil_factor: np.float32 = bare_soil_crust_factor + (
         np.float32(1.0) - bare_soil_crust_factor
     ) * np.exp(-max(crust_rain_m, np.float32(0.0)) / crust_formation_rain_m)
-    return exposed_soil_factor + (np.float32(1.0) - exposed_soil_factor) * cover
+    return (
+        exposed_soil_factor
+        + (np.float32(1.0) - exposed_soil_factor) * soil_cover_fraction
+    )
 
 
 def get_regolith_layer_thickness_m(depth_to_bedrock_m: ArrayFloat32) -> ArrayFloat32:
