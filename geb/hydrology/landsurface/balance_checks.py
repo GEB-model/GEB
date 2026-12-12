@@ -426,6 +426,8 @@ class LandSurfaceBalanceChecks:
         land_surface_inputs = land_surface_inputs._replace(**sliced_fields)
 
         error_inputs: LandSurfaceInputs = land_surface_inputs._replace(
+            # the single land unit left after slicing
+            active_hru_indices=np.zeros(1, dtype=np.int64),
             water_content_m=water_content_m_prev[index : index + 1, :],
             topwater_m=topwater_m_prev[index : index + 1],
             macropore_storage_m=macropore_storage_prev[index : index + 1].copy(),
@@ -535,9 +537,14 @@ class LandSurfaceBalanceChecks:
         # Re-run the model for the failing cell with the isolated inputs to confirm
         # that the error can be reproduced (imported here: landsurface_model imports
         # this module)
-        from .landsurface_model import land_surface_model
+        from .landsurface_model import (
+            allocate_land_surface_fluxes,
+            land_surface_model,
+        )
 
-        land_surface_model(**error_inputs._asdict())
+        land_surface_model(
+            **error_inputs._asdict(), fluxes=allocate_land_surface_fluxes(1)
+        )
 
         raise AssertionError(
             f"{error_message} at HRU index {index}. Land use type: {self.HRU.var.land_use_type[index]}"

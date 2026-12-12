@@ -22,6 +22,7 @@ from geb.hydrology.landsurface.evapotranspiration import (
 )
 from geb.hydrology.landsurface.landsurface_model import (
     LandSurfaceInputs,
+    allocate_land_surface_fluxes,
     land_surface_model,
 )
 from geb.hydrology.landsurface.potential_evapotranspiration import (
@@ -170,7 +171,13 @@ def test_land_surface_model_error_cases(error_case_path: Path, asfloat64: bool) 
             packed_soil[:, idx, :] = inputs.pop(prop)
         inputs["packed_soil_properties"] = packed_soil
 
-    raw_results = land_surface_model(**inputs)
+    num_land_units: int = inputs["slope_m_per_m"].shape[0]
+    inputs.pop("active_hru", None)
+    inputs.setdefault("active_hru_indices", np.arange(num_land_units, dtype=np.int64))
+    inputs.setdefault("run_on_m", np.zeros((num_land_units, 24), dtype=np.float32))
+    raw_results = land_surface_model(
+        **inputs, fluxes=allocate_land_surface_fluxes(num_land_units)
+    )
     trimmed_results = raw_results
 
     (
@@ -827,10 +834,45 @@ def test_get_soil_heat_flux_net_of_evaporation() -> None:
     assert flux == pytest.approx(50.0 - 69.5, abs=0.5)
 
 
-def test_get_run_on_m_conserves_runoff_and_skips_missing_zones() -> None:
-    """Runoff of the upper zone runs on to the next lower zone present, by area; volume conserved."""
-    from geb.hydrology.landsurface.run_on import get_run_on_m
+def _pass_run_on(
+    source_zone: int,
+    runoff_m: np.ndarray,
+    zone: np.ndarray,
+    HRU_to_grid: np.ndarray,
+    area_m2: np.ndarray,
+    hillslope_length_m: np.ndarray,
+    infiltration_capacity_m_per_hour: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Run pass_run_on_to_lower_zone on fresh accumulators.
 
+    Returns:
+        Run-on to the soil, run-on passing through and runoff to the lower zone (m).
+    """
+    from geb.hydrology.landsurface.run_on import (
+        get_cell_land_unit_offsets,
+        pass_run_on_to_lower_zone,
+    )
+
+    to_soil = np.zeros(runoff_m.shape, dtype=np.float32)
+    passing_through = np.zeros(runoff_m.shape, dtype=np.float32)
+    to_lower_zone = np.zeros(runoff_m.shape, dtype=np.float32)
+    pass_run_on_to_lower_zone(
+        source_zone,
+        runoff_m,
+        zone,
+        get_cell_land_unit_offsets(HRU_to_grid, hillslope_length_m.size),
+        area_m2,
+        hillslope_length_m,
+        infiltration_capacity_m_per_hour,
+        to_soil,
+        passing_through,
+        to_lower_zone,
+    )
+    return to_soil, passing_through, to_lower_zone
+
+
+def test_run_on_conserves_runoff_and_skips_missing_zones() -> None:
+    """Runoff of the upper zone runs on to the next lower zone present, by area; volume conserved."""
     # cell 0: zone 2 (100 m2) over zone 0 (two land units, 300 and 100 m2), no zone 1;
     # cell 1: only zone 2 (no lower zone, keeps its runoff)
     zone = np.array([2, 0, 0, 2], dtype=np.int32)
@@ -839,13 +881,10 @@ def test_get_run_on_m_conserves_runoff_and_skips_missing_zones() -> None:
     runoff_m = np.zeros((4, 24), dtype=np.float32)
     runoff_m[0, 5] = 0.02
     runoff_m[3, 5] = 0.01
-    source_HRU = zone == 2
-    lower_zone_of_cell = np.array([0, -1], dtype=np.int32)
-    to_soil, passing_through, to_lower_zone = get_run_on_m(
+    to_soil, passing_through, to_lower_zone = _pass_run_on(
+        2,
         runoff_m,
-        source_HRU,
         zone,
-        lower_zone_of_cell,
         HRU_to_grid,
         area_m2,
         hillslope_length_m=np.array([10.0, 10.0]),
@@ -866,24 +905,139 @@ def test_get_run_on_m_conserves_runoff_and_skips_missing_zones() -> None:
     assert to_lower_zone[3].sum() == 0.0 and to_soil[3].sum() == 0.0
 
 
+def _run_on_numpy_reference(
+    source_zone: int,
+    runoff_m: np.ndarray,
+    zone: np.ndarray,
+    HRU_to_grid: np.ndarray,
+    area_m2: np.ndarray,
+    hillslope_length_m: np.ndarray,
+    infiltration_capacity_m_per_hour: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The numpy run-on that pass_run_on_to_lower_zone replaced (GEB v1.0.0).
+
+    Returns:
+        Run-on to the soil, run-on passing through and runoff to the lower zone (m).
+    """
+    n_grid = hillslope_length_m.size
+    zones_present = np.zeros((n_grid, 3), dtype=np.bool_)
+    zones_present[HRU_to_grid, zone] = True
+    lower_zone_of_cell = np.full(n_grid, -1, dtype=np.int32)
+    for candidate in range(source_zone - 1, -1, -1):
+        lower_zone_of_cell = np.where(
+            (lower_zone_of_cell < 0) & zones_present[:, candidate],
+            candidate,
+            lower_zone_of_cell,
+        )
+    source_HRU = zone == source_zone
+    to_soil = np.zeros(runoff_m.shape, dtype=np.float32)
+    passing_through = np.zeros(runoff_m.shape, dtype=np.float32)
+    to_lower_zone = np.zeros(runoff_m.shape, dtype=np.float32)
+    has_lower_zone = source_HRU & (lower_zone_of_cell[HRU_to_grid] >= 0)
+    volume_m3 = np.zeros((n_grid, runoff_m.shape[1]), dtype=np.float64)
+    np.add.at(
+        volume_m3,
+        HRU_to_grid[has_lower_zone],
+        runoff_m[has_lower_zone].astype(np.float64)
+        * area_m2[has_lower_zone, np.newaxis].astype(np.float64),
+    )
+    to_lower_zone[has_lower_zone] = runoff_m[has_lower_zone]
+    is_receiving = (
+        (lower_zone_of_cell[HRU_to_grid] >= 0)
+        & (zone == lower_zone_of_cell[HRU_to_grid])
+        & ~source_HRU
+    )
+    receiving_area_m2 = np.bincount(
+        HRU_to_grid[is_receiving],
+        weights=area_m2[is_receiving].astype(np.float64),
+        minlength=n_grid,
+    )
+    depth_per_cell_m = np.divide(
+        volume_m3,
+        receiving_area_m2[:, np.newaxis],
+        out=np.zeros_like(volume_m3),
+        where=receiving_area_m2[:, np.newaxis] > 0,
+    )
+    cell_area_m2 = np.bincount(
+        HRU_to_grid, weights=area_m2.astype(np.float64), minlength=n_grid
+    )
+    contour_length_m = cell_area_m2[:, np.newaxis] / hillslope_length_m[:, np.newaxis]
+    wetted = np.minimum(
+        1.13 * np.power(volume_m3 / 3600.0 / contour_length_m * 1.0, 0.303) / 1.0, 1.0
+    )
+    depth_m = depth_per_cell_m[HRU_to_grid[is_receiving]]
+    limit_m = wetted[HRU_to_grid[is_receiving]] * infiltration_capacity_m_per_hour[
+        is_receiving, np.newaxis
+    ].astype(np.float64)
+    infiltrating_m = np.minimum(depth_m, limit_m)
+    to_soil[is_receiving] = infiltrating_m.astype(np.float32)
+    passing_through[is_receiving] = (depth_m - infiltrating_m).astype(np.float32)
+    return to_soil, passing_through, to_lower_zone
+
+
+@pytest.mark.parametrize("source_zone", [2, 1, 0])
+def test_run_on_matches_numpy_reference(source_zone: int) -> None:
+    """The per-cell numba run-on equals the earlier numpy version bit for bit."""
+    rng = np.random.default_rng(source_zone)
+    n_grid = 200
+    land_units_per_cell = rng.integers(1, 7, n_grid)
+    HRU_to_grid = np.repeat(np.arange(n_grid), land_units_per_cell).astype(np.int32)
+    n_HRU = HRU_to_grid.size
+    zone = rng.integers(0, 3, n_HRU).astype(np.int32)
+    area_m2 = rng.uniform(10.0, 1e5, n_HRU).astype(np.float32)
+    runoff_m = (
+        rng.uniform(0.0, 0.01, (n_HRU, 24)) * (rng.random((n_HRU, 24)) < 0.5)
+    ).astype(np.float32)
+    hillslope_length_m = rng.uniform(20.0, 800.0, n_grid)
+    capacity_m = rng.uniform(0.0, 0.05, n_HRU).astype(np.float32)
+
+    expected = _run_on_numpy_reference(
+        source_zone,
+        runoff_m,
+        zone,
+        HRU_to_grid,
+        area_m2,
+        hillslope_length_m,
+        capacity_m,
+    )
+    result = _pass_run_on(
+        source_zone,
+        runoff_m.copy(),
+        zone,
+        HRU_to_grid,
+        area_m2,
+        hillslope_length_m,
+        capacity_m,
+    )
+    for got, want in zip(result, expected, strict=True):
+        np.testing.assert_array_equal(got, want)
+
+
+def test_run_on_needs_land_units_sorted_by_cell() -> None:
+    """Unsorted land units are refused with a clear error."""
+    from geb.hydrology.landsurface.run_on import get_cell_land_unit_offsets
+
+    with pytest.raises(ValueError, match="sorted by grid cell"):
+        get_cell_land_unit_offsets(np.array([0, 1, 0], dtype=np.int32), 2)
+
+
 def test_run_on_wetted_fraction_grows_with_discharge() -> None:
     """Flow paths widen with discharge, but more slowly: the wetted share stays below 1."""
     from geb.hydrology.landsurface.run_on import get_run_on_wetted_fraction
 
     # 1 km2 cell, 300 m hillslopes: 1, 10 and 50 mm of run-on in an hour
-    volume_m3 = np.array([1e3, 1e4, 5e4])
-    wetted = get_run_on_wetted_fraction(volume_m3, np.array([1e6]), np.array([300.0]))
+    wetted = np.array(
+        [
+            get_run_on_wetted_fraction(volume_m3, 1e6, 300.0)
+            for volume_m3 in (1e3, 1e4, 5e4)
+        ]
+    )
     assert (np.diff(wetted) > 0).all()
     assert (wetted < 1.0).all() and wetted[0] > 0.0
     # w = 1.13 Q^0.303 with Q = V / 3600 / (A / L) x 1 m
     q = 1e4 / 3600.0 / (1e6 / 300.0)
     np.testing.assert_allclose(wetted[1], 1.13 * q**0.303, rtol=1e-6)
-    assert (
-        get_run_on_wetted_fraction(np.array([0.0]), np.array([1e6]), np.array([300.0]))[
-            0
-        ]
-        == 0.0
-    )
+    assert get_run_on_wetted_fraction(0.0, 1e6, 300.0) == 0.0
 
 
 def test_land_surface_outputs_match_the_returned_names() -> None:
@@ -911,8 +1065,6 @@ def test_run_land_surface_with_run_on_passes_runoff_down_the_zones() -> None:
     for the land surface every land unit makes 0.01 m of runoff in hour 0 and lets all
     run-on run off again.
     """
-    from geb.hydrology.landsurface.landsurface_model import LandSurfaceOutputs
-
     land_surface: LandSurface = object.__new__(LandSurface)
     land_surface.HRU = MagicMock()
     land_surface.HRU.var.elevation_zone = np.array([2, 1, 0, 2, 0], dtype=np.int32)
@@ -924,18 +1076,13 @@ def test_run_land_surface_with_run_on_passes_runoff_down_the_zones() -> None:
     land_surface.HRU.var.vertical_saturated_hydraulic_conductivity_m_per_s = np.full(
         (5, 6), 1e-6, dtype=np.float32
     )
-    n_outputs = len(LandSurfaceOutputs._fields)
-    runoff_index = LandSurfaceOutputs._fields.index("runoff_m")
 
-    def fake_land_surface_model(**kwargs: np.ndarray) -> tuple[np.ndarray, ...]:
+    def fake_land_surface_model(**kwargs: Any) -> None:
         run_on_m = kwargs["run_on_m"]
-        active = kwargs["active_hru"]
-        outputs = [
-            np.zeros((run_on_m.shape[0], 24), dtype=np.float32)
-            for _ in range(n_outputs)
-        ]
-        outputs[runoff_index][active, 0] = 0.01 + run_on_m[active, 0]
-        return tuple(outputs)
+        active = kwargs["active_hru_indices"]
+        runoff_m = kwargs["fluxes"].runoff_m
+        runoff_m[active] = 0.0
+        runoff_m[active, 0] = 0.01 + run_on_m[active, 0]
 
     inputs = LandSurfaceInputs(
         **{field: cast(Any, None) for field in LandSurfaceInputs._fields}
@@ -965,6 +1112,59 @@ def test_run_land_surface_with_run_on_passes_runoff_down_the_zones() -> None:
         (land_surface.runoff_to_lower_zone_m[:, 0] * area_m2).sum(),
         rtol=1e-6,
     )
+
+
+def test_run_land_surface_with_run_on_computes_every_land_unit_once() -> None:
+    """The zone calls together compute every land unit exactly once, top zone first."""
+    land_surface: LandSurface = object.__new__(LandSurface)
+    land_surface.HRU = MagicMock()
+    # cell 0: zones 0 and 2; cell 1: only zone 1; cell 2: zones 2, 1 and 0
+    zone = np.array([0, 2, 0, 1, 2, 1, 0, 0], dtype=np.int32)
+    land_surface.HRU.var.elevation_zone = zone
+    land_surface.HRU.var.HRU_to_grid = np.array(
+        [0, 0, 0, 1, 2, 2, 2, 2], dtype=np.int32
+    )
+    land_surface.HRU.var.cell_area = np.full(8, 100.0, dtype=np.float32)
+    land_surface.HRU.var.hillslope_length_m = np.full(8, 10.0, dtype=np.float32)
+    land_surface.HRU.var.vertical_saturated_hydraulic_conductivity_m_per_s = np.full(
+        (8, 6), 1e-6, dtype=np.float32
+    )
+    times_computed = np.zeros(8, dtype=np.int32)
+    zones_called: list[int] = []
+
+    def fake_land_surface_model(**kwargs: Any) -> None:
+        active = kwargs["active_hru_indices"]
+        assert active.dtype == np.int64
+        zones_called.append(int(zone[active[0]]))
+        assert (zone[active] == zones_called[-1]).all()
+        times_computed[active] += 1
+        for flux in kwargs["fluxes"]:
+            flux[active] = 0.0
+
+    inputs = LandSurfaceInputs(
+        **{field: cast(Any, None) for field in LandSurfaceInputs._fields}
+    )._replace(macropore_infiltration_capacity_m_per_s=np.zeros(8, dtype=np.float32))
+    with patch(
+        "geb.hydrology.landsurface.landsurface_model.land_surface_model",
+        side_effect=fake_land_surface_model,
+    ):
+        outputs = land_surface.run_land_surface_with_run_on(inputs)
+    assert zones_called == [2, 1, 0]
+    np.testing.assert_array_equal(times_computed, 1)
+    assert outputs.runoff_m.shape == (8, 24)
+
+
+def test_run_land_surface_with_run_on_refuses_unknown_zones() -> None:
+    """A zone outside 0-2 is an error, not silently skipped."""
+    land_surface: LandSurface = object.__new__(LandSurface)
+    land_surface.HRU = MagicMock()
+    land_surface.HRU.var.elevation_zone = np.array([0, 3], dtype=np.int32)
+    land_surface.HRU.var.HRU_to_grid = np.array([0, 0], dtype=np.int32)
+    inputs = LandSurfaceInputs(
+        **{field: cast(Any, None) for field in LandSurfaceInputs._fields}
+    )
+    with pytest.raises(ValueError, match="Elevation zones"):
+        land_surface.run_land_surface_with_run_on(inputs)
 
 
 def _land_surface_with_mock_hydrology(n_HRU: int) -> LandSurface:
@@ -1091,8 +1291,6 @@ def test_get_macropore_capacity_m() -> None:
 
 def test_share_of_run_on_soaking_in_falls_with_the_run_on() -> None:
     """The wetted flow paths take up a smaller part of a larger run-on volume."""
-    from geb.hydrology.landsurface.run_on import get_run_on_m
-
     zone = np.array([1, 0], dtype=np.int32)
     HRU_to_grid = np.array([0, 0], dtype=np.int32)
     area_m2 = np.array([5e5, 5e5], dtype=np.float32)
@@ -1100,11 +1298,10 @@ def test_share_of_run_on_soaking_in_falls_with_the_run_on() -> None:
     for runoff_depth_m in (0.002, 0.02):
         runoff_m = np.zeros((2, 24), dtype=np.float32)
         runoff_m[0, 0] = runoff_depth_m
-        to_soil, passing_through, _ = get_run_on_m(
+        to_soil, passing_through, _ = _pass_run_on(
+            1,
             runoff_m,
-            zone == 1,
             zone,
-            np.array([0], dtype=np.int32),
             HRU_to_grid,
             area_m2,
             hillslope_length_m=np.array([300.0]),
