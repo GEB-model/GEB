@@ -8,6 +8,10 @@ handle: chains of confluences that limit each other, a confluence with kinematic
 inflow, several reaches flowing into a lake, a lake with two outflow links, two lakes
 releasing into one reach, a waterbody without outflow link, and retention links that
 share a basin or a reach.
+
+The two exact shortcuts of the kernel (the confluence limit that is decided from a
+lower bound of the room, the CFL timestep that is skipped when it cannot lower the
+running minimum) are compared with the full computation on random and edge inputs.
 """
 
 import copy
@@ -20,6 +24,9 @@ from numba import njit
 from geb.geb_types import ArrayFloat32, ArrayInt32
 from geb.hydrology.routing.geometry import (
     FLOODPLAIN_PROFILE_DEPTHS,
+    GEOM_CFL_CONSTANT,
+    GEOM_CFL_MANNING_COEFFICIENT,
+    GEOM_IN_BED_ELEVATION,
     InertialGeometry,
     build_inertial_geometry,
 )
@@ -28,11 +35,19 @@ from geb.hydrology.routing.inertial_kernel import (
     _apply_confluence_inflow_scale,
     _compute_stage_from_storage_inertial,
     _confluence_inflow_scale,
+    _evaluate_reach_cfl_dt_from_depth,
+    _reach_cfl_dt_if_below,
+    _reach_room_for_stage_rise_m3,
     _route_retention_link,
     _solve_reach_momentum,
     _update_reach_continuity_and_cfl,
     _update_waterbody_substep,
     run_inertial_substeps,
+)
+from geb.hydrology.routing.solver import (
+    Q_POW_0_6_UPPER_BY_EXPONENT,
+    evaluate_discharge_pow_0_6,
+    float32_exponent_bits,
 )
 from geb.hydrology.routing.topology import (
     BOUNDARY_INTERNAL,
@@ -443,6 +458,7 @@ def _serial_reference(
                 dt_f32,
                 inv_dt_substep,
                 inv_dt_macro,
+                dt_f32,
             )
             if reach_dt < min_dt:
                 min_dt = reach_dt
@@ -569,3 +585,350 @@ def test_team_size_must_match_numba_threads() -> None:
         run_inertial_substeps(
             **state, schedule=schedule, n_threads=numba.get_num_threads() + 1
         )
+
+
+@njit
+def _confluence_inflow_scale_full(
+    reach_idx: int,
+    own_outflow_m3_s: np.float32,
+    substep_discharge_m3_s: np.ndarray,
+    stage_buf: np.ndarray,
+    inertial_up_reach_idx: np.ndarray,
+    inertial_up_offsets: np.ndarray,
+    inertial_up_indices: np.ndarray,
+    kinematic_inflow_rate: np.ndarray,
+    geom_inbank: np.ndarray,
+    geom_floodplain_areas: np.ndarray,
+    geom_floodplain_widths: np.ndarray,
+    dt_substep_f32: np.float32,
+) -> np.float32:
+    """The confluence limit without the shortcut: the room is always computed.
+
+    Returns:
+        Scale of the forward inflows, or -1 when they are not limited.
+    """
+    upstream_reach_k: int = inertial_up_reach_idx[reach_idx]
+    has_multiple_inertial: bool = upstream_reach_k < -1
+    has_inertial_and_kinematic: bool = upstream_reach_k >= 0 and kinematic_inflow_rate[
+        reach_idx
+    ] > np.float32(0.0)
+    if not (has_multiple_inertial or has_inertial_and_kinematic):
+        return np.float32(-1.0)
+    tot_inertial_inflow: np.float32 = np.float32(0.0)
+    max_up_stage: np.float32 = np.float32(-1e9)
+    if has_multiple_inertial:
+        for up_i in range(-upstream_reach_k - 2, inertial_up_offsets[reach_idx + 1]):
+            u_k = inertial_up_indices[up_i]
+            q_up: np.float32 = substep_discharge_m3_s[u_k]
+            if q_up > np.float32(0.0):
+                tot_inertial_inflow += q_up
+                u_stage: np.float32 = stage_buf[u_k]
+                if u_stage > max_up_stage:
+                    max_up_stage = u_stage
+    else:
+        q_up_single: np.float32 = substep_discharge_m3_s[upstream_reach_k]
+        if q_up_single > np.float32(0.0):
+            tot_inertial_inflow = q_up_single
+            max_up_stage = stage_buf[upstream_reach_k]
+    if tot_inertial_inflow <= np.float32(0.0):
+        return np.float32(-1.0)
+    stage_c: np.float32 = stage_buf[reach_idx]
+    bed_c: np.float32 = geom_inbank[reach_idx, GEOM_IN_BED_ELEVATION]
+    depth_c: np.float32 = max(stage_c - bed_c, np.float32(0.0))
+    delta_z_max: np.float32 = max(max_up_stage - stage_c, np.float32(0.0))
+    delta_v_cap: np.float32 = _reach_room_for_stage_rise_m3(
+        reach_idx=reach_idx,
+        depth_m=depth_c,
+        delta_z_m=delta_z_max,
+        geom_inbank=geom_inbank,
+        geom_floodplain_areas=geom_floodplain_areas,
+        geom_floodplain_widths=geom_floodplain_widths,
+    )
+    outflow_vol_c: np.float32 = (
+        own_outflow_m3_s * dt_substep_f32
+        if own_outflow_m3_s > np.float32(0.0)
+        else np.float32(0.0)
+    )
+    kin_inflow_vol: np.float32 = kinematic_inflow_rate[reach_idx] * dt_substep_f32
+    v_in_avail: np.float32 = max(
+        delta_v_cap + outflow_vol_c - kin_inflow_vol, np.float32(0.0)
+    )
+    v_in_proposed: np.float32 = tot_inertial_inflow * dt_substep_f32
+    if v_in_proposed > v_in_avail:
+        return v_in_avail / v_in_proposed
+    return np.float32(-1.0)
+
+
+@njit
+def _confluence_scales(
+    full: bool,
+    confluence_reach_k: np.ndarray,
+    own_outflow_m3_s: np.ndarray,
+    substep_discharge_m3_s: np.ndarray,
+    stage_buf: np.ndarray,
+    inertial_up_reach_idx: np.ndarray,
+    inertial_up_offsets: np.ndarray,
+    inertial_up_indices: np.ndarray,
+    kinematic_inflow_rate: np.ndarray,
+    geom_inbank: np.ndarray,
+    geom_floodplain_areas: np.ndarray,
+    geom_floodplain_widths: np.ndarray,
+    dt_substep_f32: np.float32,
+) -> np.ndarray:
+    """Scale of every confluence, with the kernel function or the full computation.
+
+    Returns:
+        Scale per confluence.
+    """
+    scales = np.empty(confluence_reach_k.size, dtype=np.float32)
+    for i in range(confluence_reach_k.size):
+        reach: int = confluence_reach_k[i]
+        if full:
+            scales[i] = _confluence_inflow_scale_full(
+                reach,
+                own_outflow_m3_s[reach],
+                substep_discharge_m3_s,
+                stage_buf,
+                inertial_up_reach_idx,
+                inertial_up_offsets,
+                inertial_up_indices,
+                kinematic_inflow_rate,
+                geom_inbank,
+                geom_floodplain_areas,
+                geom_floodplain_widths,
+                dt_substep_f32,
+            )
+        else:
+            scales[i] = _confluence_inflow_scale(
+                reach,
+                own_outflow_m3_s[reach],
+                substep_discharge_m3_s,
+                stage_buf,
+                inertial_up_reach_idx,
+                inertial_up_offsets,
+                inertial_up_indices,
+                kinematic_inflow_rate,
+                geom_inbank,
+                geom_floodplain_areas,
+                geom_floodplain_widths,
+                dt_substep_f32,
+            )
+    return scales
+
+
+def test_confluence_shortcut_equals_full_computation() -> None:
+    """The lower bound of the room never hides a confluence that must be limited."""
+    rng = np.random.default_rng(7)
+    topo: InertialTopology = _build_topology()
+    geom: InertialGeometry = _build_geometry()
+    bed: np.ndarray = geom.geom_inbank[:, GEOM_IN_BED_ELEVATION]
+    n_limited: int = 0
+    n_free: int = 0
+    for trial in range(4000):
+        # depths from dry to far over the banks (1.5 m), equal stages in some trials
+        depth = rng.choice([0.0, 0.01, 0.5, 1.4, 1.6, 3.0, 8.0], N_REACHES)
+        depth = depth * rng.uniform(0.0, 1.0, N_REACHES)
+        stage = np.zeros(N_REACHES + N_WATERBODIES, dtype=np.float32)
+        stage[:N_REACHES] = bed + depth.astype(np.float32)
+        if trial % 5 == 0:
+            stage[:N_REACHES] = stage[:N_REACHES].max()
+        discharge = (10.0 ** rng.uniform(-6.0, 3.0, N_REACHES)).astype(np.float32)
+        discharge[rng.random(N_REACHES) < 0.15] *= np.float32(-1.0)
+        discharge[rng.random(N_REACHES) < 0.05] = 0.0
+        kinematic = np.where(
+            rng.random(N_REACHES) < 0.5, 10.0 ** rng.uniform(-6.0, 2.5, N_REACHES), 0.0
+        ).astype(np.float32)
+        own_outflow = discharge * rng.choice([0.0, 0.3, 1.0], N_REACHES).astype(
+            np.float32
+        )
+        dt = np.float32(10.0 ** rng.uniform(-2.0, 3.0))
+        scales = [
+            _confluence_scales(
+                full,
+                topo.confluence_reach_k,
+                own_outflow,
+                discharge,
+                stage,
+                topo.inertial_up_reach_idx,
+                topo.inertial_up_offsets,
+                topo.inertial_up_indices,
+                kinematic,
+                geom.geom_inbank,
+                geom.geom_floodplain_areas,
+                geom.geom_floodplain_widths,
+                dt,
+            )
+            for full in (False, True)
+        ]
+        assert np.array_equal(scales[0].view(np.uint8), scales[1].view(np.uint8))
+        n_limited += int((scales[1] >= 0.0).sum())
+        n_free += int((scales[1] < 0.0).sum())
+    # both outcomes are well covered
+    assert n_limited > 2000 and n_free > 2000
+
+
+@njit
+def _pow_0_6_and_bound(discharge: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The table value of discharge^0.6 and its upper bound by exponent.
+
+    Returns:
+        Value and bound per discharge.
+    """
+    value = np.empty(discharge.size, dtype=np.float32)
+    bound = np.empty(discharge.size, dtype=np.float32)
+    for i in range(discharge.size):
+        value[i] = evaluate_discharge_pow_0_6(discharge[i])
+        bound[i] = Q_POW_0_6_UPPER_BY_EXPONENT[float32_exponent_bits(discharge[i])]
+    return value, bound
+
+
+def _edge_float32() -> np.ndarray:
+    """Float32 values at the edges of every exponent, and the special values.
+
+    Returns:
+        Positive values: the smallest and largest of every exponent field, subnormal
+        values, infinity.
+    """
+    powers = np.ldexp(np.float32(1.0), np.arange(-149, 128)).astype(np.float32)
+    return np.concatenate(
+        [
+            powers,
+            np.nextafter(powers, np.float32(0.0)),
+            np.nextafter(powers, np.float32(np.inf)),
+            np.array([np.finfo(np.float32).max, np.inf], dtype=np.float32),
+        ]
+    )
+
+
+def test_discharge_pow_upper_bound_by_exponent() -> None:
+    """The bound by exponent is above the table value for every float32 discharge."""
+    rng = np.random.default_rng(3)
+    # all positive float32 bit patterns are equally likely: every exponent is covered
+    random_bits = rng.integers(1, 0x7F800000, 2_000_000, dtype=np.int64)
+    discharge = np.concatenate(
+        [random_bits.astype(np.int32).view(np.float32), _edge_float32()]
+    )
+    value, bound = _pow_0_6_and_bound(discharge)
+    assert np.all(value <= bound)
+    assert np.all(bound[np.isfinite(discharge) & (discharge < 1e30)] < np.inf)
+    # the bound is close: at most the value at twice the discharge, plus the margin
+    in_table = (discharge > 1e-3) & (discharge < 4e4)
+    assert np.all(bound[in_table] <= value[in_table] * 2.0**0.6 * 1.02)
+
+
+@njit
+def _cfl_minimum(
+    with_bound: bool,
+    reach: np.ndarray,
+    flow: np.ndarray,
+    h_vol: np.ndarray,
+    bound: np.ndarray,
+    geom_inbank: np.ndarray,
+    geom_cfl: np.ndarray,
+    dt_f32: np.float32,
+    geom_floodplain_widths: np.ndarray,
+) -> tuple[np.ndarray, int]:
+    """The running minimum after one reach, with the shortcut or the exact timestep.
+
+    Returns:
+        The minimum per case, and the number of cases that lowered it.
+    """
+    out = np.empty(reach.size, dtype=np.float32)
+    n_lower: int = 0
+    for i in range(reach.size):
+        if with_bound:
+            reach_dt = _reach_cfl_dt_if_below(
+                reach[i],
+                flow[i],
+                h_vol[i],
+                geom_inbank,
+                geom_cfl,
+                dt_f32,
+                geom_floodplain_widths,
+                bound[i],
+            )
+        else:
+            reach_dt = _evaluate_reach_cfl_dt_from_depth(
+                reach[i],
+                flow[i],
+                h_vol[i],
+                geom_inbank,
+                geom_cfl,
+                dt_f32,
+                geom_floodplain_widths,
+            )
+        minimum: np.float32 = bound[i]
+        if reach_dt < minimum:
+            minimum = reach_dt
+            n_lower += 1
+        out[i] = minimum
+    return out, n_lower
+
+
+def test_cfl_shortcut_keeps_the_minimum() -> None:
+    """A running minimum taken with the shortcut equals that of the exact timesteps."""
+    rng = np.random.default_rng(11)
+    geom: InertialGeometry = _build_geometry()
+    # extra rows with constants for which the bound says nothing or little
+    geom_cfl = np.concatenate([geom.geom_cfl] * 3)
+    special = np.array(
+        [0.0, -1.0, np.nan, np.inf, 1e-30, 1e-12, 1e-3, 1e25, 1e-45], dtype=np.float32
+    )
+    n_rows: int = geom_cfl.shape[0]
+    geom_cfl[N_REACHES:, GEOM_CFL_CONSTANT] = rng.choice(special, n_rows - N_REACHES)
+    geom_cfl[2 * N_REACHES :, GEOM_CFL_MANNING_COEFFICIENT] = rng.choice(
+        special, N_REACHES
+    )
+    geom_cfl[N_REACHES : 2 * N_REACHES, GEOM_CFL_CONSTANT] = (
+        10.0 ** rng.uniform(-3.0, 4.0, N_REACHES)
+    ).astype(np.float32)
+    geom_inbank = np.concatenate([geom.geom_inbank] * 3)
+    widths = np.concatenate([geom.geom_floodplain_widths] * 3)
+    dt_f32 = np.float32(3600.0)
+
+    n: int = 1_000_000
+    edges = np.concatenate(
+        [_edge_float32(), np.array([0.0, -0.0, -1.0, np.nan, -np.inf], np.float32)]
+    )
+    reach = rng.integers(0, n_rows, n).astype(np.int64)
+    flow = (10.0 ** rng.uniform(-8.0, 6.0, n)).astype(np.float32)
+    h_vol = (10.0 ** rng.uniform(-9.0, 2.0, n)).astype(np.float32)
+    for values in (flow, h_vol):
+        is_edge = rng.random(n) < 0.2
+        values[is_edge] = rng.choice(edges, int(is_edge.sum()))
+    # the timestep of the reach itself for half the cases, so that the bound is near it
+    exact, _ = _cfl_minimum(
+        False,
+        reach,
+        flow,
+        h_vol,
+        np.full(n, dt_f32),
+        geom_inbank,
+        geom_cfl,
+        dt_f32,
+        widths,
+    )
+    bound = (dt_f32 * rng.uniform(0.0, 1.0, n) ** 4).astype(np.float32)
+    near = rng.random(n) < 0.5
+    factor = rng.choice(
+        np.array([0.5, 0.99999, 0.999999, 1.0, 1.000001, 1.00001, 2.0], np.float32), n
+    )
+    with np.errstate(invalid="ignore", over="ignore"):
+        bound[near] = np.minimum(exact[near] * factor[near], dt_f32)
+    bound[np.isnan(bound)] = dt_f32
+    is_special = rng.random(n) < 0.02
+    bound[is_special] = rng.choice(
+        np.array([0.0, 1e-4, 1e-3, 1.0000001e-3, 3600.0], np.float32),
+        int(is_special.sum()),
+    )
+
+    got, n_lower_got = _cfl_minimum(
+        True, reach, flow, h_vol, bound, geom_inbank, geom_cfl, dt_f32, widths
+    )
+    expected, n_lower_expected = _cfl_minimum(
+        False, reach, flow, h_vol, bound, geom_inbank, geom_cfl, dt_f32, widths
+    )
+    assert np.array_equal(got.view(np.uint8), expected.view(np.uint8))
+    assert n_lower_got == n_lower_expected
+    # both outcomes are well covered
+    assert 0.1 * n < n_lower_expected < 0.9 * n

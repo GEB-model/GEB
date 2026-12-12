@@ -54,8 +54,10 @@ from .geometry import (
     compute_top_width_from_overbank_depth,
 )
 from .solver import (
+    Q_POW_0_6_UPPER_BY_EXPONENT,
     as_unsigned_index,
     evaluate_discharge_pow_0_6,
+    float32_exponent_bits,
     solve_inertial_momentum,
 )
 from .topology import (
@@ -81,6 +83,7 @@ __all__ = [
     "_evaluate_reach_cfl_dt",
     "_evaluate_reach_cfl_dt_from_depth",
     "_gather_inputs",
+    "_reach_cfl_dt_if_below",
     "_compute_inertial_substeps_cfl_parallel",
     "_compute_inertial_substeps_cfl_serial",
     "_scatter_outputs",
@@ -541,6 +544,80 @@ def _evaluate_reach_cfl_dt_from_depth(
     sqrt_h: np.float32 = max(np.sqrt(h_gov), np.float32(3.193394e-4))
     dt_cfl: np.float32 = geom_cfl[r, GEOM_CFL_CONSTANT] / sqrt_h
     return min(dt_cfl, dt_f32)
+
+
+@njit(inline="always", cache=NUMBA_CACHE)
+def _reach_cfl_dt_if_below(
+    reach_idx: int,
+    total_flow_rate: np.float32,
+    h_vol: np.float32,
+    geom_inbank: TwoDArrayFloat32,
+    geom_cfl: TwoDArrayFloat32,
+    dt_f32: np.float32,
+    geom_floodplain_widths: TwoDArrayFloat32,
+    bound: np.float32,
+) -> np.float32:
+    """CFL timestep of a reach for a running minimum over the reaches.
+
+    Only the minimum over the reaches is used, and nearly all reaches are far above
+    it. This returns bound without the square root, division and table lookup of
+    _evaluate_reach_cfl_dt_from_depth when the timestep of the reach is certainly not
+    below bound, and the exact timestep otherwise, so a minimum taken with it equals
+    the minimum of the exact timesteps.
+
+    The timestep is C / max(sqrt(h), 3.193394e-4), with h the larger of the depth from
+    volume and the depth from flow. It is at least bound when
+    C² > bound² max(h, 1.02e-7). The depth from flow is at most the Manning
+    coefficient times the upper bound of the discharge^0.6 table for the exponent of
+    the flow (Q_POW_0_6_UPPER_BY_EXPONENT); the levee correction only lowers it. The
+    factor 1.00002 is far above the rounding of both sides (about 3e-7). Values for
+    which the comparison says nothing (NaN, a non-positive constant or coefficient, a
+    bound near zero) take the exact path.
+
+    Args:
+        reach_idx: Local inertial reach index.
+        total_flow_rate: Characteristic incoming or conveyance flow rate (m³/s).
+        h_vol: Precomputed hydraulic depth from storage volume (meters).
+        geom_inbank: Compact in-bank geometry table.
+        geom_cfl: Precomputed CFL stability parameters table.
+        dt_f32: Routing macro-timestep duration (seconds).
+        geom_floodplain_widths: Precomputed total top widths at 10 fixed profile depth levels (meters).
+        bound: Running minimum of the timestep (seconds), at most dt_f32.
+
+    Returns:
+        bound when the CFL-stable timestep of the reach is not below it, otherwise
+        that timestep (seconds).
+    """
+    r = as_unsigned_index(reach_idx)
+    cfl_constant: np.float32 = geom_cfl[r, GEOM_CFL_CONSTANT]
+    if cfl_constant > np.float32(0.0) and bound > np.float32(1e-3):
+        h_upper: np.float32 = h_vol
+        if total_flow_rate > np.float32(0.0):
+            manning_coefficient: np.float32 = geom_cfl[r, GEOM_CFL_MANNING_COEFFICIENT]
+            if manning_coefficient >= np.float32(0.0):
+                h_flow_upper: np.float32 = (
+                    manning_coefficient
+                    * Q_POW_0_6_UPPER_BY_EXPONENT[
+                        float32_exponent_bits(total_flow_rate)
+                    ]
+                )
+                if not h_flow_upper <= h_upper:
+                    h_upper = h_flow_upper
+            else:
+                h_upper = np.float32(np.inf)
+        if cfl_constant * cfl_constant > (bound * bound) * (
+            max(h_upper, np.float32(1.02e-7)) * np.float32(1.00002)
+        ):
+            return bound
+    return _evaluate_reach_cfl_dt_from_depth(
+        reach_idx=reach_idx,
+        total_flow_rate=total_flow_rate,
+        h_vol=h_vol,
+        geom_inbank=geom_inbank,
+        geom_cfl=geom_cfl,
+        dt_f32=dt_f32,
+        geom_floodplain_widths=geom_floodplain_widths,
+    )
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
@@ -1236,6 +1313,30 @@ def _confluence_inflow_scale(
     # Water cannot flow into the confluence reach to raise its stage above the
     # feeding tributaries.
     delta_z_max: np.float32 = max(max_up_stage - stage_c, np.float32(0.0))
+    outflow_vol_c: np.float32 = (
+        own_outflow_m3_s * dt_substep_f32
+        if own_outflow_m3_s > np.float32(0.0)
+        else np.float32(0.0)
+    )
+    kin_inflow_vol: np.float32 = kinematic_inflow_rate[r] * dt_substep_f32
+    v_in_proposed: np.float32 = tot_inertial_inflow * dt_substep_f32
+
+    # Nearly always the inflow fits, and the room need not be known exactly to see
+    # that. The top width in _reach_room_for_stage_rise_m3 is at least a tenth of the
+    # bankfull width, so the room is at least room_min. Rounded multiplication and
+    # addition do not decrease with their arguments, so the available volume below is
+    # at least available_min, and the limit cannot bind when the inflow fits in that.
+    room_min: np.float32 = (
+        (geom_inbank[r, GEOM_IN_RIVER_WIDTH] * np.float32(0.1))
+        * (np.float32(1.0) / geom_inbank[r, GEOM_IN_INVERSE_LENGTH])
+        * delta_z_max
+    )
+    available_min: np.float32 = max(
+        room_min + outflow_vol_c - kin_inflow_vol, np.float32(0.0)
+    )
+    if v_in_proposed <= available_min:
+        return np.float32(-1.0)
+
     delta_v_cap: np.float32 = _reach_room_for_stage_rise_m3(
         reach_idx=reach_idx,
         depth_m=depth_c,
@@ -1244,17 +1345,9 @@ def _confluence_inflow_scale(
         geom_floodplain_areas=geom_floodplain_areas,
         geom_floodplain_widths=geom_floodplain_widths,
     )
-
-    outflow_vol_c: np.float32 = (
-        own_outflow_m3_s * dt_substep_f32
-        if own_outflow_m3_s > np.float32(0.0)
-        else np.float32(0.0)
-    )
-    kin_inflow_vol: np.float32 = kinematic_inflow_rate[r] * dt_substep_f32
     v_in_avail: np.float32 = max(
         delta_v_cap + outflow_vol_c - kin_inflow_vol, np.float32(0.0)
     )
-    v_in_proposed: np.float32 = tot_inertial_inflow * dt_substep_f32
     if v_in_proposed > v_in_avail:
         return v_in_avail / v_in_proposed
     return np.float32(-1.0)
@@ -1512,6 +1605,7 @@ def _update_reach_continuity_and_cfl(
     dt_f32: np.float32,
     inv_dt_substep: np.float32,
     inv_dt_macro: np.float32,
+    cfl_bound: np.float32,
 ) -> np.float32:
     """Updates storage, abstraction, losses and stage of a reach and returns its CFL timestep.
 
@@ -1540,9 +1634,12 @@ def _update_reach_continuity_and_cfl(
         dt_f32: Routing timestep (seconds).
         inv_dt_substep: Reciprocal of substep duration (1/s).
         inv_dt_macro: Reciprocal of the routing timestep (1/s).
+        cfl_bound: Running minimum of the CFL timestep over the reaches (seconds), at
+            most dt_f32 (dt_f32 gives the timestep of the reach itself).
 
     Returns:
-        Stable CFL timestep of the reach (seconds).
+        Stable CFL timestep of the reach, or cfl_bound when the timestep is not
+        below it (seconds); see _reach_cfl_dt_if_below.
     """
     r = as_unsigned_index(reach_idx)
     upstream_reach_idx: int = inertial_up_reach_idx[r]
@@ -1644,7 +1741,7 @@ def _update_reach_continuity_and_cfl(
         outflow_downstream + rev_outflow_upstream + sideflow_out
     )
     flow_mag: np.float32 = max(total_incoming_rate, total_outgoing_rate)
-    return _evaluate_reach_cfl_dt_from_depth(
+    return _reach_cfl_dt_if_below(
         reach_idx=reach_idx,
         total_flow_rate=flow_mag,
         h_vol=h_vol,
@@ -1652,6 +1749,7 @@ def _update_reach_continuity_and_cfl(
         geom_cfl=geom_cfl,
         dt_f32=dt_f32,
         geom_floodplain_widths=geom_floodplain_widths,
+        bound=cfl_bound,
     )
 
 
@@ -2000,6 +2098,7 @@ def _run_inertial_substeps_team(
                     dt_f32,
                     inv_dt_substep,
                     inv_dt_macro,
+                    min_dt,
                 )
                 if reach_dt < min_dt:
                     min_dt = reach_dt

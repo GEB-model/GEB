@@ -30,8 +30,10 @@ from geb.hydrology.routing.geometry import (
 from geb.numba_config import NUMBA_CACHE
 
 __all__ = [
+    "Q_POW_0_6_UPPER_BY_EXPONENT",
     "as_unsigned_index",
     "evaluate_discharge_pow_0_6",
+    "float32_exponent_bits",
     "evaluate_hydraulic_radius_pow_4_3",
     "solve_inertial_momentum",
 ]
@@ -97,6 +99,49 @@ def evaluate_discharge_pow_0_6(discharge: np.float32) -> np.float32:
     return Q_POW_0_6_TABLE[idx] + frac * (
         Q_POW_0_6_TABLE[idx + 1] - Q_POW_0_6_TABLE[idx]
     )
+
+
+@njit(inline="always", cache=NUMBA_CACHE)
+def float32_exponent_bits(value: np.float32) -> int:
+    """Returns the exponent field of a float32 (0 to 255).
+
+    A positive finite value v with field e lies in [2^(e - 127), 2^(e - 126));
+    subnormal values have field 0, infinity and NaN have field 255.
+
+    Args:
+        value: The float32 value.
+
+    Returns:
+        The eight exponent bits as an integer.
+    """
+    return (np.float32(value).view(np.int32) >> 23) & 255
+
+
+def _discharge_pow_0_6_upper_by_exponent() -> ArrayFloat32:
+    """Builds an upper bound of evaluate_discharge_pow_0_6 per float32 exponent field.
+
+    The table lookup does not decrease with the discharge (up to one rounding step
+    where the interpolation changes segment), so its value at the next power of two,
+    2^(e - 126), bounds it for all discharges with exponent field e. The factor
+    1.00001 covers the rounding. Fields whose next power of two is not finite get
+    infinity.
+
+    Returns:
+        Upper bound of discharge^0.6 for each of the 256 exponent fields.
+    """
+    upper: ArrayFloat32 = np.full(256, np.inf, dtype=np.float32)
+    for exponent_bits in range(254):
+        next_power_of_two: np.float32 = np.ldexp(np.float32(1.0), exponent_bits - 126)
+        upper[exponent_bits] = evaluate_discharge_pow_0_6.py_func(
+            next_power_of_two
+        ) * np.float32(1.00001)
+    return upper
+
+
+# Upper bound of evaluate_discharge_pow_0_6 by the exponent field of the discharge
+# (float32_exponent_bits): decides without the table lookup and its two square roots
+# that a reach cannot limit the time step (see _reach_cfl_dt_if_below).
+Q_POW_0_6_UPPER_BY_EXPONENT: ArrayFloat32 = _discharge_pow_0_6_upper_by_exponent()
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
