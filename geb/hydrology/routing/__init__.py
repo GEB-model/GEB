@@ -235,7 +235,8 @@ def calculate_wetted_channel_area(
                 bankfull_depth_m=bankfull_depth_m[i],
                 bankfull_width_m=bankfull_width_m[i],
                 shape_exponent=shape_exponent[i],
-                floodplain_widths=floodplain_profile_widths_m[i],
+                floodplain_widths=floodplain_profile_widths_m,
+                row=i,
                 side_slope_z=floodplain_side_slope_m_per_m[i],
                 levee_depth_m=levee_depth_m[i],
             )

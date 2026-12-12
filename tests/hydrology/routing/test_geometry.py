@@ -215,8 +215,9 @@ def test_compute_overbank_depth_and_top_width() -> None:
     h, w = compute_overbank_depth_and_top_width(
         overbank_area=np.float32(20.0),
         bankfull_width_m=bankfull_width_m,
-        floodplain_areas=areas,
-        floodplain_widths=widths,
+        floodplain_areas=areas[np.newaxis],
+        floodplain_widths=widths[np.newaxis],
+        row=0,
         floodplain_side_slope_m_per_m=np.float32(2.0),
     )
     assert np.isclose(h, expected_h, atol=1e-3)
@@ -228,8 +229,9 @@ def test_compute_overbank_depth_and_top_width() -> None:
     h, w = compute_overbank_depth_and_top_width(
         overbank_area=np.float32(20.0),
         bankfull_width_m=bankfull_width_m,
-        floodplain_areas=areas,
-        floodplain_widths=widths,
+        floodplain_areas=areas[np.newaxis],
+        floodplain_widths=widths[np.newaxis],
+        row=0,
         floodplain_side_slope_m_per_m=np.float32(2.0),
     )
     assert np.isclose(w, 50.0 + 4.0 * expected_h, atol=0.2)
@@ -238,8 +240,9 @@ def test_compute_overbank_depth_and_top_width() -> None:
     h_zero, _ = compute_overbank_depth_and_top_width(
         overbank_area=np.float32(0.0),
         bankfull_width_m=bankfull_width_m,
-        floodplain_areas=areas,
-        floodplain_widths=widths,
+        floodplain_areas=areas[np.newaxis],
+        floodplain_widths=widths[np.newaxis],
+        row=0,
         floodplain_side_slope_m_per_m=np.float32(2.0),
     )
     assert h_zero == 0.0
@@ -250,8 +253,9 @@ def test_compute_overbank_depth_and_top_width() -> None:
     h, w = compute_overbank_depth_and_top_width(
         overbank_area=np.float32(20.0),
         bankfull_width_m=bankfull_width_m,
-        floodplain_areas=areas,
-        floodplain_widths=widths,
+        floodplain_areas=areas[np.newaxis],
+        floodplain_widths=widths[np.newaxis],
+        row=0,
         floodplain_side_slope_m_per_m=np.float32(4.0),
     )
     assert np.isclose(h, expected_h, atol=1e-3)
@@ -2479,7 +2483,12 @@ def test_compute_overbank_depth_and_top_width_10_point_profile() -> None:
 
     # Zero or negative area -> inbank
     h_zero, w_zero = compute_overbank_depth_and_top_width(
-        np.float32(0.0), bankfull_width_m, areas, fp_widths, side_slope_z
+        np.float32(0.0),
+        bankfull_width_m,
+        areas[np.newaxis],
+        fp_widths[np.newaxis],
+        0,
+        side_slope_z,
     )
     assert h_zero == 0.0
     assert w_zero == bankfull_width_m
@@ -2487,7 +2496,12 @@ def test_compute_overbank_depth_and_top_width_10_point_profile() -> None:
     # Exactly at each depth level k, depth must be depths[k] and top width fp_widths[k]
     for k in range(10):
         h_k, w_k = compute_overbank_depth_and_top_width(
-            areas[k], bankfull_width_m, areas, fp_widths, side_slope_z
+            areas[k],
+            bankfull_width_m,
+            areas[np.newaxis],
+            fp_widths[np.newaxis],
+            0,
+            side_slope_z,
         )
         assert np.isclose(h_k, depths[k], rtol=1e-5)
         assert np.isclose(w_k, fp_widths[k], rtol=1e-5)
@@ -2495,7 +2509,12 @@ def test_compute_overbank_depth_and_top_width_10_point_profile() -> None:
     # Shallow overbank flow between 0 and level 0 (e.g. h in (0, 0.1))
     mid_area_0 = areas[0] * np.float32(0.5)
     h_mid_0, w_mid_0 = compute_overbank_depth_and_top_width(
-        mid_area_0, bankfull_width_m, areas, fp_widths, side_slope_z
+        mid_area_0,
+        bankfull_width_m,
+        areas[np.newaxis],
+        fp_widths[np.newaxis],
+        0,
+        side_slope_z,
     )
     assert 0.0 < h_mid_0 < depths[0]
     assert bankfull_width_m < w_mid_0 < fp_widths[0]
@@ -2503,7 +2522,12 @@ def test_compute_overbank_depth_and_top_width_10_point_profile() -> None:
     # Extreme flood beyond 5.0m
     extreme_area = areas[9] + np.float32(100.0)
     h_ext, w_ext = compute_overbank_depth_and_top_width(
-        extreme_area, bankfull_width_m, areas, fp_widths, side_slope_z
+        extreme_area,
+        bankfull_width_m,
+        areas[np.newaxis],
+        fp_widths[np.newaxis],
+        0,
+        side_slope_z,
     )
     assert h_ext > 5.0
     assert w_ext > fp_widths[9]
@@ -2935,7 +2959,8 @@ def test_compute_top_width_from_depth() -> None:
         levee_depth_m=bankfull_depth,
         bankfull_width_m=bankfull_width,
         shape_exponent=shape_exponent,
-        floodplain_widths=fp_widths,
+        floodplain_widths=fp_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
     ) == np.float32(0.0)
     assert compute_top_width_from_depth(
@@ -2944,7 +2969,8 @@ def test_compute_top_width_from_depth() -> None:
         levee_depth_m=bankfull_depth,
         bankfull_width_m=bankfull_width,
         shape_exponent=shape_exponent,
-        floodplain_widths=fp_widths,
+        floodplain_widths=fp_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
     ) == np.float32(0.0)
 
@@ -2955,7 +2981,8 @@ def test_compute_top_width_from_depth() -> None:
         levee_depth_m=bankfull_depth,
         bankfull_width_m=bankfull_width,
         shape_exponent=shape_exponent,
-        floodplain_widths=fp_widths,
+        floodplain_widths=fp_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
     )
     # 20.0 * (0.25 ** 0.5) = 10.0
@@ -2968,7 +2995,8 @@ def test_compute_top_width_from_depth() -> None:
         levee_depth_m=bankfull_depth,
         bankfull_width_m=bankfull_width,
         shape_exponent=shape_exponent,
-        floodplain_widths=fp_widths,
+        floodplain_widths=fp_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
     )
     assert np.isclose(float(w_overbank), 30.0, rtol=1e-5)
@@ -3143,7 +3171,8 @@ def test_compute_cross_section_and_top_width_with_levees() -> None:
         bankfull_depth_m=bankfull_depth_m,
         bankfull_width_m=bankfull_width_m,
         shape_exponent=shape_exponent,
-        floodplain_widths=floodplain_widths,
+        floodplain_widths=floodplain_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
         levee_depth_m=levee_depth_m,
     )
@@ -3174,7 +3203,8 @@ def test_compute_cross_section_and_top_width_with_levees() -> None:
         bankfull_depth_m=bankfull_depth_m,
         bankfull_width_m=bankfull_width_m,
         shape_exponent=shape_exponent,
-        floodplain_widths=floodplain_widths,
+        floodplain_widths=floodplain_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
         levee_depth_m=levee_depth_m,
     )
@@ -3208,7 +3238,8 @@ def test_compute_cross_section_and_top_width_with_levees() -> None:
         bankfull_depth_m=bankfull_depth_m,
         bankfull_width_m=bankfull_width_m,
         shape_exponent=shape_exponent,
-        floodplain_widths=floodplain_widths,
+        floodplain_widths=floodplain_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
         levee_depth_m=levee_depth_m,
     )
@@ -3277,13 +3308,23 @@ def test_compute_overbank_area_from_depth_inverts_profile_lookup() -> None:
     widths: ArrayFloat32 = geom.geom_floodplain_widths[0]
 
     assert compute_overbank_area_from_depth(
-        np.float32(0.0), np.float32(50.0), areas, widths, np.float32(2.0)
+        np.float32(0.0),
+        np.float32(50.0),
+        areas[np.newaxis],
+        widths[np.newaxis],
+        0,
+        np.float32(2.0),
     ) == np.float32(0.0)
     # Exactly at the 1.0 m profile level the area equals the precomputed cumulative area
     assert np.isclose(
         float(
             compute_overbank_area_from_depth(
-                np.float32(1.0), np.float32(50.0), areas, widths, np.float32(2.0)
+                np.float32(1.0),
+                np.float32(50.0),
+                areas[np.newaxis],
+                widths[np.newaxis],
+                0,
+                np.float32(2.0),
             )
         ),
         float(areas[FLOODPLAIN_PROFILE_DEPTHS.index(1.0)]),
@@ -3291,13 +3332,19 @@ def test_compute_overbank_area_from_depth_inverts_profile_lookup() -> None:
     )
     for depth in [0.05, 0.3, 1.7, 3.0, 4.5, 6.0, 9.0, 12.0]:
         area: np.float32 = compute_overbank_area_from_depth(
-            np.float32(depth), np.float32(50.0), areas, widths, np.float32(2.0)
+            np.float32(depth),
+            np.float32(50.0),
+            areas[np.newaxis],
+            widths[np.newaxis],
+            0,
+            np.float32(2.0),
         )
         depth_back, _ = compute_overbank_depth_and_top_width(
             overbank_area=area,
             bankfull_width_m=np.float32(50.0),
-            floodplain_areas=areas,
-            floodplain_widths=widths,
+            floodplain_areas=areas[np.newaxis],
+            floodplain_widths=widths[np.newaxis],
+            row=0,
             floodplain_side_slope_m_per_m=np.float32(2.0),
         )
         assert np.isclose(float(depth_back), depth, rtol=1e-4)
@@ -3343,8 +3390,9 @@ def test_levee_overtopping_fills_protected_floodplain_from_natural_ground() -> N
         compute_overbank_area_from_depth(
             np.float32(levee_depth_m - bankfull_depth_m),
             np.float32(50.0),
-            leveed.geom_floodplain_areas[0],
-            leveed.geom_floodplain_widths[0],
+            leveed.geom_floodplain_areas,
+            leveed.geom_floodplain_widths,
+            0,
             np.float32(2.0),
         )
     )
@@ -3527,8 +3575,9 @@ def test_floodplain_flow_section() -> None:
             bankfull_depth_m=np.float32(2.0),
             levee_depth_m=np.float32(levee_depth_m),
             bankfull_width_m=bankfull_width,
-            floodplain_areas=areas,
-            floodplain_widths=widths,
+            floodplain_areas=areas[np.newaxis],
+            floodplain_widths=widths[np.newaxis],
+            row=0,
             side_slope_z=np.float32(0.0),
         )
         return float(area), float(perimeter)
@@ -4113,7 +4162,12 @@ def test_dead_storage_adds_to_volume_not_to_flow() -> None:
     def storage(depth: float) -> float:
         return float(
             compute_overbank_area_from_depth(
-                np.float32(depth), np.float32(50.0), areas, widths_g, z
+                np.float32(depth),
+                np.float32(50.0),
+                areas[np.newaxis],
+                widths_g[np.newaxis],
+                0,
+                z,
             )
         )
 
@@ -4122,8 +4176,9 @@ def test_dead_storage_adds_to_volume_not_to_flow() -> None:
             compute_overbank_area_from_depth(
                 np.float32(depth),
                 np.float32(50.0),
-                plain.geom_floodplain_areas[0],
-                widths_g,
+                plain.geom_floodplain_areas[0][np.newaxis],
+                widths_g[np.newaxis],
+                0,
                 z,
             )
         )
@@ -4139,10 +4194,15 @@ def test_dead_storage_adds_to_volume_not_to_flow() -> None:
     # volume <-> stage round trip, also across the step
     for depth in (0.05, 0.3, 1.1, 1.25, 1.45, 2.0, 6.0, 12.0):
         area = compute_overbank_area_from_depth(
-            np.float32(depth), np.float32(50.0), areas, widths_g, z
+            np.float32(depth),
+            np.float32(50.0),
+            areas[np.newaxis],
+            widths_g[np.newaxis],
+            0,
+            z,
         )
         depth_back, top_width = compute_overbank_depth_and_top_width(
-            area, np.float32(50.0), areas, widths_g, z
+            area, np.float32(50.0), areas[np.newaxis], widths_g[np.newaxis], 0, z
         )
         assert float(depth_back) == pytest.approx(depth, rel=1e-4)
         # the top width follows the width profile
@@ -4153,7 +4213,8 @@ def test_dead_storage_adds_to_volume_not_to_flow() -> None:
                     np.float32(4.0),
                     np.float32(50.0),
                     np.float32(0.5),
-                    widths_g,
+                    widths_g[np.newaxis],
+                    0,
                     z,
                     np.float32(4.0),
                 )
@@ -4187,8 +4248,9 @@ def test_dead_storage_adds_to_volume_not_to_flow() -> None:
             bankfull_depth_m=np.float32(4.0),
             levee_depth_m=np.float32(4.0),
             bankfull_width_m=np.float32(50.0),
-            floodplain_areas=g.geom_floodplain_flow_areas[0],
-            floodplain_widths=g.geom_floodplain_widths[0],
+            floodplain_areas=g.geom_floodplain_flow_areas,
+            floodplain_widths=g.geom_floodplain_widths,
+            row=0,
             side_slope_z=z,
         )
         return float(area), float(perimeter)

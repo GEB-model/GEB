@@ -53,7 +53,11 @@ from .geometry import (
     compute_top_width_from_depth,
     compute_top_width_from_overbank_depth,
 )
-from .solver import evaluate_discharge_pow_0_6, solve_inertial_momentum
+from .solver import (
+    as_unsigned_index,
+    evaluate_discharge_pow_0_6,
+    solve_inertial_momentum,
+)
 from .topology import (
     BOUNDARY_INTERNAL,
     BOUNDARY_LAKE,
@@ -258,15 +262,16 @@ def _compute_reach_stage_and_cfl_depth(
     Returns:
         A tuple of (water_stage_m, h_volume_m) in meters.
     """
-    bankfull_volume_m3: np.float32 = geom_inbank[reach_idx, GEOM_IN_BANKFULL_VOLUME]
-    bankfull_depth_m: np.float32 = geom_inbank[reach_idx, GEOM_IN_BANKFULL_DEPTH]
-    levee_depth_m: np.float32 = geom_inbank[reach_idx, GEOM_IN_LEVEE_DEPTH]
+    r = as_unsigned_index(reach_idx)
+    bankfull_volume_m3: np.float32 = geom_inbank[r, GEOM_IN_BANKFULL_VOLUME]
+    bankfull_depth_m: np.float32 = geom_inbank[r, GEOM_IN_BANKFULL_DEPTH]
+    levee_depth_m: np.float32 = geom_inbank[r, GEOM_IN_LEVEE_DEPTH]
     inv_shape_exp_plus_one: np.float32 = geom_inbank[
-        reach_idx, GEOM_IN_INVERSE_SHAPE_EXPONENT_PLUS_ONE
+        r, GEOM_IN_INVERSE_SHAPE_EXPONENT_PLUS_ONE
     ]
-    bed_elevation: np.float32 = geom_inbank[reach_idx, GEOM_IN_BED_ELEVATION]
-    inv_reach_len: np.float32 = geom_inbank[reach_idx, GEOM_IN_INVERSE_LENGTH]
-    bf_width: np.float32 = geom_inbank[reach_idx, GEOM_IN_RIVER_WIDTH]
+    bed_elevation: np.float32 = geom_inbank[r, GEOM_IN_BED_ELEVATION]
+    inv_reach_len: np.float32 = geom_inbank[r, GEOM_IN_INVERSE_LENGTH]
+    bf_width: np.float32 = geom_inbank[r, GEOM_IN_RIVER_WIDTH]
 
     delta_h_levee: np.float32 = levee_depth_m - bankfull_depth_m
     levee_volume_m3: np.float32 = bankfull_volume_m3 + (delta_h_levee * bf_width) / max(
@@ -277,9 +282,7 @@ def _compute_reach_stage_and_cfl_depth(
         if volume_m3 <= np.float32(0.0):
             return bed_elevation, np.float32(0.0)
 
-        stage_vol_coeff: np.float32 = geom_inbank[
-            reach_idx, GEOM_IN_STAGE_VOLUME_COEFFICIENT
-        ]
+        stage_vol_coeff: np.float32 = geom_inbank[r, GEOM_IN_STAGE_VOLUME_COEFFICIENT]
         if stage_vol_coeff == np.float32(0.0) and bankfull_volume_m3 > np.float32(0.0):
             stage_vol_coeff = bankfull_depth_m / (
                 bankfull_volume_m3**inv_shape_exp_plus_one
@@ -306,14 +309,15 @@ def _compute_reach_stage_and_cfl_depth(
         # natural ground (bankfull level): it first fills up to crest level while the stage
         # stays at the crest, after which river and floodplain rise together.
         fp_slope_m_per_m: np.float32 = geom_inbank[
-            reach_idx, GEOM_IN_FLOODPLAIN_SIDE_SLOPE_M_PER_M
+            r, GEOM_IN_FLOODPLAIN_SIDE_SLOPE_M_PER_M
         ]
         overbank_area: np.float32 = (volume_m3 - bankfull_volume_m3) * inv_reach_len
         crest_fill_area: np.float32 = compute_overbank_area_from_depth(
             overbank_depth_m=delta_h_levee,
             bankfull_width_m=bf_width,
-            floodplain_areas=geom_floodplain_areas[reach_idx],
-            floodplain_widths=geom_floodplain_widths[reach_idx],
+            floodplain_areas=geom_floodplain_areas,
+            floodplain_widths=geom_floodplain_widths,
+            row=r,
             side_slope_z=fp_slope_m_per_m,
         )
         if overbank_area <= crest_fill_area:
@@ -321,15 +325,17 @@ def _compute_reach_stage_and_cfl_depth(
             top_width: np.float32 = compute_top_width_from_overbank_depth(
                 overbank_depth_m=delta_h_levee,
                 bankfull_width_m=bf_width,
-                floodplain_widths=geom_floodplain_widths[reach_idx],
+                floodplain_widths=geom_floodplain_widths,
+                row=r,
                 side_slope_z=fp_slope_m_per_m,
             )
         else:
             floodplain_depth, top_width = compute_overbank_depth_and_top_width(
                 overbank_area=overbank_area,
                 bankfull_width_m=bf_width,
-                floodplain_areas=geom_floodplain_areas[reach_idx],
-                floodplain_widths=geom_floodplain_widths[reach_idx],
+                floodplain_areas=geom_floodplain_areas,
+                floodplain_widths=geom_floodplain_widths,
+                row=r,
                 floodplain_side_slope_m_per_m=fp_slope_m_per_m,
             )
             stage = bed_elevation + bankfull_depth_m + floodplain_depth
@@ -458,7 +464,8 @@ def _compute_reach_cfl_depths(
             top_width_flow: np.float32 = compute_top_width_from_overbank_depth(
                 overbank_depth_m=raw_depth_from_flow - bankfull_depth_m,
                 bankfull_width_m=bf_width,
-                floodplain_widths=geom_floodplain_widths[reach_idx],
+                floodplain_widths=geom_floodplain_widths,
+                row=reach_idx,
                 side_slope_z=fp_slope_m_per_m,
             )
             width_ratio: np.float32 = bf_width / max(top_width_flow, bf_width)
@@ -495,27 +502,29 @@ def _evaluate_reach_cfl_dt_from_depth(
     Returns:
         Maximum CFL-stable timestep duration for this reach (seconds).
     """
+    r = as_unsigned_index(reach_idx)
     if h_vol <= np.float32(0.0) and total_flow_rate <= np.float32(0.0):
         return dt_f32
 
     h_flow: np.float32 = np.float32(0.0)
     if total_flow_rate > np.float32(0.0):
         raw_depth_from_flow: np.float32 = geom_cfl[
-            reach_idx, GEOM_CFL_MANNING_COEFFICIENT
+            r, GEOM_CFL_MANNING_COEFFICIENT
         ] * evaluate_discharge_pow_0_6(total_flow_rate)
-        bankfull_depth_m: np.float32 = geom_inbank[reach_idx, GEOM_IN_BANKFULL_DEPTH]
-        levee_depth_m: np.float32 = geom_inbank[reach_idx, GEOM_IN_LEVEE_DEPTH]
+        bankfull_depth_m: np.float32 = geom_inbank[r, GEOM_IN_BANKFULL_DEPTH]
+        levee_depth_m: np.float32 = geom_inbank[r, GEOM_IN_LEVEE_DEPTH]
         if raw_depth_from_flow > levee_depth_m and levee_depth_m > np.float32(0.0):
             extra_depth: np.float32 = raw_depth_from_flow - levee_depth_m
-            bf_width: np.float32 = geom_inbank[reach_idx, GEOM_IN_RIVER_WIDTH]
+            bf_width: np.float32 = geom_inbank[r, GEOM_IN_RIVER_WIDTH]
             fp_slope_m_per_m: np.float32 = geom_inbank[
-                reach_idx, GEOM_IN_FLOODPLAIN_SIDE_SLOPE_M_PER_M
+                r, GEOM_IN_FLOODPLAIN_SIDE_SLOPE_M_PER_M
             ]
             # Floodplain behind the levees lies at natural ground (bankfull level)
             top_width_flow: np.float32 = compute_top_width_from_overbank_depth(
                 overbank_depth_m=raw_depth_from_flow - bankfull_depth_m,
                 bankfull_width_m=bf_width,
-                floodplain_widths=geom_floodplain_widths[reach_idx],
+                floodplain_widths=geom_floodplain_widths,
+                row=r,
                 side_slope_z=fp_slope_m_per_m,
             )
             width_ratio: np.float32 = bf_width / max(top_width_flow, bf_width)
@@ -530,7 +539,7 @@ def _evaluate_reach_cfl_dt_from_depth(
     # Algebraic simplification: (C_cfl * sqrt(g)) / sqrt(g * h_gov) = C_cfl / sqrt(h_gov).
     # Minimum celerity clamp of 1e-3 m/s corresponds to sqrt(h_gov) >= 1e-3 / sqrt(g) = 3.193394e-4 m^(1/2).
     sqrt_h: np.float32 = max(np.sqrt(h_gov), np.float32(3.193394e-4))
-    dt_cfl: np.float32 = geom_cfl[reach_idx, GEOM_CFL_CONSTANT] / sqrt_h
+    dt_cfl: np.float32 = geom_cfl[r, GEOM_CFL_CONSTANT] / sqrt_h
     return min(dt_cfl, dt_f32)
 
 
@@ -986,22 +995,19 @@ def _solve_reach_momentum(
     Returns:
         Discharge at the end of the substep (m³/s).
     """
-    boundary_type: int = ds_boundary_type[reach_idx]
-    water_stage_node: np.float32 = stage_buf[reach_idx]
-    inv_interface_len: np.float32 = geom_inbank[
-        reach_idx, GEOM_IN_INVERSE_INTERFACE_LENGTH
-    ]
+    r = as_unsigned_index(reach_idx)
+    boundary_type: int = ds_boundary_type[r]
+    water_stage_node: np.float32 = stage_buf[r]
+    inv_interface_len: np.float32 = geom_inbank[r, GEOM_IN_INVERSE_INTERFACE_LENGTH]
 
     effective_depth: np.float32 = np.float32(0.0)
     water_slope: np.float32 = np.float32(0.0)
 
     if boundary_type == BOUNDARY_INTERNAL or boundary_type == BOUNDARY_LAKE:
         # Internal reach or lake boundary
-        ds_idx: int = ds_stage_idx[reach_idx]
+        ds_idx = as_unsigned_index(ds_stage_idx[r])
         water_stage_ds: np.float32 = stage_buf[ds_idx]
-        max_bed: np.float32 = geom_inbank[
-            reach_idx, GEOM_IN_INTERFACE_BED_ELEVATION_MAX
-        ]
+        max_bed: np.float32 = geom_inbank[r, GEOM_IN_INTERFACE_BED_ELEVATION_MAX]
         max_stage: np.float32 = max(water_stage_node, water_stage_ds)
         effective_depth = max(max_stage - max_bed, np.float32(0.0))
         water_slope = (water_stage_ds - water_stage_node) * inv_interface_len
@@ -1009,17 +1015,16 @@ def _solve_reach_momentum(
         # Open boundary reaches (no downstream water level available):
         #   - BOUNDARY_PIT: inland outlet / domain edge (pit)
         #   - BOUNDARY_OCEAN: coastal outlet to the sea (ocean pit)
-        bed_elev_node: np.float32 = geom_inbank[reach_idx, GEOM_IN_BED_ELEVATION]
+        bed_elev_node: np.float32 = geom_inbank[r, GEOM_IN_BED_ELEVATION]
         effective_depth = max(water_stage_node - bed_elev_node, np.float32(0.0))
 
         # (a) Incoming surface slope from upstream reaches
         max_upstream_slope: np.float32 = np.float32(0.0)
-        upstream_reach_k: int = inertial_up_reach_idx[reach_idx]
+        upstream_reach_k: int = inertial_up_reach_idx[r]
         if upstream_reach_k >= 0:
-            upstream_stage: np.float32 = stage_buf[upstream_reach_k]
-            inv_up_dx: np.float32 = geom_inbank[
-                upstream_reach_k, GEOM_IN_INVERSE_INTERFACE_LENGTH
-            ]
+            up_k = as_unsigned_index(upstream_reach_k)
+            upstream_stage: np.float32 = stage_buf[up_k]
+            inv_up_dx: np.float32 = geom_inbank[up_k, GEOM_IN_INVERSE_INTERFACE_LENGTH]
             s_up: np.float32 = (upstream_stage - water_stage_node) * inv_up_dx
             if s_up > np.float32(0.0):
                 max_upstream_slope = s_up
@@ -1027,7 +1032,7 @@ def _solve_reach_momentum(
             for up_i in range(
                 -upstream_reach_k - 2, inertial_up_offsets[reach_idx + 1]
             ):
-                u_k: int = inertial_up_indices[up_i]
+                u_k = as_unsigned_index(inertial_up_indices[up_i])
                 upstream_stage = stage_buf[u_k]
                 inv_up_dx = geom_inbank[u_k, GEOM_IN_INVERSE_INTERFACE_LENGTH]
                 s_up = (upstream_stage - water_stage_node) * inv_up_dx
@@ -1048,7 +1053,7 @@ def _solve_reach_momentum(
         # outlet bed slope, or the incoming water-surface slope when that is
         # steeper. A free drawdown (h / dx) is not used, as it forces
         # near-critical flow and drains the outlet reach too fast.
-        base_slope: np.float32 = pit_slope_inertial[reach_idx]
+        base_slope: np.float32 = pit_slope_inertial[r]
         outflow_slope: np.float32 = max(max_upstream_slope, base_slope)
         if boundary_type == BOUNDARY_OCEAN:
             # (c) Ocean outlet: drop to sea level
@@ -1064,7 +1069,7 @@ def _solve_reach_momentum(
         reach_idx=reach_idx,
         effective_depth=effective_depth,
         water_slope=water_slope,
-        curr_discharge=substep_discharge_m3_s[reach_idx],
+        curr_discharge=substep_discharge_m3_s[r],
         min_wet_depth_m=min_wet_depth_m,
         geom_inbank=geom_inbank,
         geom_floodplain_areas=geom_floodplain_flow_areas,
@@ -1104,22 +1109,20 @@ def _reach_room_for_stage_rise_m3(
     Returns:
         Volume (m³).
     """
-    bankfull_depth: np.float32 = geom_inbank[reach_idx, GEOM_IN_BANKFULL_DEPTH]
-    levee_depth: np.float32 = geom_inbank[reach_idx, GEOM_IN_LEVEE_DEPTH]
-    bf_width: np.float32 = geom_inbank[reach_idx, GEOM_IN_RIVER_WIDTH]
-    side_slope: np.float32 = geom_inbank[
-        reach_idx, GEOM_IN_FLOODPLAIN_SIDE_SLOPE_M_PER_M
-    ]
-    reach_length: np.float32 = (
-        np.float32(1.0) / geom_inbank[reach_idx, GEOM_IN_INVERSE_LENGTH]
-    )
+    r = as_unsigned_index(reach_idx)
+    bankfull_depth: np.float32 = geom_inbank[r, GEOM_IN_BANKFULL_DEPTH]
+    levee_depth: np.float32 = geom_inbank[r, GEOM_IN_LEVEE_DEPTH]
+    bf_width: np.float32 = geom_inbank[r, GEOM_IN_RIVER_WIDTH]
+    side_slope: np.float32 = geom_inbank[r, GEOM_IN_FLOODPLAIN_SIDE_SLOPE_M_PER_M]
+    reach_length: np.float32 = np.float32(1.0) / geom_inbank[r, GEOM_IN_INVERSE_LENGTH]
     top_width: np.float32 = max(
         compute_top_width_from_depth(
             water_depth_m=depth_m,
             bankfull_depth_m=bankfull_depth,
             bankfull_width_m=bf_width,
-            shape_exponent=geom_inbank[reach_idx, GEOM_IN_SHAPE_EXPONENT],
-            floodplain_widths=geom_floodplain_widths[reach_idx],
+            shape_exponent=geom_inbank[r, GEOM_IN_SHAPE_EXPONENT],
+            floodplain_widths=geom_floodplain_widths,
+            row=r,
             side_slope_z=side_slope,
             levee_depth_m=levee_depth,
         ),
@@ -1131,15 +1134,17 @@ def _reach_room_for_stage_rise_m3(
             compute_overbank_area_from_depth(
                 overbank_depth_m=depth_m + delta_z_m - bankfull_depth,
                 bankfull_width_m=bf_width,
-                floodplain_areas=geom_floodplain_areas[reach_idx],
-                floodplain_widths=geom_floodplain_widths[reach_idx],
+                floodplain_areas=geom_floodplain_areas,
+                floodplain_widths=geom_floodplain_widths,
+                row=r,
                 side_slope_z=side_slope,
             )
             - compute_overbank_area_from_depth(
                 overbank_depth_m=depth_m - bankfull_depth,
                 bankfull_width_m=bf_width,
-                floodplain_areas=geom_floodplain_areas[reach_idx],
-                floodplain_widths=geom_floodplain_widths[reach_idx],
+                floodplain_areas=geom_floodplain_areas,
+                floodplain_widths=geom_floodplain_widths,
+                row=r,
                 side_slope_z=side_slope,
             )
         )
@@ -1193,10 +1198,11 @@ def _confluence_inflow_scale(
     Returns:
         Scale of the forward inflows, or -1 when they are not limited.
     """
-    upstream_reach_k: int = inertial_up_reach_idx[reach_idx]
+    r = as_unsigned_index(reach_idx)
+    upstream_reach_k: int = inertial_up_reach_idx[r]
     has_multiple_inertial: bool = upstream_reach_k < -1
     has_inertial_and_kinematic: bool = upstream_reach_k >= 0 and kinematic_inflow_rate[
-        reach_idx
+        r
     ] > np.float32(0.0)
     if not (has_multiple_inertial or has_inertial_and_kinematic):
         return np.float32(-1.0)
@@ -1205,7 +1211,7 @@ def _confluence_inflow_scale(
     max_up_stage: np.float32 = np.float32(-1e9)
     if has_multiple_inertial:
         for up_i in range(-upstream_reach_k - 2, inertial_up_offsets[reach_idx + 1]):
-            u_k: int = inertial_up_indices[up_i]
+            u_k = as_unsigned_index(inertial_up_indices[up_i])
             q_up: np.float32 = substep_discharge_m3_s[u_k]
             if q_up > np.float32(0.0):
                 tot_inertial_inflow += q_up
@@ -1213,16 +1219,18 @@ def _confluence_inflow_scale(
                 if u_stage > max_up_stage:
                     max_up_stage = u_stage
     else:
-        q_up_single: np.float32 = substep_discharge_m3_s[upstream_reach_k]
+        # a single inertial upstream reach (has_inertial_and_kinematic)
+        up_k = as_unsigned_index(upstream_reach_k)
+        q_up_single: np.float32 = substep_discharge_m3_s[up_k]
         if q_up_single > np.float32(0.0):
             tot_inertial_inflow = q_up_single
-            max_up_stage = stage_buf[upstream_reach_k]
+            max_up_stage = stage_buf[up_k]
 
     if tot_inertial_inflow <= np.float32(0.0):
         return np.float32(-1.0)
 
-    stage_c: np.float32 = stage_buf[reach_idx]
-    bed_c: np.float32 = geom_inbank[reach_idx, GEOM_IN_BED_ELEVATION]
+    stage_c: np.float32 = stage_buf[r]
+    bed_c: np.float32 = geom_inbank[r, GEOM_IN_BED_ELEVATION]
     depth_c: np.float32 = max(stage_c - bed_c, np.float32(0.0))
 
     # Water cannot flow into the confluence reach to raise its stage above the
@@ -1242,7 +1250,7 @@ def _confluence_inflow_scale(
         if own_outflow_m3_s > np.float32(0.0)
         else np.float32(0.0)
     )
-    kin_inflow_vol: np.float32 = kinematic_inflow_rate[reach_idx] * dt_substep_f32
+    kin_inflow_vol: np.float32 = kinematic_inflow_rate[r] * dt_substep_f32
     v_in_avail: np.float32 = max(
         delta_v_cap + outflow_vol_c - kin_inflow_vol, np.float32(0.0)
     )
@@ -1294,6 +1302,7 @@ def _limited_confluence_inflow_scale(
     Returns:
         Scale of the forward inflows, or -1 when they are not limited.
     """
+    r = as_unsigned_index(reach_idx)
     # Walk down while the outflow is positive (only a positive outflow is scaled).
     chain_length: int = 0
     current_k: int = reach_idx
@@ -1325,7 +1334,7 @@ def _limited_confluence_inflow_scale(
             geom_floodplain_widths,
             dt_substep_f32,
         )
-    own_outflow = substep_discharge_m3_s[reach_idx]
+    own_outflow = substep_discharge_m3_s[r]
     if scale >= np.float32(0.0) and own_outflow > np.float32(0.0):
         own_outflow = own_outflow * scale
     return _confluence_inflow_scale(
@@ -1363,12 +1372,13 @@ def _apply_confluence_inflow_scale(
         inertial_up_offsets: CSR offsets of the upstream reaches.
         inertial_up_indices: CSR upstream reach indices.
     """
+    r = as_unsigned_index(reach_idx)
     if scale < np.float32(0.0):
         return
-    upstream_reach_k: int = inertial_up_reach_idx[reach_idx]
+    upstream_reach_k: int = inertial_up_reach_idx[r]
     if upstream_reach_k < -1:
         for up_i in range(-upstream_reach_k - 2, inertial_up_offsets[reach_idx + 1]):
-            u_k: int = inertial_up_indices[up_i]
+            u_k = as_unsigned_index(inertial_up_indices[up_i])
             q_cand: np.float32 = substep_discharge_m3_s[u_k]
             if q_cand > np.float32(0.0):
                 substep_discharge_m3_s[u_k] = q_cand * scale
@@ -1423,10 +1433,9 @@ def _route_retention_link(
         inv_dt_substep: Reciprocal of substep duration (1/s).
         dt_substep: Duration of the substep (seconds).
     """
-    discharge_positive: np.float32 = max(
-        substep_discharge_m3_s[reach_idx], np.float32(0.0)
-    )
-    sideflow_sub: np.float32 = sideflow_m3_inertial[reach_idx] * substep_fraction_f32
+    r = as_unsigned_index(reach_idx)
+    discharge_positive: np.float32 = max(substep_discharge_m3_s[r], np.float32(0.0))
+    sideflow_sub: np.float32 = sideflow_m3_inertial[r] * substep_fraction_f32
     avail_flow_rate: np.float32 = (sideflow_sub * inv_dt_substep) + discharge_positive
     inflow_limit: float = retention_inflow_limit_sub_buf[retention_id]
     max_outflow_limit: float = retention_max_outflow_limit_sub_buf[retention_id]
@@ -1434,10 +1443,10 @@ def _route_retention_link(
     # in this substep, limited by the stored volume it is drawn from.
     river_volume_substep: np.float32 = min(
         avail_flow_rate * dt_substep,
-        np.float32(max(river_storage_m3_inertial[reach_idx], 0.0)),
+        np.float32(max(river_storage_m3_inertial[r], 0.0)),
     )
     previous_discharge: np.float32 = max(
-        previous_discharge_m3_s_inertial[reach_idx], np.float32(0.0)
+        previous_discharge_m3_s_inertial[r], np.float32(0.0)
     )
     is_rising_limb: bool = bool(avail_flow_rate > previous_discharge)
 
@@ -1471,10 +1480,10 @@ def _route_retention_link(
     outflow_vol: np.float32 = discharge_positive * dt_substep
     diverted_from_outflow: np.float32 = min(diverted_vol, outflow_vol)
     if diverted_from_outflow > np.float32(0.0):
-        substep_discharge_m3_s[reach_idx] = (
+        substep_discharge_m3_s[r] = (
             discharge_positive - diverted_from_outflow * inv_dt_substep
         )
-    river_storage_m3_inertial[reach_idx] += float(released_vol - diverted_vol)
+    river_storage_m3_inertial[r] += float(released_vol - diverted_vol)
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
@@ -1535,25 +1544,26 @@ def _update_reach_continuity_and_cfl(
     Returns:
         Stable CFL timestep of the reach (seconds).
     """
-    upstream_reach_idx: int = inertial_up_reach_idx[reach_idx]
+    r = as_unsigned_index(reach_idx)
+    upstream_reach_idx: int = inertial_up_reach_idx[r]
     incoming_upstream_inertial: np.float32 = np.float32(0.0)
     rev_outflow_upstream: np.float32 = np.float32(0.0)
 
     if upstream_reach_idx >= 0:
-        q_up: np.float32 = substep_discharge_m3_s[upstream_reach_idx]
+        q_up: np.float32 = substep_discharge_m3_s[as_unsigned_index(upstream_reach_idx)]
         if q_up >= np.float32(0.0):
             incoming_upstream_inertial += q_up
         else:
             rev_outflow_upstream += -q_up
     elif upstream_reach_idx < -1:
         for idx in range(-upstream_reach_idx - 2, inertial_up_offsets[reach_idx + 1]):
-            q_up = substep_discharge_m3_s[inertial_up_indices[idx]]
+            q_up = substep_discharge_m3_s[as_unsigned_index(inertial_up_indices[idx])]
             if q_up >= np.float32(0.0):
                 incoming_upstream_inertial += q_up
             else:
                 rev_outflow_upstream += -q_up
 
-    outflow_rate: np.float32 = substep_discharge_m3_s[reach_idx]
+    outflow_rate: np.float32 = substep_discharge_m3_s[r]
     if outflow_rate >= np.float32(0.0):
         outflow_downstream: np.float32 = outflow_rate
         incoming_downstream_rev: np.float32 = np.float32(0.0)
@@ -1561,10 +1571,10 @@ def _update_reach_continuity_and_cfl(
         outflow_downstream = np.float32(0.0)
         incoming_downstream_rev = -outflow_rate
 
-    incoming_kinematic: np.float32 = kinematic_inflow_rate[reach_idx]
-    wb_inflow_rate: np.float32 = wb_release_volume_substep[reach_idx] * inv_dt_substep
+    incoming_kinematic: np.float32 = kinematic_inflow_rate[r]
+    wb_inflow_rate: np.float32 = wb_release_volume_substep[r] * inv_dt_substep
 
-    sideflow_rate: np.float32 = sideflow_m3_inertial[reach_idx] * inv_dt_macro
+    sideflow_rate: np.float32 = sideflow_m3_inertial[r] * inv_dt_macro
     if sideflow_rate >= np.float32(0.0):
         sideflow_in: np.float32 = sideflow_rate
         sideflow_out: np.float32 = np.float32(0.0)
@@ -1577,9 +1587,9 @@ def _update_reach_continuity_and_cfl(
     )
     net_flow_volume: np.float32 = (
         inflow_rate - outflow_rate
-    ) * dt_substep + wb_release_volume_substep[reach_idx]
+    ) * dt_substep + wb_release_volume_substep[r]
     sideflow_volume: np.float32 = sideflow_rate * dt_substep
-    current_storage: float = river_storage_m3_inertial[reach_idx]
+    current_storage: float = river_storage_m3_inertial[r]
 
     if sideflow_volume < np.float32(0.0):
         abstraction_demand: np.float32 = -sideflow_volume
@@ -1587,7 +1597,7 @@ def _update_reach_continuity_and_cfl(
             np.float32(current_storage) + net_flow_volume, np.float32(0.0)
         )
         if abstraction_demand > available_for_abstraction:
-            over_abstraction_m3_inertial[reach_idx] += (
+            over_abstraction_m3_inertial[r] += (
                 abstraction_demand - available_for_abstraction
             )
             sideflow_volume = -available_for_abstraction
@@ -1597,21 +1607,21 @@ def _update_reach_continuity_and_cfl(
     )
 
     evaporation_volume: np.float32 = (
-        evaporation_m3_inertial[reach_idx] * inv_dt_macro
+        evaporation_m3_inertial[r] * inv_dt_macro
     ) * dt_substep
     actual_evaporation: np.float32 = min(evaporation_volume, np.float32(new_storage))
-    actual_evaporation_m3_inertial[reach_idx] += actual_evaporation
+    actual_evaporation_m3_inertial[r] += actual_evaporation
     new_storage = max(new_storage - float(actual_evaporation), 0.0)
 
     trans_loss_volume: np.float32 = (
-        transmission_loss_m3_inertial[reach_idx] * inv_dt_macro
+        transmission_loss_m3_inertial[r] * inv_dt_macro
     ) * dt_substep
     actual_trans_loss: np.float32 = min(trans_loss_volume, np.float32(new_storage))
-    actual_transmission_loss_m3_inertial[reach_idx] += actual_trans_loss
+    actual_transmission_loss_m3_inertial[r] += actual_trans_loss
     new_storage = max(new_storage - float(actual_trans_loss), 0.0)
 
-    river_storage_m3_inertial[reach_idx] = new_storage
-    discharge_vol_sum_inertial[reach_idx] += outflow_rate * dt_substep
+    river_storage_m3_inertial[r] = new_storage
+    discharge_vol_sum_inertial[r] += outflow_rate * dt_substep
 
     reach_volume: np.float32 = np.float32(new_storage)
     stage, h_vol = _compute_reach_stage_and_cfl_depth(
@@ -1621,7 +1631,7 @@ def _update_reach_continuity_and_cfl(
         geom_floodplain_areas,
         geom_floodplain_widths,
     )
-    stage_buf[reach_idx] = stage
+    stage_buf[r] = stage
 
     total_incoming_rate: np.float32 = (
         incoming_kinematic

@@ -30,6 +30,7 @@ from geb.hydrology.routing.geometry import (
 from geb.numba_config import NUMBA_CACHE
 
 __all__ = [
+    "as_unsigned_index",
     "evaluate_discharge_pow_0_6",
     "evaluate_hydraulic_radius_pow_4_3",
     "solve_inertial_momentum",
@@ -54,6 +55,24 @@ _U_Q_MAX: np.float32 = np.float32(100_000.0**0.25)
 _INV_DU_Q: np.float32 = np.float32((Q_LUT_SIZE - 1) / _U_Q_MAX)
 _U_GRID_Q: ArrayFloat32 = np.linspace(0.0, _U_Q_MAX, Q_LUT_SIZE, dtype=np.float32)
 Q_POW_0_6_TABLE: ArrayFloat32 = (_U_GRID_Q ** np.float32(2.4)).astype(np.float32)
+
+
+@njit(inline="always", cache=NUMBA_CACHE)
+def as_unsigned_index(index: int) -> np.uintp:
+    """Returns an index that is known to be zero or positive as an unsigned integer.
+
+    numba adds code for negative (wraparound) indexing to every subscript with a signed
+    integer; with an unsigned index it leaves it out. In the hot routing loops that saves
+    a few percent of the substep loop. Use it only for subscripts: arithmetic that mixes
+    unsigned and signed integers gives float64 in numba.
+
+    Args:
+        index: Array index (>= 0).
+
+    Returns:
+        The same index as an unsigned integer.
+    """
+    return np.uintp(index)
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
@@ -154,20 +173,19 @@ def solve_inertial_momentum(
     Returns:
         Discharge Q^{t+dt} at end of substep (m³/s).
     """
+    r = as_unsigned_index(reach_idx)
     if effective_depth < min_wet_depth_m:
         return np.float32(0.0)
 
-    bankfull_depth_m: np.float32 = geom_inbank[reach_idx, GEOM_IN_BANKFULL_DEPTH]
-    levee_depth_m: np.float32 = geom_inbank[reach_idx, GEOM_IN_LEVEE_DEPTH]
+    bankfull_depth_m: np.float32 = geom_inbank[r, GEOM_IN_BANKFULL_DEPTH]
+    levee_depth_m: np.float32 = geom_inbank[r, GEOM_IN_LEVEE_DEPTH]
     inv_shape_exponent_plus_one: np.float32 = geom_inbank[
-        reach_idx, GEOM_IN_INVERSE_SHAPE_EXPONENT_PLUS_ONE
+        r, GEOM_IN_INVERSE_SHAPE_EXPONENT_PLUS_ONE
     ]
-    shape_exponent: np.float32 = geom_inbank[reach_idx, GEOM_IN_SHAPE_EXPONENT]
-    bankfull_area: np.float32 = geom_inbank[reach_idx, GEOM_IN_BANKFULL_AREA]
-    bankfull_width_m: np.float32 = geom_inbank[reach_idx, GEOM_IN_RIVER_WIDTH]
-    bankfull_perimeter_m: np.float32 = geom_inbank[
-        reach_idx, GEOM_IN_BANKFULL_PERIMETER
-    ]
+    shape_exponent: np.float32 = geom_inbank[r, GEOM_IN_SHAPE_EXPONENT]
+    bankfull_area: np.float32 = geom_inbank[r, GEOM_IN_BANKFULL_AREA]
+    bankfull_width_m: np.float32 = geom_inbank[r, GEOM_IN_RIVER_WIDTH]
+    bankfull_perimeter_m: np.float32 = geom_inbank[r, GEOM_IN_BANKFULL_PERIMETER]
 
     (
         cross_sectional_area,
@@ -182,7 +200,7 @@ def solve_inertial_momentum(
         bankfull_area_m2=bankfull_area,
         bankfull_perimeter_m=bankfull_perimeter_m,
         width_over_sqrt_bankfull_depth=geom_inbank[
-            reach_idx, GEOM_IN_WIDTH_OVER_SQRT_BANKFULL_DEPTH
+            r, GEOM_IN_WIDTH_OVER_SQRT_BANKFULL_DEPTH
         ],
         levee_depth_m=levee_depth_m,
     )
@@ -209,9 +227,10 @@ def solve_inertial_momentum(
         bankfull_depth_m=bankfull_depth_m,
         levee_depth_m=levee_depth_m,
         bankfull_width_m=bankfull_width_m,
-        floodplain_areas=geom_floodplain_areas[reach_idx],
-        floodplain_widths=geom_floodplain_widths[reach_idx],
-        side_slope_z=geom_inbank[reach_idx, GEOM_IN_FLOODPLAIN_SIDE_SLOPE_M_PER_M],
+        floodplain_areas=geom_floodplain_areas,
+        floodplain_widths=geom_floodplain_widths,
+        row=r,
+        side_slope_z=geom_inbank[r, GEOM_IN_FLOODPLAIN_SIDE_SLOPE_M_PER_M],
     )
     if floodplain_area > np.float32(0.0):
         floodplain_radius: np.float32 = floodplain_area / floodplain_perimeter
@@ -219,7 +238,7 @@ def solve_inertial_momentum(
         conveyance: np.float32 = cross_sectional_area * np.sqrt(
             rh_pow_4_3
         ) + geom_inbank[
-            reach_idx, GEOM_IN_FLOODPLAIN_ROUGHNESS_RATIO
+            r, GEOM_IN_FLOODPLAIN_ROUGHNESS_RATIO
         ] * floodplain_area * np.sqrt(
             evaluate_hydraulic_radius_pow_4_3(floodplain_radius)
         )
@@ -231,7 +250,7 @@ def solve_inertial_momentum(
             conveyance * conveyance / cross_sectional_area, np.float32(1e-12)
         )
     gravity_dt_manning_n_sq: np.float32 = (
-        g_dt_substep * geom_inbank[reach_idx, GEOM_IN_MANNING_N_SQUARED]
+        g_dt_substep * geom_inbank[r, GEOM_IN_MANNING_N_SQUARED]
     )
     friction_factor: np.float32 = np.float32(1.0) + (
         gravity_dt_manning_n_sq * abs(curr_discharge) / friction_denom_term
@@ -246,7 +265,7 @@ def solve_inertial_momentum(
     # downward flow
     if computed_discharge >= np.float32(0.0):
         # Cap outflow to 95% of available upstream volume to prevent over-draining in one substep
-        available_storage_m3: float = max(river_storage_m3_inertial[reach_idx], 0.0)
+        available_storage_m3: float = max(river_storage_m3_inertial[r], 0.0)
         max_drain_rate: np.float32 = (
             np.float32(0.95) * np.float32(available_storage_m3) * inv_dt_substep
         )
