@@ -24,9 +24,11 @@ __all__: list[str] = [
     "RetentionCoupling",
     "RetentionLinks",
     "RoutingTopology",
+    "TeamSchedule",
     "WaterbodyCoupling",
     "WaterbodyLinks",
     "build_routing_topology",
+    "build_team_schedule",
     "compute_retention_routing",
 ]
 
@@ -594,6 +596,205 @@ def build_routing_topology(
         inertial_boundary_outflow_k=inertial_boundary_outflow_k,
         retention_links=retention_links,
         waterbody_links=waterbody_links,
+    )
+
+
+class TeamSchedule(NamedTuple):
+    """Work tables of the thread team of the local inertial substep kernel.
+
+    Each table lets the threads of the team share the work of one serial loop of the
+    substep while every value is computed exactly as in that serial loop, so the
+    result does not depend on the number of threads.
+
+    Attributes:
+        confluence_chain_ds_k: Per inertial reach, the downstream confluence reach
+            that limits the outflow of this (confluence) reach earlier in the
+            confluence order, or -1. The confluence limiter of a reach uses its own
+            outflow, so such a reach first recomputes the limit of that downstream
+            confluence (and of its downstream confluence, and so on).
+        max_confluence_chain_length: Length of the longest such chain.
+        waterbody_group_offsets: Offsets of the waterbody groups in
+            waterbody_group_wb_id (number of groups + 1).
+        waterbody_group_wb_id: Waterbodies of each group. A group holds the
+            waterbodies that release into the same reach, in the order of their
+            first outflow link (a waterbody releases through its first link only);
+            each other waterbody is a group of its own.
+        waterbody_group_target_k: Reach that receives the releases of each group
+            (-1 if none).
+        waterbody_inflow_offsets: Offsets of the reaches flowing into each
+            waterbody in waterbody_inflow_reach_k (number of waterbodies + 1).
+        waterbody_inflow_reach_k: Reaches flowing into each waterbody, in link order.
+        retention_group_offsets: Offsets of the retention link groups in
+            retention_group_link_idx (number of groups + 1).
+        retention_group_link_idx: Retention links grouped so that links sharing a
+            basin or a reach are in one group, in link order.
+    """
+
+    confluence_chain_ds_k: ArrayInt32
+    max_confluence_chain_length: int
+    waterbody_group_offsets: ArrayInt32
+    waterbody_group_wb_id: ArrayInt32
+    waterbody_group_target_k: ArrayInt32
+    waterbody_inflow_offsets: ArrayInt32
+    waterbody_inflow_reach_k: ArrayInt32
+    retention_group_offsets: ArrayInt32
+    retention_group_link_idx: ArrayInt32
+
+
+def _offsets_from_groups(groups: list[list[int]]) -> tuple[ArrayInt32, ArrayInt32]:
+    """Flattens a list of groups into offsets and members.
+
+    Args:
+        groups: Members of each group.
+
+    Returns:
+        Offsets (number of groups + 1) and the concatenated members.
+    """
+    offsets: ArrayInt32 = np.zeros(len(groups) + 1, dtype=np.int32)
+    offsets[1:] = np.cumsum([len(group) for group in groups])
+    members: ArrayInt32 = np.array(
+        [member for group in groups for member in group], dtype=np.int32
+    )
+    return offsets, members
+
+
+def build_team_schedule(
+    topology: InertialTopology,
+    waterbody_links: WaterbodyLinks,
+    retention_links: RetentionLinks,
+    n_waterbodies: int,
+) -> TeamSchedule:
+    """Builds the work tables of the thread team of the local inertial substep kernel.
+
+    Args:
+        topology: Connectivity of the inertial reaches.
+        waterbody_links: Links between inertial reaches and waterbodies.
+        retention_links: Links between inertial reaches and retention basins.
+        n_waterbodies: Number of waterbodies.
+
+    Returns:
+        The work tables.
+
+    Raises:
+        ValueError: If a link refers to a reach or waterbody that does not exist.
+    """
+    n_inertial: int = topology.ds_inertial_k.size
+    for name, reaches in (
+        ("lake_outflow_target_k", waterbody_links.lake_outflow_target_k),
+        ("inertial_wb_ds_k", waterbody_links.inertial_wb_ds_k),
+        ("inertial_retention_k", retention_links.inertial_retention_k),
+    ):
+        if reaches.size and (reaches.min() < 0 or reaches.max() >= n_inertial):
+            raise ValueError(f"{name} refers to a reach outside 0..{n_inertial - 1}.")
+    for name, waterbodies in (
+        ("lake_outflow_wb_id", waterbody_links.lake_outflow_wb_id),
+        ("inertial_wb_ds_id", waterbody_links.inertial_wb_ds_id),
+    ):
+        if waterbodies.size and (
+            waterbodies.min() < 0 or waterbodies.max() >= n_waterbodies
+        ):
+            raise ValueError(
+                f"{name} refers to a waterbody outside 0..{n_waterbodies - 1}."
+            )
+
+    # Confluences: the limiter of confluence d scales the outflow of its upstream
+    # reaches. When such an upstream reach is itself a confluence that comes later
+    # in the confluence order, its own limiter sees the scaled outflow.
+    confluence_reach_k: ArrayInt32 = topology.confluence_reach_k
+    position: ArrayInt32 = np.full(n_inertial, -1, dtype=np.int32)
+    position[confluence_reach_k] = np.arange(confluence_reach_k.size, dtype=np.int32)
+    confluence_chain_ds_k: ArrayInt32 = np.full(n_inertial, -1, dtype=np.int32)
+    for downstream_position, downstream_k in enumerate(confluence_reach_k):
+        upstream_reach_k: int = int(topology.inertial_up_reach_idx[downstream_k])
+        if upstream_reach_k >= 0:
+            upstream_reaches = [upstream_reach_k]
+        elif upstream_reach_k < -1:
+            upstream_reaches = topology.inertial_up_indices[
+                -upstream_reach_k - 2 : topology.inertial_up_offsets[downstream_k + 1]
+            ].tolist()
+        else:
+            upstream_reaches = []
+        for reach_k in upstream_reaches:
+            if position[reach_k] > downstream_position:
+                confluence_chain_ds_k[reach_k] = downstream_k
+    # Chain lengths in confluence order: the downstream confluence comes first.
+    chain_length: ArrayInt32 = np.zeros(n_inertial, dtype=np.int32)
+    for reach_k in confluence_reach_k:
+        downstream_k = confluence_chain_ds_k[reach_k]
+        if downstream_k >= 0:
+            chain_length[reach_k] = chain_length[downstream_k] + 1
+    max_confluence_chain_length: int = int(chain_length.max(initial=0))
+
+    # Waterbodies release through their first outflow link only (the release is
+    # then used up); group them by the reach that receives the release.
+    first_link_of_waterbody: dict[int, int] = {}
+    for link_idx, wb_id in enumerate(waterbody_links.lake_outflow_wb_id.tolist()):
+        first_link_of_waterbody.setdefault(wb_id, link_idx)
+    waterbodies_per_target: dict[int, list[int]] = {}
+    for link_idx in sorted(first_link_of_waterbody.values()):
+        target_k: int = int(waterbody_links.lake_outflow_target_k[link_idx])
+        waterbodies_per_target.setdefault(target_k, []).append(
+            int(waterbody_links.lake_outflow_wb_id[link_idx])
+        )
+    waterbody_groups: list[list[int]] = list(waterbodies_per_target.values())
+    group_targets: list[int] = list(waterbodies_per_target.keys())
+    for wb_id in range(n_waterbodies):
+        if wb_id not in first_link_of_waterbody:
+            waterbody_groups.append([wb_id])
+            group_targets.append(-1)
+    waterbody_group_offsets, waterbody_group_wb_id = _offsets_from_groups(
+        waterbody_groups
+    )
+
+    # Reaches flowing into each waterbody, in link order.
+    inflow_order: ArrayInt32 = np.argsort(
+        waterbody_links.inertial_wb_ds_id, kind="stable"
+    ).astype(np.int32)
+    waterbody_inflow_offsets: ArrayInt32 = np.zeros(n_waterbodies + 1, dtype=np.int32)
+    waterbody_inflow_offsets[1:] = np.cumsum(
+        np.bincount(waterbody_links.inertial_wb_ds_id, minlength=n_waterbodies)
+    )
+    waterbody_inflow_reach_k: ArrayInt32 = waterbody_links.inertial_wb_ds_k[
+        inflow_order
+    ].astype(np.int32)
+
+    # Retention links that share a basin or a reach are routed one after the other
+    # in link order (union-find over the links).
+    n_links: int = retention_links.inertial_retention_k.size
+    parent: list[int] = list(range(n_links))
+
+    def find(link_idx: int) -> int:
+        while parent[link_idx] != link_idx:
+            parent[link_idx] = parent[parent[link_idx]]
+            link_idx = parent[link_idx]
+        return link_idx
+
+    first_link_of_key: dict[tuple[str, int], int] = {}
+    for link_idx in range(n_links):
+        for key in (
+            ("basin", int(retention_links.inertial_retention_id[link_idx])),
+            ("reach", int(retention_links.inertial_retention_k[link_idx])),
+        ):
+            other: int | None = first_link_of_key.setdefault(key, link_idx)
+            if other != link_idx:
+                parent[find(link_idx)] = find(other)
+    links_per_root: dict[int, list[int]] = {}
+    for link_idx in range(n_links):
+        links_per_root.setdefault(find(link_idx), []).append(link_idx)
+    retention_group_offsets, retention_group_link_idx = _offsets_from_groups(
+        list(links_per_root.values())
+    )
+
+    return TeamSchedule(
+        confluence_chain_ds_k=confluence_chain_ds_k,
+        max_confluence_chain_length=max_confluence_chain_length,
+        waterbody_group_offsets=waterbody_group_offsets,
+        waterbody_group_wb_id=waterbody_group_wb_id,
+        waterbody_group_target_k=np.array(group_targets, dtype=np.int32),
+        waterbody_inflow_offsets=waterbody_inflow_offsets,
+        waterbody_inflow_reach_k=waterbody_inflow_reach_k,
+        retention_group_offsets=retention_group_offsets,
+        retention_group_link_idx=retention_group_link_idx,
     )
 
 

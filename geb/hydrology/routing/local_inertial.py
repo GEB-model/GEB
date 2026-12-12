@@ -32,9 +32,8 @@ from .inertial_kernel import (
     _compute_inertial_substeps_cfl_serial,
     _compute_stage_from_storage_inertial,
     _gather_inputs,
-    _run_inertial_substeps_parallel,
-    _run_inertial_substeps_serial,
     _scatter_outputs,
+    run_inertial_substeps,
 )
 from .kinematic import (
     KINEMATIC_PARALLEL_THRESHOLD,
@@ -49,9 +48,11 @@ from .topology import (
     RetentionCoupling,
     RetentionLinks,
     RoutingTopology,
+    TeamSchedule,
     WaterbodyCoupling,
     WaterbodyLinks,
     build_routing_topology,
+    build_team_schedule,
     get_downstream_bed_elevation,
 )
 
@@ -660,6 +661,12 @@ class LocalInertial:
         )
         self._wb_links: WaterbodyLinks = routing_topo.waterbody_links
         self._ret_links: RetentionLinks = routing_topo.retention_links
+        self._team_schedule: TeamSchedule = build_team_schedule(
+            topology=self._topology,
+            waterbody_links=self._wb_links,
+            retention_links=self._ret_links,
+            n_waterbodies=n_wb,
+        )
         # Kinematic reaches draining into an inertial reach.
         self._kin_to_inertial: ArrayInt32 = np.unique(
             self._kinematic_topology.inertial_up_kin_indices
@@ -730,7 +737,6 @@ class LocalInertial:
         self._substep_buffers: SubstepBuffers = SubstepBuffers(
             stage_buf=self._stage_buf,
             min_dt_buf=np.empty(n_inertial, dtype=np.float32),
-            rev_demand_buf=np.empty(n_inertial, dtype=np.float32),
             wb_release_volume_substep=np.empty(n_inertial, dtype=np.float32),
             total_flow_rate_buf=np.empty(n_inertial, dtype=np.float32),
             discharge_vol_sum_inertial=np.empty(n_inertial, dtype=np.float32),
@@ -741,7 +747,6 @@ class LocalInertial:
             terminal_wb_outflow_accum_m3=np.zeros(1, dtype=np.float32),
             substep_discharge_inertial=np.empty(n_inertial, dtype=np.float32),
             kinematic_inflow_rate_inertial=np.empty(n_inertial, dtype=np.float32),
-            block_min_buf=np.empty(2048, dtype=np.float32),
         )
 
         self._waterbody_inflow_perm: ArrayFloat32 = np.empty(n_wb, dtype=np.float32)
@@ -1265,11 +1270,8 @@ class LocalInertial:
                 if is_parallel_inertial
                 else _compute_inertial_substeps_cfl_serial
             )
-            run_inertial = (
-                _run_inertial_substeps_parallel
-                if is_parallel_inertial
-                else _run_inertial_substeps_serial
-            )
+            # Small domains run on a team of one thread.
+            n_team_threads: int = self._n_threads if is_parallel_inertial else 1
 
             try:
                 diagnostics: RoutingStepDiagnostics = compute_cfl(
@@ -1291,7 +1293,7 @@ class LocalInertial:
                 num_inertial_substeps: int = diagnostics.num_inertial_substeps
                 substep_discharge_inertial[:] = previous_discharge_m3_s_inertial[:]
 
-                run_inertial(
+                run_inertial_substeps(
                     num_inertial_substeps=num_inertial_substeps,
                     dt_f32=dt_f32,
                     n_inertial=self.n_inertial,
@@ -1311,6 +1313,8 @@ class LocalInertial:
                     wb=wb_coupling,
                     ret=ret_coupling,
                     buffers=self._substep_buffers,
+                    schedule=self._team_schedule,
+                    n_threads=n_team_threads,
                     initialize_stages=False,
                 )
             finally:

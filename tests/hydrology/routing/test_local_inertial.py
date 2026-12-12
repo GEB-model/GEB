@@ -21,7 +21,6 @@ from geb.geb_types import ArrayFloat32
 from geb.hydrology.routing import (
     RoutingVariables,
     create_river_network,
-    inertial_kernel,
 )
 from geb.hydrology.routing.local_inertial import (
     LocalInertial,
@@ -890,17 +889,13 @@ def test_local_inertial_no_backflow_into_dry_cell() -> None:
         retention_activation_threshold_m3_s=np.zeros(2, dtype=np.float32),
     )
 
-    if inertial_kernel.ALLOW_REVERSE_FLOW:
-        assert Q_new[0] < 0.0, f"Expected backflow, but got Q_new[0] = {Q_new[0]}"
-        assert river_storage_out[0] > 0.0
-    else:
-        # Upstream cell must not receive backflow (negative Q and non-zero storage)
-        assert Q_new[0] == 0.0, (
-            f"Expected no backflow (negative discharge), but got Q_new[0] = {Q_new[0]}"
-        )
-        assert river_storage_out[0] == 0.0, (
-            f"Expected upstream cell to not receive water, but got {river_storage_out[0]}"
-        )
+    # Upstream cell must not receive backflow (negative Q and non-zero storage)
+    assert Q_new[0] == 0.0, (
+        f"Expected no backflow (negative discharge), but got Q_new[0] = {Q_new[0]}"
+    )
+    assert river_storage_out[0] == 0.0, (
+        f"Expected upstream cell to not receive water, but got {river_storage_out[0]}"
+    )
     # Mass balance: water is not created or lost
     assert np.isclose(
         float(np.sum(river_storage_out)) + float(outflow_at_pits), 30000.0, rtol=1e-4
@@ -1186,16 +1181,9 @@ def test_local_inertial_tributary_junction_multidirectional_scaling() -> None:
         retention_activation_threshold_m3_s=np.zeros(0, dtype=np.float32),
     )
 
-    if inertial_kernel.ALLOW_REVERSE_FLOW:
-        # The junction water surface is above both tributary beds, so both receive
-        # water, scaled so the junction is not overdrawn
-        assert river_storage_out[0] > 0.0
-        assert river_storage_out[1] > 0.0
-        assert river_storage_out[2] > 0.0
-    else:
-        # Without reverse flow, no water is transferred from the junction to the tributaries
-        assert river_storage_out[0] == 0.0
-        assert river_storage_out[1] == 0.0
+    # Without reverse flow, no water is transferred from the junction to the tributaries
+    assert river_storage_out[0] == 0.0
+    assert river_storage_out[1] == 0.0
     # Mass balance holds exactly
     total_after = float(np.sum(river_storage_out)) + float(outflow_at_pits)
     assert np.isclose(200000.0, total_after, rtol=1e-4)
@@ -2917,171 +2905,6 @@ def test_local_inertial_waterbody_parameters_required(
         )
 
 
-def test_inertial_substeps_parallel_and_serial_equivalence() -> None:
-    """Test numerical equivalence and dynamic dispatch of serial and parallel local inertial kernels.
-
-    Verifies that the serial and parallel compiled variants of the 1D Saint-Venant momentum/continuity
-    substepping kernel produce numerically identical results, and that dispatching works across the
-    threshold boundary.
-    """
-    from geb.hydrology.routing.inertial_kernel import (
-        INERTIAL_PARALLEL_THRESHOLD,
-        SubstepBuffers,
-        _run_inertial_substeps,
-        _run_inertial_substeps_parallel,
-        _run_inertial_substeps_serial,
-    )
-    from geb.hydrology.routing.topology import (
-        RetentionCoupling,
-        WaterbodyCoupling,
-    )
-
-    assert INERTIAL_PARALLEL_THRESHOLD == 1250
-
-    n_reaches: int = 25
-    ldd_grid: npt.NDArray[np.uint8] = np.full((n_reaches, 1), 2, dtype=np.uint8)
-    ldd_grid[-1, 0] = 5
-    active_mask: npt.NDArray[np.bool_] = np.ones((n_reaches, 1), dtype=bool)
-    network: pyflwdir.FlwdirRaster = create_river_network(
-        ldd_grid, active_mask, transform=Affine.identity()
-    )
-
-    router: LocalInertial = _make_local_inertial(
-        dt=15,
-        river_network=network,
-        river_length=np.full(n_reaches, 100.0, dtype=np.float32),
-        waterbody_ids=np.full(n_reaches, -1, dtype=np.int32),
-        is_waterbody_outflow=np.zeros(n_reaches, dtype=bool),
-        retention_max_storage_m3=np.zeros(n_reaches, dtype=np.float32),
-        retention_node_id=np.full(n_reaches, -1, dtype=np.int32),
-        controlled_retention=np.zeros(n_reaches, dtype=bool),
-        retention_basin_release_threshold_factor=0.2,
-        bankfull_river_elevation_m=np.linspace(
-            100.0, 10.0, n_reaches, dtype=np.float32
-        ),
-        manning_n=np.full(n_reaches, 0.03, dtype=np.float32),
-        river_width=np.full(n_reaches, 20.0, dtype=np.float32),
-        bankfull_depth_m=np.full(n_reaches, 2.0, dtype=np.float32),
-        floodplain_width_m=np.full(n_reaches, 100.0, dtype=np.float32),
-    )
-
-    def build_test_state() -> list[Any]:
-        substep_q = np.full(n_reaches, 10.0, dtype=np.float32)
-        prev_q = np.full(n_reaches, 10.0, dtype=np.float32)
-        storage = np.full(n_reaches, 5000.0, dtype=np.float64)
-        sideflow = np.full(n_reaches, 50.0, dtype=np.float32)
-        evap = np.full(n_reaches, 1.0, dtype=np.float32)
-        trans_loss = np.full(n_reaches, 0.5, dtype=np.float32)
-        over_abs = np.zeros(n_reaches, dtype=np.float32)
-        actual_evap = np.zeros(n_reaches, dtype=np.float32)
-        actual_trans = np.zeros(n_reaches, dtype=np.float32)
-        updated_q = np.zeros(n_reaches, dtype=np.float32)
-        kin_inflow = np.zeros(n_reaches, dtype=np.float32)
-
-        wb_coupling = WaterbodyCoupling(
-            storage_m3=np.zeros(0, dtype=np.float64),
-            prescribed_outflow_m3=np.zeros(0, dtype=np.float32),
-            inflow_m3=np.zeros(0, dtype=np.float32),
-            outflow_m3=np.zeros(0, dtype=np.float32),
-            lake_area=np.zeros(0, dtype=np.float32),
-            lake_factor=np.zeros(0, dtype=np.float32),
-            outflow_height=np.zeros(0, dtype=np.float32),
-            outflow_bed_elev=np.zeros(0, dtype=np.float32),
-            inertial_wb_ds_k=router._wb_links.inertial_wb_ds_k,
-            inertial_wb_ds_id=router._wb_links.inertial_wb_ds_id,
-            lake_outflow_target_k=router._wb_links.lake_outflow_target_k,
-            lake_outflow_wb_id=router._wb_links.lake_outflow_wb_id,
-            wb_to_wb_src_wb=router._wb_links.wb_to_wb_src_wb,
-            wb_to_wb_tgt_wb=router._wb_links.wb_to_wb_tgt_wb,
-            wb_terminal_wb_ids=router._wb_links.wb_terminal_wb_ids,
-        )
-
-        ret_coupling = RetentionCoupling(
-            storage_m3=np.zeros(0, dtype=np.float32),
-            inflow_m3=np.zeros(0, dtype=np.float32),
-            outflow_m3=np.zeros(0, dtype=np.float32),
-            max_storage_m3=np.zeros(0, dtype=np.float32),
-            inertial_retention_k=np.zeros(0, dtype=np.int32),
-            inertial_retention_id=np.zeros(0, dtype=np.int32),
-            controlled_retention=np.zeros(0, dtype=bool),
-            activation_threshold_m3_s=np.zeros(0, dtype=np.float32),
-            release_threshold_factor=np.float32(
-                router.retention_basin_release_threshold_factor
-            ),
-        )
-
-        substep_buffers = SubstepBuffers(
-            stage_buf=np.linspace(101.0, 11.0, n_reaches, dtype=np.float32),
-            min_dt_buf=np.zeros(n_reaches, dtype=np.float32),
-            rev_demand_buf=np.zeros(n_reaches, dtype=np.float32),
-            wb_release_volume_substep=np.zeros(n_reaches, dtype=np.float32),
-            total_flow_rate_buf=np.zeros(n_reaches, dtype=np.float32),
-            discharge_vol_sum_inertial=np.zeros(n_reaches, dtype=np.float32),
-            retention_inflow_limit_sub_buf=np.zeros(0, dtype=np.float64),
-            retention_max_outflow_limit_sub_buf=np.zeros(0, dtype=np.float64),
-            wb_outflow_avail_buf=np.zeros(0, dtype=np.float64),
-            wb_extra_lateral_accum_m3=np.zeros(n_reaches, dtype=np.float64),
-            terminal_wb_outflow_accum_m3=np.zeros(1, dtype=np.float32),
-        )
-
-        return [
-            3,
-            np.float32(router.dt),
-            n_reaches,
-            substep_q,
-            prev_q,
-            storage,
-            sideflow,
-            evap,
-            trans_loss,
-            over_abs,
-            actual_evap,
-            actual_trans,
-            updated_q,
-            kin_inflow,
-            router._geometry,
-            router._topology,
-            wb_coupling,
-            ret_coupling,
-            substep_buffers,
-        ]
-
-    state_serial: list[Any] = build_test_state()
-    state_parallel: list[Any] = build_test_state()
-    state_dispatched: list[Any] = build_test_state()
-
-    substeps_serial: int = _run_inertial_substeps_serial(*state_serial)
-    substeps_parallel: int = _run_inertial_substeps_parallel(*state_parallel)
-    substeps_dispatched: int = _run_inertial_substeps(*state_dispatched)
-
-    assert substeps_serial == substeps_parallel == substeps_dispatched
-
-    # Substep discharge buffer (index 3)
-    np.testing.assert_allclose(state_serial[3], state_parallel[3], rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(
-        state_serial[3], state_dispatched[3], rtol=1e-5, atol=1e-5
-    )
-    # Storage volume (index 5)
-    np.testing.assert_allclose(state_serial[5], state_parallel[5], rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(
-        state_serial[5], state_dispatched[5], rtol=1e-5, atol=1e-5
-    )
-    # Time-averaged discharge output (index 12)
-    np.testing.assert_allclose(
-        state_serial[12], state_parallel[12], rtol=1e-5, atol=1e-5
-    )
-    np.testing.assert_allclose(
-        state_serial[12], state_dispatched[12], rtol=1e-5, atol=1e-5
-    )
-    # Stage buffer (inside SubstepBuffers at index 18)
-    np.testing.assert_allclose(
-        state_serial[18].stage_buf, state_parallel[18].stage_buf, rtol=1e-5, atol=1e-5
-    )
-    np.testing.assert_allclose(
-        state_serial[18].stage_buf, state_dispatched[18].stage_buf, rtol=1e-5, atol=1e-5
-    )
-
-
 def test_local_inertial_oscillation_suppression() -> None:
     """Verify numerical stability and oscillation suppression in demanding regimes.
 
@@ -3945,8 +3768,8 @@ def test_local_inertial_confluence_monster_dam_break_backwater() -> None:
         if discharge[0] < -1.0:
             observed_reverse_flow = True
 
-    # The dam-break surge pushes water back into the tributary only with reverse flow
-    assert observed_reverse_flow == inertial_kernel.ALLOW_REVERSE_FLOW
+    # Without reverse flow, the dam-break surge does not push water back into the tributary
+    assert not observed_reverse_flow
 
     # Verify overall mass conservation
     final_storage: float = float(np.sum(storage))

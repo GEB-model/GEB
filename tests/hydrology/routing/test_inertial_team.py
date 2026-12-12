@@ -1,0 +1,571 @@
+"""Tests for the thread-team local inertial substep kernel.
+
+The team kernel shares the serial loops of a substep (confluences, waterbodies,
+retention links) over threads with the tables of build_team_schedule. These tests
+compare it, at several thread counts, with a serial loop over the same per-item
+functions in the original order, on a network that has every case the tables
+handle: chains of confluences that limit each other, a confluence with kinematic
+inflow, several reaches flowing into a lake, a lake with two outflow links, two lakes
+releasing into one reach, a waterbody without outflow link, and retention links that
+share a basin or a reach.
+"""
+
+import copy
+
+import numba
+import numpy as np
+import pytest
+from numba import njit
+
+from geb.geb_types import ArrayFloat32, ArrayInt32
+from geb.hydrology.routing.geometry import (
+    FLOODPLAIN_PROFILE_DEPTHS,
+    InertialGeometry,
+    build_inertial_geometry,
+)
+from geb.hydrology.routing.inertial_kernel import (
+    SubstepBuffers,
+    _apply_confluence_inflow_scale,
+    _compute_stage_from_storage_inertial,
+    _confluence_inflow_scale,
+    _route_retention_link,
+    _solve_reach_momentum,
+    _update_reach_continuity_and_cfl,
+    _update_waterbody_substep,
+    run_inertial_substeps,
+)
+from geb.hydrology.routing.topology import (
+    BOUNDARY_INTERNAL,
+    BOUNDARY_LAKE,
+    BOUNDARY_OCEAN,
+    BOUNDARY_PIT,
+    InertialTopology,
+    RetentionCoupling,
+    RetentionLinks,
+    WaterbodyCoupling,
+    WaterbodyLinks,
+    build_team_schedule,
+)
+
+# Downstream reach of each reach (-1: outlet or lake) and the boundary types.
+# Reach indices are chosen so that downstream confluences come first in the
+# confluence order: 5 -> 3 -> 1 -> 0 and 9 -> 2 -> 0 are chains of confluences.
+DOWNSTREAM: list[int] = [-1, 0, 0, 1, 1, 3, 3, 5, 5, 2, 9, 2, -1, -1, -1]
+BOUNDARY: list[int] = [BOUNDARY_PIT] + [BOUNDARY_INTERNAL] * 11 + [BOUNDARY_LAKE] * 2
+BOUNDARY += [BOUNDARY_OCEAN]
+LAKE_OF_REACH: dict[int, int] = {12: 0, 13: 0}
+N_REACHES: int = len(DOWNSTREAM)
+N_WATERBODIES: int = 3
+
+
+def _build_topology() -> InertialTopology:
+    """Builds the inertial topology of the test network.
+
+    Returns:
+        The topology.
+    """
+    upstream: list[list[int]] = [[] for _ in range(N_REACHES)]
+    for reach, downstream in enumerate(DOWNSTREAM):
+        if downstream >= 0:
+            upstream[downstream].append(reach)
+    offsets: list[int] = [0]
+    indices: list[int] = []
+    up_reach_idx: ArrayInt32 = np.full(N_REACHES, -1, dtype=np.int32)
+    for reach in range(N_REACHES):
+        start: int = len(indices)
+        indices.extend(upstream[reach])
+        if len(upstream[reach]) == 1:
+            up_reach_idx[reach] = upstream[reach][0]
+        elif len(upstream[reach]) > 1:
+            up_reach_idx[reach] = -(start + 2)
+        offsets.append(len(indices))
+    ds_stage_idx: ArrayInt32 = np.full(N_REACHES, -1, dtype=np.int32)
+    for reach, downstream in enumerate(DOWNSTREAM):
+        if downstream >= 0:
+            ds_stage_idx[reach] = downstream
+        elif reach in LAKE_OF_REACH:
+            ds_stage_idx[reach] = N_REACHES + LAKE_OF_REACH[reach]
+    # Confluences: several inertial upstream reaches, or reach 9 with kinematic inflow.
+    confluences: ArrayInt32 = np.array(
+        [r for r in range(N_REACHES) if len(upstream[r]) > 1 or r == 9],
+        dtype=np.int32,
+    )
+    return InertialTopology(
+        inertial_up_offsets=np.array(offsets, dtype=np.int32),
+        inertial_up_indices=np.array(indices, dtype=np.int32),
+        inertial_up_reach_idx=up_reach_idx,
+        ds_boundary_type=np.array(BOUNDARY, dtype=np.int32),
+        ds_inertial_k=np.array(DOWNSTREAM, dtype=np.int32),
+        ds_stage_idx=ds_stage_idx,
+        ds_bed_elevation=np.zeros(N_REACHES, dtype=np.float32),
+        confluence_reach_k=confluences,
+    )
+
+
+def _build_geometry() -> InertialGeometry:
+    """Builds the channel geometry of the test network: bed falls downstream.
+
+    Returns:
+        The geometry.
+    """
+    depth_to_outlet: list[int] = []
+    for reach in range(N_REACHES):
+        steps: int = 0
+        current: int = reach
+        while DOWNSTREAM[current] >= 0:
+            current = DOWNSTREAM[current]
+            steps += 1
+        depth_to_outlet.append(steps)
+    bed: ArrayFloat32 = np.array(depth_to_outlet, dtype=np.float32) * np.float32(0.5)
+    bed += np.float32(1.0)
+    bed[[12, 13]] = 6.0  # above the level of lake 0, which they flow into
+    ds_bed: ArrayFloat32 = np.array(
+        [bed[d] if d >= 0 else bed[r] - 0.5 for r, d in enumerate(DOWNSTREAM)],
+        dtype=np.float32,
+    )
+    length: ArrayFloat32 = np.full(N_REACHES, 1000.0, dtype=np.float32)
+    width: ArrayFloat32 = np.linspace(20.0, 5.0, N_REACHES).astype(np.float32)
+    bankfull_depth: ArrayFloat32 = np.full(N_REACHES, 1.5, dtype=np.float32)
+    profile: np.ndarray = np.zeros((N_REACHES, 10), dtype=np.float32)
+    for k, depth in enumerate(FLOODPLAIN_PROFILE_DEPTHS):
+        profile[:, k] = width + np.float32(200.0) + np.float32(20.0 * depth)
+    return build_inertial_geometry(
+        river_length=length,
+        river_width=width,
+        shape_exponent=np.full(N_REACHES, 0.5, dtype=np.float32),
+        bankfull_depth=bankfull_depth,
+        bed_elevation=bed,
+        ds_bed_elevation=ds_bed,
+        interface_bed_elevation_max=np.maximum(bed, ds_bed),
+        manning_n_sq=np.full(N_REACHES, 0.03**2, dtype=np.float32),
+        floodplain_manning_n=np.full(N_REACHES, 0.06, dtype=np.float32),
+        inv_dx_interface=np.full(N_REACHES, 1.0 / 1000.0, dtype=np.float32),
+        pit_slope=np.full(N_REACHES, 5e-4, dtype=np.float32),
+        floodplain_side_slope_m_per_m=np.full(N_REACHES, 10.0, dtype=np.float32),
+        floodplain_profile_widths=profile,
+        floodplain_dead_storage_areas=np.zeros_like(profile),
+        levee_depth=bankfull_depth,
+    )
+
+
+WATERBODY_LINKS: WaterbodyLinks = WaterbodyLinks(
+    inertial_wb_ds_k=np.array([12, 13], dtype=np.int32),
+    inertial_wb_ds_id=np.array([0, 0], dtype=np.int32),
+    # lake 0 has two outflow links (7 and 8); lakes 0 and 1 both release into 8
+    lake_outflow_target_k=np.array([8, 7, 8], dtype=np.int32),
+    lake_outflow_wb_id=np.array([0, 0, 1], dtype=np.int32),
+    wb_to_wb_src_wb=np.zeros(0, dtype=np.int32),
+    wb_to_wb_tgt_wb=np.zeros(0, dtype=np.int32),
+    wb_terminal_wb_ids=np.zeros(0, dtype=np.int32),
+)
+# basin 0 at reaches 4 and 6; reach 4 also has basin 2
+RETENTION_LINKS: RetentionLinks = RetentionLinks(
+    inertial_retention_k=np.array([4, 10, 6, 4], dtype=np.int32),
+    inertial_retention_id=np.array([0, 1, 0, 2], dtype=np.int32),
+)
+
+
+def _build_state() -> dict:
+    """Builds the arguments of run_inertial_substeps (without schedule and threads).
+
+    Returns:
+        Keyword arguments.
+    """
+    rng = np.random.default_rng(42)
+    n: int = N_REACHES
+    sideflow: ArrayFloat32 = rng.uniform(0.0, 3000.0, n).astype(np.float32)
+    sideflow[[3, 11]] = -5000.0  # abstraction
+    # Kinematic inflow into the confluences leaves little room for the inertial
+    # tributaries, so the confluence limiter acts (also along the chains).
+    kinematic: ArrayFloat32 = np.zeros(n, dtype=np.float32)
+    kinematic[[0, 1, 2, 3, 5, 9]] = 60.0
+    kinematic[7] = 1.0
+    wb: WaterbodyCoupling = WaterbodyCoupling(
+        storage_m3=np.array([2.2e6, 1.0e6, 5.0e5], dtype=np.float64),
+        prescribed_outflow_m3=np.array([np.nan, 4000.0, np.nan], dtype=np.float32),
+        inflow_m3=np.zeros(N_WATERBODIES, dtype=np.float32),
+        outflow_m3=np.zeros(N_WATERBODIES, dtype=np.float32),
+        lake_area=np.array([1e6, 5e5, 2e5], dtype=np.float32),
+        lake_factor=np.array([5.0, 3.0, 2.0], dtype=np.float32),
+        outflow_height=np.array([2.0, 1.0, 1.0], dtype=np.float32),
+        outflow_bed_elev=np.array([3.0, 3.0, 2.0], dtype=np.float32),
+        **WATERBODY_LINKS._asdict(),
+    )
+    ret: RetentionCoupling = RetentionCoupling(
+        storage_m3=np.array([0.0, 100.0, 50.0], dtype=np.float32),
+        inflow_m3=np.zeros(3, dtype=np.float32),
+        outflow_m3=np.zeros(3, dtype=np.float32),
+        max_storage_m3=np.array([5e4, 2e4, 1e4], dtype=np.float32),
+        inertial_retention_k=RETENTION_LINKS.inertial_retention_k,
+        inertial_retention_id=RETENTION_LINKS.inertial_retention_id,
+        controlled_retention=np.array([False, True, False]),
+        activation_threshold_m3_s=np.array([0.5, 0.5, 0.2], dtype=np.float32),
+        release_threshold_factor=np.float32(0.5),
+    )
+    buffers: SubstepBuffers = SubstepBuffers(
+        stage_buf=np.zeros(n + N_WATERBODIES, dtype=np.float32),
+        min_dt_buf=np.zeros(n, dtype=np.float32),
+        wb_release_volume_substep=np.zeros(n, dtype=np.float32),
+        total_flow_rate_buf=np.zeros(n, dtype=np.float32),
+        discharge_vol_sum_inertial=np.zeros(n, dtype=np.float32),
+        retention_inflow_limit_sub_buf=np.zeros(3, dtype=np.float64),
+        retention_max_outflow_limit_sub_buf=np.zeros(3, dtype=np.float64),
+        wb_outflow_avail_buf=np.zeros(N_WATERBODIES, dtype=np.float64),
+        wb_extra_lateral_accum_m3=np.zeros(n, dtype=np.float64),
+        terminal_wb_outflow_accum_m3=np.zeros(1, dtype=np.float32),
+        substep_discharge_inertial=np.zeros(n, dtype=np.float32),
+        kinematic_inflow_rate_inertial=kinematic,
+    )
+    discharge: ArrayFloat32 = rng.uniform(1.0, 30.0, n).astype(np.float32)
+    # high flows from the headwaters into the confluences, which then limit them
+    discharge[[7, 8, 6, 4, 10, 11]] = 60.0
+    return {
+        "num_inertial_substeps": 20,
+        "dt_f32": np.float32(3600.0),
+        "n_inertial": n,
+        "substep_discharge_m3_s": discharge,
+        "previous_discharge_m3_s_inertial": discharge * np.float32(0.8),
+        "river_storage_m3_inertial": rng.uniform(1e3, 4e4, n).astype(np.float64),
+        "sideflow_m3_inertial": sideflow,
+        "evaporation_m3_inertial": np.full(n, 50.0, dtype=np.float32),
+        "transmission_loss_m3_inertial": np.full(n, 100.0, dtype=np.float32),
+        "over_abstraction_m3_inertial": np.zeros(n, dtype=np.float32),
+        "actual_evaporation_m3_inertial": np.zeros(n, dtype=np.float32),
+        "actual_transmission_loss_m3_inertial": np.zeros(n, dtype=np.float32),
+        "updated_discharge_m3_s_inertial": np.zeros(n, dtype=np.float32),
+        "kinematic_inflow_rate": kinematic,
+        "geom": _build_geometry(),
+        "topo": _build_topology(),
+        "wb": wb,
+        "ret": ret,
+        "buffers": buffers,
+    }
+
+
+@njit
+def _serial_reference(
+    num_inertial_substeps: int,
+    dt_f32: np.float32,
+    n_inertial: int,
+    substep_discharge_m3_s: np.ndarray,
+    previous_discharge_m3_s_inertial: np.ndarray,
+    river_storage_m3_inertial: np.ndarray,
+    sideflow_m3_inertial: np.ndarray,
+    evaporation_m3_inertial: np.ndarray,
+    transmission_loss_m3_inertial: np.ndarray,
+    over_abstraction_m3_inertial: np.ndarray,
+    actual_evaporation_m3_inertial: np.ndarray,
+    actual_transmission_loss_m3_inertial: np.ndarray,
+    updated_discharge_m3_s_inertial: np.ndarray,
+    kinematic_inflow_rate: np.ndarray,
+    geom: InertialGeometry,
+    topo: InertialTopology,
+    wb: WaterbodyCoupling,
+    ret: RetentionCoupling,
+    buffers: SubstepBuffers,
+    counts: np.ndarray,
+) -> int:
+    """Substep loop in the original serial order, from the same per-item functions.
+
+    Waterbody levels for all waterbodies, then releases in link order; confluences in
+    order, each limit applied at once; retention links in link order; inflow into
+    waterbodies after each substep in link order.
+
+    counts[0] counts the limited confluences; counts[1] those whose own outflow was
+    limited earlier in the same substep (the chains the team recomputes).
+
+    Returns:
+        Number of substeps.
+    """
+    gravity: np.float32 = np.float32(9.80665)
+    sqrt_gravity: np.float32 = np.sqrt(gravity)
+    inv_dt_macro: np.float32 = np.float32(1.0) / dt_f32
+    buffers.discharge_vol_sum_inertial.fill(0.0)
+    buffers.wb_extra_lateral_accum_m3.fill(0.0)
+    buffers.wb_release_volume_substep.fill(0.0)
+    limited = np.zeros(n_inertial, dtype=np.bool_)
+    dt_substep: np.float32 = dt_f32 / np.float32(num_inertial_substeps)
+    t_elapsed: np.float32 = np.float32(0.0)
+    substep_count: int = 0
+    while t_elapsed < dt_f32:
+        time_remaining: np.float32 = dt_f32 - t_elapsed
+        if time_remaining <= np.float32(1e-4):
+            break
+        if dt_substep >= time_remaining or (
+            time_remaining - dt_substep <= np.float32(1e-3)
+        ):
+            dt_substep = time_remaining
+        inv_dt_substep: np.float32 = np.float32(1.0) / dt_substep
+        substep_fraction_f32: np.float32 = dt_substep / dt_f32
+        substep_fraction_f64: float = float(substep_fraction_f32)
+        for i in range(ret.max_storage_m3.size):
+            buffers.retention_inflow_limit_sub_buf[i] = (
+                np.float64(np.float32(0.20) * ret.max_storage_m3[i])
+                * substep_fraction_f64
+            )
+            buffers.retention_max_outflow_limit_sub_buf[i] = (
+                np.float64(np.float32(0.05) * ret.max_storage_m3[i])
+                * substep_fraction_f64
+            )
+        buffers.wb_release_volume_substep.fill(0.0)
+        for wb_id in range(wb.storage_m3.size):
+            _update_waterbody_substep(
+                wb_id,
+                -1,
+                n_inertial,
+                substep_fraction_f64,
+                dt_substep,
+                wb.storage_m3,
+                wb.prescribed_outflow_m3,
+                wb.outflow_m3,
+                wb.lake_area,
+                wb.lake_factor,
+                wb.outflow_height,
+                wb.outflow_bed_elev,
+                buffers.stage_buf,
+                buffers.wb_outflow_avail_buf,
+                buffers.wb_release_volume_substep,
+                buffers.wb_extra_lateral_accum_m3,
+            )
+        for link in range(wb.lake_outflow_wb_id.size):
+            wb_id = wb.lake_outflow_wb_id[link]
+            release: float = buffers.wb_outflow_avail_buf[wb_id]
+            if release > 0.0:
+                target: int = wb.lake_outflow_target_k[link]
+                buffers.wb_release_volume_substep[target] += np.float32(release)
+                buffers.wb_extra_lateral_accum_m3[target] += release
+                buffers.wb_outflow_avail_buf[wb_id] = 0.0
+                wb.storage_m3[wb_id] -= release
+                wb.outflow_m3[wb_id] += np.float32(release)
+        for reach in range(n_inertial):
+            substep_discharge_m3_s[reach] = _solve_reach_momentum(
+                reach,
+                n_inertial,
+                substep_discharge_m3_s,
+                river_storage_m3_inertial,
+                topo.ds_boundary_type,
+                topo.ds_stage_idx,
+                topo.inertial_up_reach_idx,
+                topo.inertial_up_offsets,
+                topo.inertial_up_indices,
+                geom.geom_inbank,
+                geom.geom_floodplain_flow_areas,
+                geom.geom_floodplain_widths,
+                geom.pit_slope_inertial,
+                buffers.stage_buf,
+                wb.lake_outflow_target_k,
+                wb.lake_outflow_wb_id,
+                gravity * dt_substep,
+                inv_dt_substep,
+                sqrt_gravity,
+                np.float32(1e-4),
+            )
+        limited[:] = False
+        for conf_i in range(topo.confluence_reach_k.size):
+            reach: int = topo.confluence_reach_k[conf_i]
+            scale = _confluence_inflow_scale(
+                reach,
+                substep_discharge_m3_s[reach],
+                substep_discharge_m3_s,
+                buffers.stage_buf,
+                topo.inertial_up_reach_idx,
+                topo.inertial_up_offsets,
+                topo.inertial_up_indices,
+                kinematic_inflow_rate,
+                geom.geom_inbank,
+                geom.geom_floodplain_areas,
+                geom.geom_floodplain_widths,
+                dt_substep,
+            )
+            if scale >= np.float32(0.0):
+                counts[0] += 1
+                if limited[reach]:
+                    counts[1] += 1
+                up = topo.inertial_up_reach_idx[reach]
+                if up >= 0:
+                    limited[up] = True
+                else:
+                    for i in range(-up - 2, topo.inertial_up_offsets[reach + 1]):
+                        limited[topo.inertial_up_indices[i]] = True
+            _apply_confluence_inflow_scale(
+                reach,
+                scale,
+                substep_discharge_m3_s,
+                topo.inertial_up_reach_idx,
+                topo.inertial_up_offsets,
+                topo.inertial_up_indices,
+            )
+        for link in range(ret.inertial_retention_k.size):
+            _route_retention_link(
+                int(ret.inertial_retention_k[link]),
+                int(ret.inertial_retention_id[link]),
+                substep_discharge_m3_s,
+                previous_discharge_m3_s_inertial,
+                sideflow_m3_inertial,
+                river_storage_m3_inertial,
+                ret.storage_m3,
+                ret.inflow_m3,
+                ret.outflow_m3,
+                ret.max_storage_m3,
+                ret.controlled_retention,
+                ret.activation_threshold_m3_s,
+                ret.release_threshold_factor,
+                buffers.retention_inflow_limit_sub_buf,
+                buffers.retention_max_outflow_limit_sub_buf,
+                substep_fraction_f32,
+                inv_dt_substep,
+                dt_substep,
+            )
+        min_dt: np.float32 = dt_f32
+        for reach in range(n_inertial):
+            reach_dt = _update_reach_continuity_and_cfl(
+                reach,
+                substep_discharge_m3_s,
+                kinematic_inflow_rate,
+                sideflow_m3_inertial,
+                evaporation_m3_inertial,
+                transmission_loss_m3_inertial,
+                river_storage_m3_inertial,
+                over_abstraction_m3_inertial,
+                actual_evaporation_m3_inertial,
+                actual_transmission_loss_m3_inertial,
+                topo.inertial_up_reach_idx,
+                topo.inertial_up_offsets,
+                topo.inertial_up_indices,
+                geom.geom_inbank,
+                geom.geom_floodplain_areas,
+                geom.geom_floodplain_widths,
+                geom.geom_cfl,
+                buffers.wb_release_volume_substep,
+                buffers.discharge_vol_sum_inertial,
+                buffers.stage_buf,
+                dt_substep,
+                dt_f32,
+                inv_dt_substep,
+                inv_dt_macro,
+            )
+            if reach_dt < min_dt:
+                min_dt = reach_dt
+        for link in range(wb.inertial_wb_ds_k.size):
+            q_wb = substep_discharge_m3_s[wb.inertial_wb_ds_k[link]]
+            if q_wb > np.float32(0.0):
+                inflow_vol = float(q_wb * dt_substep)
+                wb.inflow_m3[wb.inertial_wb_ds_id[link]] += np.float32(inflow_vol)
+                wb.storage_m3[wb.inertial_wb_ds_id[link]] += inflow_vol
+        t_elapsed += dt_substep
+        substep_count += 1
+        if t_elapsed < dt_f32:
+            dt_substep = min_dt
+    updated_discharge_m3_s_inertial[:] = (
+        buffers.discharge_vol_sum_inertial * inv_dt_macro
+    )
+    return substep_count
+
+
+def _arrays(state: dict) -> dict[str, np.ndarray]:
+    """Collects all arrays of a state, NamedTuples flattened.
+
+    Returns:
+        Name to array.
+    """
+    out: dict[str, np.ndarray] = {}
+    for name, value in state.items():
+        if isinstance(value, np.ndarray):
+            out[name] = value
+        elif hasattr(value, "_fields"):
+            for field, array in value._asdict().items():
+                if isinstance(array, np.ndarray):
+                    out[f"{name}.{field}"] = array
+    return out
+
+
+def test_team_schedule_tables() -> None:
+    """The tables group the network as intended."""
+    schedule = build_team_schedule(
+        _build_topology(), WATERBODY_LINKS, RETENTION_LINKS, N_WATERBODIES
+    )
+    # 5 -> 3 -> 1 -> 0 and 9 -> 2 -> 0
+    assert schedule.confluence_chain_ds_k[5] == 3
+    assert schedule.confluence_chain_ds_k[3] == 1
+    assert schedule.confluence_chain_ds_k[1] == 0
+    assert schedule.confluence_chain_ds_k[9] == 2
+    assert schedule.confluence_chain_ds_k[2] == 0
+    assert schedule.max_confluence_chain_length == 3
+    # lakes 0 and 1 release into reach 8 (lake 0 through its first link only);
+    # lake 2 has no outflow link
+    groups = [
+        schedule.waterbody_group_wb_id[a:b].tolist()
+        for a, b in zip(
+            schedule.waterbody_group_offsets[:-1], schedule.waterbody_group_offsets[1:]
+        )
+    ]
+    assert groups == [[0, 1], [2]]
+    assert schedule.waterbody_group_target_k.tolist() == [8, -1]
+    assert schedule.waterbody_inflow_offsets.tolist() == [0, 2, 2, 2]
+    assert schedule.waterbody_inflow_reach_k.tolist() == [12, 13]
+    # links 0, 2 (basin 0) and 3 (reach 4) form one group, in link order
+    assert schedule.retention_group_offsets.tolist() == [0, 3, 4]
+    assert schedule.retention_group_link_idx.tolist() == [0, 2, 3, 1]
+
+
+@pytest.mark.parametrize("n_threads", [1, 2, 4])
+def test_team_equals_serial_order(n_threads: int) -> None:
+    """The team gives bit-for-bit the result of the serial order, at any thread count."""
+    if n_threads > numba.config.NUMBA_NUM_THREADS:  # ty: ignore[missing-attribute]
+        pytest.skip(f"numba has fewer than {n_threads} threads")
+    reference: dict = _build_state()
+    team: dict = copy.deepcopy(reference)
+    schedule = build_team_schedule(
+        team["topo"], WATERBODY_LINKS, RETENTION_LINKS, N_WATERBODIES
+    )
+    counts: np.ndarray = np.zeros(2, dtype=np.int64)
+    original_threads: int = numba.get_num_threads()
+    numba.set_num_threads(n_threads)
+    try:
+        for _ in range(3):  # several routing steps
+            reference["substep_discharge_m3_s"][:] = reference[
+                "previous_discharge_m3_s_inertial"
+            ]
+            team["substep_discharge_m3_s"][:] = team["previous_discharge_m3_s_inertial"]
+            _compute_stage_from_storage_inertial(
+                reference["n_inertial"],
+                reference["river_storage_m3_inertial"],
+                reference["geom"].geom_inbank,
+                reference["buffers"].stage_buf,
+                reference["geom"].geom_floodplain_areas,
+                reference["geom"].geom_floodplain_widths,
+            )
+            n_reference: int = _serial_reference(**reference, counts=counts)
+            n_team: int = run_inertial_substeps(
+                **team, schedule=schedule, n_threads=n_threads, initialize_stages=True
+            )
+            assert n_team == n_reference
+            for name, expected in _arrays(reference).items():
+                got = _arrays(team)[name]
+                assert np.array_equal(got.view(np.uint8), expected.view(np.uint8)), (
+                    f"{name} differs with {n_threads} threads"
+                )
+            for state in (reference, team):
+                state["previous_discharge_m3_s_inertial"][:] = state[
+                    "updated_discharge_m3_s_inertial"
+                ]
+    finally:
+        numba.set_num_threads(original_threads)
+    # the cases the team must reproduce did occur
+    assert counts[0] > 0, "no confluence was limited"
+    assert counts[1] > 0, "no chain of limited confluences"
+    assert reference["wb"].outflow_m3[0] > 0.0 and reference["wb"].outflow_m3[1] > 0.0
+    assert reference["wb"].inflow_m3[0] > 0.0
+    assert reference["ret"].inflow_m3[0] > 0.0
+
+
+def test_team_size_must_match_numba_threads() -> None:
+    """A team larger than one needs exactly that many numba threads."""
+    state: dict = _build_state()
+    schedule = build_team_schedule(
+        state["topo"], WATERBODY_LINKS, RETENTION_LINKS, N_WATERBODIES
+    )
+    with pytest.raises(ValueError, match="numba.get_num_threads"):
+        run_inertial_substeps(
+            **state, schedule=schedule, n_threads=numba.get_num_threads() + 1
+        )

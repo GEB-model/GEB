@@ -10,12 +10,27 @@ import numpy as np
 from numba import njit, prange
 
 from geb.geb_types import (
+    ArrayBool,
     ArrayFloat32,
     ArrayFloat64,
     ArrayInt32,
+    ArrayInt64,
     TwoDArrayFloat32,
+    TwoDArrayInt32,
+    TwoDArrayInt64,
 )
 from geb.numba_config import NUMBA_CACHE
+from geb.numba_team import (
+    TEAM_PAD,
+    barrier_wait,
+    check_team_size,
+    cycle_counter,
+    new_barrier,
+    new_ranges,
+    raise_if_aborted,
+    rebalance_ranges,
+    team_range,
+)
 
 from .geometry import (
     GEOM_CFL_CONSTANT,
@@ -47,12 +62,12 @@ from .topology import (
     InertialTopology,
     KinematicTopology,
     RetentionCoupling,
+    TeamSchedule,
     WaterbodyCoupling,
     compute_retention_routing,
 )
 
 __all__ = [
-    "ALLOW_REVERSE_FLOW",
     "INERTIAL_PARALLEL_THRESHOLD",
     "RoutingStepDiagnostics",
     "SubstepBuffers",
@@ -62,23 +77,15 @@ __all__ = [
     "_evaluate_reach_cfl_dt",
     "_evaluate_reach_cfl_dt_from_depth",
     "_gather_inputs",
-    "_run_inertial_substeps",
-    "_run_inertial_substeps_parallel",
     "_compute_inertial_substeps_cfl_parallel",
     "_compute_inertial_substeps_cfl_serial",
-    "_run_inertial_substeps_serial",
     "_scatter_outputs",
     "compute_inertial_substeps_cfl",
+    "run_inertial_substeps",
 ]
 
-# Global option to toggle reverse flow across river reaches
-ALLOW_REVERSE_FLOW: bool = False
-
-# Cache line padding for thread-block reductions: 16 float32s = 64 bytes (1 L1 cache line)
-REDUCTION_BLOCK_STRIDE: int = 16
-REDUCTION_NUM_BLOCKS: int = 128
-
-# Threshold of reach count above which parallel multi-threading outperforms serial execution
+# Number of reaches from which the CFL estimate runs in parallel and the substeps on
+# a team of LocalInertial._n_threads threads (below: serial CFL, a team of one thread)
 INERTIAL_PARALLEL_THRESHOLD: int = 1250
 
 
@@ -114,7 +121,6 @@ class SubstepBuffers(NamedTuple):
     Attributes:
         stage_buf: Unified water surface elevation buffer for reaches and lakes (meters).
         min_dt_buf: Scratch buffer for adaptive CFL timestep duration per reach (seconds).
-        rev_demand_buf: Workspace buffer accumulating reverse flow demands per reach (m³/s).
         wb_release_volume_substep: Buffer for substep waterbody release volume per reach (m³).
         total_flow_rate_buf: Workspace buffer storing peak flow rate magnitude per reach (m³/s).
         discharge_vol_sum_inertial: Accumulator buffer integrating reach volumetric outflow (m³).
@@ -129,7 +135,6 @@ class SubstepBuffers(NamedTuple):
 
     stage_buf: ArrayFloat32
     min_dt_buf: ArrayFloat32
-    rev_demand_buf: ArrayFloat32
     wb_release_volume_substep: ArrayFloat32
     total_flow_rate_buf: ArrayFloat32
     discharge_vol_sum_inertial: ArrayFloat32
@@ -140,9 +145,6 @@ class SubstepBuffers(NamedTuple):
     terminal_wb_outflow_accum_m3: ArrayFloat32
     substep_discharge_inertial: ArrayFloat32 = np.empty(0, dtype=np.float32)
     kinematic_inflow_rate_inertial: ArrayFloat32 = np.empty(0, dtype=np.float32)
-    block_min_buf: ArrayFloat32 = np.empty(
-        REDUCTION_NUM_BLOCKS * REDUCTION_BLOCK_STRIDE, dtype=np.float32
-    )
 
 
 @njit(parallel=True, cache=NUMBA_CACHE)
@@ -815,295 +817,264 @@ compute_inertial_substeps_cfl = _compute_inertial_substeps_cfl_parallel
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
-def _update_waterbodies_substep(
+def _add_waterbody_inflow(
+    wb_id: int,
+    dt_substep: np.float32,
+    substep_discharge_m3_s: ArrayFloat32,
+    waterbody_inflow_offsets: ArrayInt32,
+    waterbody_inflow_reach_k: ArrayInt32,
+    wb_inflow_m3: ArrayFloat32,
+    wb_storage_m3: ArrayFloat64,
+) -> None:
+    """Adds the outflow of the reaches that end in a waterbody during one substep.
+
+    Args:
+        wb_id: Waterbody index.
+        dt_substep: Duration of the substep (seconds).
+        substep_discharge_m3_s: Reach discharge of the substep (m³/s).
+        waterbody_inflow_offsets: Offsets per waterbody in waterbody_inflow_reach_k.
+        waterbody_inflow_reach_k: Reaches flowing into each waterbody, in link order.
+        wb_inflow_m3: Inflow accumulator per waterbody, updated in place (m³).
+        wb_storage_m3: Storage per waterbody, updated in place (m³).
+    """
+    for i in range(
+        waterbody_inflow_offsets[wb_id], waterbody_inflow_offsets[wb_id + 1]
+    ):
+        q_wb: np.float32 = substep_discharge_m3_s[waterbody_inflow_reach_k[i]]
+        if q_wb > np.float32(0.0):
+            inflow_vol: float = float(q_wb * dt_substep)
+            wb_inflow_m3[wb_id] += np.float32(inflow_vol)
+            wb_storage_m3[wb_id] += inflow_vol
+
+
+@njit(inline="always", cache=NUMBA_CACHE)
+def _update_waterbody_substep(
+    wb_id: int,
+    target_reach: int,
     n_inertial: int,
     substep_fraction_f64: float,
     dt_substep: np.float32,
-    wb: WaterbodyCoupling,
-    buffers: SubstepBuffers,
+    wb_storage_m3: ArrayFloat64,
+    wb_prescribed_outflow_m3: ArrayFloat32,
+    wb_outflow_m3: ArrayFloat32,
+    wb_lake_area: ArrayFloat32,
+    wb_lake_factor: ArrayFloat32,
+    wb_outflow_height: ArrayFloat32,
+    wb_outflow_bed_elev: ArrayFloat32,
+    stage_buf: ArrayFloat32,
+    wb_outflow_avail_buf: ArrayFloat64,
+    wb_release_volume_substep: ArrayFloat32,
+    wb_extra_lateral_accum_m3: ArrayFloat64,
 ) -> None:
-    """Updates waterbody water levels and releases waterbodies into inertial reaches.
+    """Updates the water level of a waterbody and releases it into its outflow reach.
 
     Waterbodies draining elsewhere (other waterbodies, kinematic reaches, out of the
     domain) are released once per routing timestep in _transfer_waterbody_outflows,
     which sets their prescribed outflow to 0.
 
     Args:
+        wb_id: Waterbody index.
+        target_reach: Inertial reach receiving the release (-1 if none).
         n_inertial: Number of reaches in local inertial domain.
-        substep_fraction_f64: Fraction of macro timestep represented by current substep.
-        dt_substep: Duration of current adaptive sub-timestep (seconds).
-        wb: Waterbody coupling structure containing geometries, links, and storages.
-        buffers: Pre-allocated workspace scratch buffers.
+        substep_fraction_f64: Fraction of the routing timestep in this substep.
+        dt_substep: Duration of the substep (seconds).
+        wb_storage_m3: Storage per waterbody, updated in place (m³).
+        wb_prescribed_outflow_m3: Prescribed outflow per routing timestep, NaN for
+            the weir rating curve (m³).
+        wb_outflow_m3: Released volume accumulator per waterbody (m³).
+        wb_lake_area: Lake area per waterbody (m²).
+        wb_lake_factor: Weir rating curve factor per waterbody.
+        wb_outflow_height: Sill height above the lake bottom (m).
+        wb_outflow_bed_elev: Bed elevation at the outlet (m).
+        stage_buf: Stages of reaches and waterbodies (m).
+        wb_outflow_avail_buf: Available outflow volume per waterbody (m³).
+        wb_release_volume_substep: Release volume per reach in this substep (m³).
+        wb_extra_lateral_accum_m3: Release volume per reach in this routing step (m³).
     """
-    n_wb: int = wb.prescribed_outflow_m3.size
-    n_lake_links: int = wb.lake_outflow_target_k.size
+    lake_area: np.float32 = wb_lake_area[wb_id]
+    depth_from_bottom: np.float32 = np.float32(wb_storage_m3[wb_id]) / lake_area
+    bottom_elevation: np.float32 = wb_outflow_bed_elev[wb_id] - wb_outflow_height[wb_id]
+    stage_buf[n_inertial + wb_id] = bottom_elevation + depth_from_bottom
 
-    if n_wb > 0:
-        for wb_id in range(n_wb):
-            lake_area: np.float32 = wb.lake_area[wb_id]
-            depth_from_bottom: np.float32 = np.float32(wb.storage_m3[wb_id]) / lake_area
-            bottom_elevation: np.float32 = (
-                wb.outflow_bed_elev[wb_id] - wb.outflow_height[wb_id]
+    target_outflow: float = (
+        float(wb_prescribed_outflow_m3[wb_id]) * substep_fraction_f64
+    )
+    # For waterbodies without pre-defined outflow, evaluate weir rating curve
+    if np.isnan(target_outflow):
+        head_above_sill: np.float32 = max(
+            depth_from_bottom - wb_outflow_height[wb_id], np.float32(0.0)
+        )
+        if head_above_sill > np.float32(1e-5):
+            lake_factor: np.float32 = wb_lake_factor[wb_id]
+            outflow_rate_m3_s: np.float32 = lake_factor * (
+                head_above_sill * head_above_sill
             )
-            wb_stage: np.float32 = bottom_elevation + depth_from_bottom
-            buffers.stage_buf[n_inertial + wb_id] = wb_stage
-
-            target_outflow: float = (
-                float(wb.prescribed_outflow_m3[wb_id]) * substep_fraction_f64
+            lake_outflow_vol: float = min(
+                float(outflow_rate_m3_s * dt_substep),
+                float(head_above_sill * lake_area),
             )
-            # For waterbodies without pre-defined outflow, evaluate weir rating curve
-            if np.isnan(target_outflow):
-                head_above_sill: np.float32 = max(
-                    depth_from_bottom - wb.outflow_height[wb_id],
-                    np.float32(0.0),
-                )
-                if head_above_sill > np.float32(1e-5):
-                    lake_factor: np.float32 = wb.lake_factor[wb_id]
-                    outflow_rate_m3_s: np.float32 = lake_factor * (
-                        head_above_sill * head_above_sill
-                    )
-                    lake_outflow_vol: float = min(
-                        float(outflow_rate_m3_s * dt_substep),
-                        float(head_above_sill * lake_area),
-                    )
-                    buffers.wb_outflow_avail_buf[wb_id] = lake_outflow_vol
-                else:
-                    buffers.wb_outflow_avail_buf[wb_id] = 0.0
-            else:
-                # For waterbodies with predefined outflow (e.g. controlled reservoirs)
-                buffers.wb_outflow_avail_buf[wb_id] = (
-                    min(target_outflow, float(wb.storage_m3[wb_id]))
-                    if wb.storage_m3[wb_id] > 0.0
-                    else 0.0
-                )
+            wb_outflow_avail_buf[wb_id] = lake_outflow_vol
+        else:
+            wb_outflow_avail_buf[wb_id] = 0.0
+    else:
+        # For waterbodies with predefined outflow (e.g. controlled reservoirs)
+        wb_outflow_avail_buf[wb_id] = (
+            min(target_outflow, float(wb_storage_m3[wb_id]))
+            if wb_storage_m3[wb_id] > 0.0
+            else 0.0
+        )
 
-        # Buffer waterbody releases into reaches as continuous boundary flux
-        if n_lake_links > 0:
-            for link_idx in range(n_lake_links):
-                wb_id_node: int = wb.lake_outflow_wb_id[link_idx]
-                release: float = buffers.wb_outflow_avail_buf[wb_id_node]
-                if release > 0.0:
-                    target_reach: int = wb.lake_outflow_target_k[link_idx]
-                    buffers.wb_release_volume_substep[target_reach] += np.float32(
-                        release
-                    )
-                    buffers.wb_extra_lateral_accum_m3[target_reach] += release
-                    buffers.wb_outflow_avail_buf[wb_id_node] = 0.0
-                    wb.storage_m3[wb_id_node] -= release
-                    wb.outflow_m3[wb_id_node] += np.float32(release)
+    # The release enters the reach as a continuous boundary flux
+    if target_reach >= 0:
+        release: float = wb_outflow_avail_buf[wb_id]
+        if release > 0.0:
+            wb_release_volume_substep[target_reach] += np.float32(release)
+            wb_extra_lateral_accum_m3[target_reach] += release
+            wb_outflow_avail_buf[wb_id] = 0.0
+            wb_storage_m3[wb_id] -= release
+            wb_outflow_m3[wb_id] += np.float32(release)
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
-def _solve_momentum_loop(
+def _solve_reach_momentum(
+    reach_idx: int,
     n_inertial: int,
     substep_discharge_m3_s: ArrayFloat32,
     river_storage_m3_inertial: ArrayFloat64,
-    geom: InertialGeometry,
-    topo: InertialTopology,
-    wb: WaterbodyCoupling,
-    buffers: SubstepBuffers,
+    ds_boundary_type: ArrayInt32,
+    ds_stage_idx: ArrayInt32,
+    inertial_up_reach_idx: ArrayInt32,
+    inertial_up_offsets: ArrayInt32,
+    inertial_up_indices: ArrayInt32,
+    geom_inbank: TwoDArrayFloat32,
+    geom_floodplain_flow_areas: TwoDArrayFloat32,
+    geom_floodplain_widths: TwoDArrayFloat32,
+    pit_slope_inertial: ArrayFloat32,
+    stage_buf: ArrayFloat32,
+    lake_outflow_target_k: ArrayInt32,
+    lake_outflow_wb_id: ArrayInt32,
     g_dt_substep: np.float32,
     inv_dt_substep: np.float32,
     sqrt_gravity: np.float32,
     min_wet_depth_m: np.float32,
-) -> None:
-    """Evaluates the 1D local inertial momentum equation across all reaches.
+) -> np.float32:
+    """Evaluates the 1D local inertial momentum equation for one reach.
 
     Args:
+        reach_idx: Reach index within the local inertial domain.
         n_inertial: Number of reaches in local inertial domain.
-        substep_discharge_m3_s: Primary reach discharge array updated in-place (m³/s).
-        river_storage_m3_inertial: Primary reach water storage volume array (m³).
-        geom: Static channel and floodplain geometry lookup tables.
-        topo: Network connectivity and topological ordering structure.
-        wb: Waterbody coupling parameters and storage state arrays.
-        buffers: Pre-allocated workspace scratch buffers.
+        substep_discharge_m3_s: Reach discharge of the previous substep (m³/s).
+        river_storage_m3_inertial: Reach water storage volume array (m³).
+        ds_boundary_type: Downstream boundary type per reach.
+        ds_stage_idx: Index of the downstream stage in stage_buf per reach.
+        inertial_up_reach_idx: Single upstream reach, or -(offset + 2) for several.
+        inertial_up_offsets: CSR offsets of the upstream reaches.
+        inertial_up_indices: CSR upstream reach indices.
+        geom_inbank: Compact 2D in-bank reach geometry table.
+        geom_floodplain_flow_areas: Floodplain flow areas (without dead storage) at
+            the profile depth levels (m²).
+        geom_floodplain_widths: Total top widths at the profile depth levels (m).
+        pit_slope_inertial: Outlet bed slope of pit and ocean reaches.
+        stage_buf: Stages of reaches and waterbodies (m).
+        lake_outflow_target_k: Reach receiving each waterbody outflow link.
+        lake_outflow_wb_id: Waterbody of each outflow link.
         g_dt_substep: Product of gravitational acceleration and substep duration (m/s).
         inv_dt_substep: Reciprocal of substep duration (1/s).
         sqrt_gravity: Square root of gravitational acceleration (m^(1/2)/s).
-        min_wet_depth_m: Minimum depth threshold below which flow is truncated to zero (meters).
+        min_wet_depth_m: Depth below which the flow is zero (m).
+
+    Returns:
+        Discharge at the end of the substep (m³/s).
     """
-    ds_boundary_type = topo.ds_boundary_type
-    ds_stage_idx = topo.ds_stage_idx
-    inertial_up_reach_idx = topo.inertial_up_reach_idx
-    inertial_up_offsets = topo.inertial_up_offsets
-    inertial_up_indices = topo.inertial_up_indices
+    boundary_type: int = ds_boundary_type[reach_idx]
+    water_stage_node: np.float32 = stage_buf[reach_idx]
+    inv_interface_len: np.float32 = geom_inbank[
+        reach_idx, GEOM_IN_INVERSE_INTERFACE_LENGTH
+    ]
 
-    geom_inbank = geom.geom_inbank
-    # flow section: the width profile without the dead storage
-    geom_floodplain_flow_areas = geom.geom_floodplain_flow_areas
-    geom_floodplain_widths = geom.geom_floodplain_widths
-    pit_slope_inertial = geom.pit_slope_inertial
+    effective_depth: np.float32 = np.float32(0.0)
+    water_slope: np.float32 = np.float32(0.0)
 
-    stage_buf = buffers.stage_buf
-    lake_outflow_target_k = wb.lake_outflow_target_k
-    lake_outflow_wb_id = wb.lake_outflow_wb_id
-
-    n_lake_links: int = len(lake_outflow_target_k)
-
-    for reach_idx in prange(n_inertial):
-        boundary_type: int = ds_boundary_type[reach_idx]
-        water_stage_node: np.float32 = stage_buf[reach_idx]
-        inv_interface_len: np.float32 = geom_inbank[
-            reach_idx, GEOM_IN_INVERSE_INTERFACE_LENGTH
+    if boundary_type == BOUNDARY_INTERNAL or boundary_type == BOUNDARY_LAKE:
+        # Internal reach or lake boundary
+        ds_idx: int = ds_stage_idx[reach_idx]
+        water_stage_ds: np.float32 = stage_buf[ds_idx]
+        max_bed: np.float32 = geom_inbank[
+            reach_idx, GEOM_IN_INTERFACE_BED_ELEVATION_MAX
         ]
+        max_stage: np.float32 = max(water_stage_node, water_stage_ds)
+        effective_depth = max(max_stage - max_bed, np.float32(0.0))
+        water_slope = (water_stage_ds - water_stage_node) * inv_interface_len
+    elif boundary_type == BOUNDARY_PIT or boundary_type == BOUNDARY_OCEAN:
+        # Open boundary reaches (no downstream water level available):
+        #   - BOUNDARY_PIT: inland outlet / domain edge (pit)
+        #   - BOUNDARY_OCEAN: coastal outlet to the sea (ocean pit)
+        bed_elev_node: np.float32 = geom_inbank[reach_idx, GEOM_IN_BED_ELEVATION]
+        effective_depth = max(water_stage_node - bed_elev_node, np.float32(0.0))
 
-        effective_depth: np.float32 = np.float32(0.0)
-        water_slope: np.float32 = np.float32(0.0)
-
-        reach_can_reverse: bool = False
-        if boundary_type == BOUNDARY_INTERNAL or boundary_type == BOUNDARY_LAKE:
-            # Internal reach or lake boundary
-            ds_idx: int = ds_stage_idx[reach_idx]
-            water_stage_ds: np.float32 = stage_buf[ds_idx]
-            max_bed: np.float32 = geom_inbank[
-                reach_idx, GEOM_IN_INTERFACE_BED_ELEVATION_MAX
+        # (a) Incoming surface slope from upstream reaches
+        max_upstream_slope: np.float32 = np.float32(0.0)
+        upstream_reach_k: int = inertial_up_reach_idx[reach_idx]
+        if upstream_reach_k >= 0:
+            upstream_stage: np.float32 = stage_buf[upstream_reach_k]
+            inv_up_dx: np.float32 = geom_inbank[
+                upstream_reach_k, GEOM_IN_INVERSE_INTERFACE_LENGTH
             ]
-            bed_elev_node: np.float32 = geom_inbank[reach_idx, GEOM_IN_BED_ELEVATION]
-            max_stage: np.float32 = max(water_stage_node, water_stage_ds)
-            effective_depth = max(max_stage - max_bed, np.float32(0.0))
-            water_slope = (water_stage_ds - water_stage_node) * inv_interface_len
-            reach_can_reverse = bool(
-                ALLOW_REVERSE_FLOW
-                and boundary_type == BOUNDARY_INTERNAL
-                and water_stage_ds > bed_elev_node
-            )
-        elif boundary_type == BOUNDARY_PIT or boundary_type == BOUNDARY_OCEAN:
-            # Open boundary reaches (no downstream water level available):
-            #   - BOUNDARY_PIT: inland outlet / domain edge (pit)
-            #   - BOUNDARY_OCEAN: coastal outlet to the sea (ocean pit)
-            bed_elev_node = geom_inbank[reach_idx, GEOM_IN_BED_ELEVATION]
-            effective_depth = max(water_stage_node - bed_elev_node, np.float32(0.0))
-
-            # (a) Incoming surface slope from upstream reaches
-            max_upstream_slope: np.float32 = np.float32(0.0)
-            upstream_reach_k: int = inertial_up_reach_idx[reach_idx]
-            if upstream_reach_k >= 0:
-                upstream_stage: np.float32 = stage_buf[upstream_reach_k]
-                inv_up_dx: np.float32 = geom_inbank[
-                    upstream_reach_k, GEOM_IN_INVERSE_INTERFACE_LENGTH
-                ]
-                s_up: np.float32 = (upstream_stage - water_stage_node) * inv_up_dx
-                if s_up > np.float32(0.0):
+            s_up: np.float32 = (upstream_stage - water_stage_node) * inv_up_dx
+            if s_up > np.float32(0.0):
+                max_upstream_slope = s_up
+        elif upstream_reach_k < -1:
+            for up_i in range(
+                -upstream_reach_k - 2, inertial_up_offsets[reach_idx + 1]
+            ):
+                u_k: int = inertial_up_indices[up_i]
+                upstream_stage = stage_buf[u_k]
+                inv_up_dx = geom_inbank[u_k, GEOM_IN_INVERSE_INTERFACE_LENGTH]
+                s_up = (upstream_stage - water_stage_node) * inv_up_dx
+                if s_up > max_upstream_slope:
                     max_upstream_slope = s_up
-            elif upstream_reach_k < -1:
-                start_up_idx: int = -upstream_reach_k - 2
-                end_up_idx: int = inertial_up_offsets[reach_idx + 1]
-                for up_i in range(start_up_idx, end_up_idx):
-                    u_k: int = inertial_up_indices[up_i]
-                    upstream_stage = stage_buf[u_k]
-                    inv_up_dx = geom_inbank[u_k, GEOM_IN_INVERSE_INTERFACE_LENGTH]
-                    s_up = (upstream_stage - water_stage_node) * inv_up_dx
-                    if s_up > max_upstream_slope:
-                        max_upstream_slope = s_up
 
-            # Also check incoming surface slope from upstream lakes/reservoirs:
-            if n_lake_links > 0:
-                for link_i in range(n_lake_links):
-                    if lake_outflow_target_k[link_i] == reach_idx:
-                        wb_id: int = lake_outflow_wb_id[link_i]
-                        wb_stage: np.float32 = stage_buf[n_inertial + wb_id]
-                        s_wb: np.float32 = (
-                            wb_stage - water_stage_node
-                        ) * inv_interface_len
-                        if s_wb > max_upstream_slope:
-                            max_upstream_slope = s_wb
+        # Also check incoming surface slope from upstream lakes/reservoirs:
+        for link_i in range(lake_outflow_target_k.size):
+            if lake_outflow_target_k[link_i] == reach_idx:
+                wb_stage: np.float32 = stage_buf[
+                    n_inertial + lake_outflow_wb_id[link_i]
+                ]
+                s_wb: np.float32 = (wb_stage - water_stage_node) * inv_interface_len
+                if s_wb > max_upstream_slope:
+                    max_upstream_slope = s_wb
 
-            # (b) Normal-depth boundary: the friction slope at the outlet equals the
-            # outlet bed slope, or the incoming water-surface slope when that is
-            # steeper. A free drawdown (h / dx) is not used, as it forces
-            # near-critical flow and drains the outlet reach too fast.
-            base_slope: np.float32 = pit_slope_inertial[reach_idx]
-            outflow_slope: np.float32 = max(max_upstream_slope, base_slope)
-            if boundary_type == BOUNDARY_OCEAN:
-                # (c) Ocean outlet: drop to sea level
-                sea_stage: np.float32 = np.float32(0.0)
-                if water_stage_node > sea_stage:
-                    sea_drop_slope: np.float32 = (
-                        water_stage_node - sea_stage
-                    ) * inv_interface_len
-                    outflow_slope = max(outflow_slope, sea_drop_slope)
-            water_slope = -outflow_slope
+        # (b) Normal-depth boundary: the friction slope at the outlet equals the
+        # outlet bed slope, or the incoming water-surface slope when that is
+        # steeper. A free drawdown (h / dx) is not used, as it forces
+        # near-critical flow and drains the outlet reach too fast.
+        base_slope: np.float32 = pit_slope_inertial[reach_idx]
+        outflow_slope: np.float32 = max(max_upstream_slope, base_slope)
+        if boundary_type == BOUNDARY_OCEAN:
+            # (c) Ocean outlet: drop to sea level
+            sea_stage: np.float32 = np.float32(0.0)
+            if water_stage_node > sea_stage:
+                sea_drop_slope: np.float32 = (
+                    water_stage_node - sea_stage
+                ) * inv_interface_len
+                outflow_slope = max(outflow_slope, sea_drop_slope)
+        water_slope = -outflow_slope
 
-        discharge: np.float32 = solve_inertial_momentum(
-            reach_idx=reach_idx,
-            effective_depth=effective_depth,
-            water_slope=water_slope,
-            curr_discharge=substep_discharge_m3_s[reach_idx],
-            min_wet_depth_m=min_wet_depth_m,
-            geom_inbank=geom_inbank,
-            geom_floodplain_areas=geom_floodplain_flow_areas,
-            geom_floodplain_widths=geom_floodplain_widths,
-            g_dt_substep=g_dt_substep,
-            sqrt_gravity=sqrt_gravity,
-            can_reverse=reach_can_reverse,
-            river_storage_m3_inertial=river_storage_m3_inertial,
-            inv_dt_substep=inv_dt_substep,
-        )
-        substep_discharge_m3_s[reach_idx] = discharge
-
-
-@njit(inline="always", cache=NUMBA_CACHE)
-def _apply_reverse_flow_limits(
-    n_inertial: int,
-    substep_discharge_m3_s: ArrayFloat32,
-    river_storage_m3_inertial: ArrayFloat64,
-    topo: InertialTopology,
-    buffers: SubstepBuffers,
-    dt_substep_f64: float,
-    inv_dt_substep: np.float32,
-) -> None:
-    """Scales back reverse flows proportionally if confluence demands exceed storage.
-
-    Args:
-        n_inertial: Number of reaches in local inertial domain.
-        substep_discharge_m3_s: Primary reach discharge array updated in-place (m³/s).
-        river_storage_m3_inertial: Reach water storage volume array (m³).
-        topo: Network connectivity and topological ordering structure.
-        buffers: Pre-allocated workspace scratch buffers.
-        dt_substep_f64: Duration of current adaptive sub-timestep as float64 (seconds).
-        inv_dt_substep: Reciprocal of substep duration (1/s).
-    """
-    if not ALLOW_REVERSE_FLOW:
-        return
-
-    has_reverse_flow: bool = False
-    for reach_idx in range(n_inertial):
-        if substep_discharge_m3_s[reach_idx] < np.float32(0.0):
-            has_reverse_flow = True
-            break
-
-    if not has_reverse_flow:
-        return
-
-    buffers.rev_demand_buf.fill(0.0)
-    for reach_idx in range(n_inertial):
-        q_cand: np.float32 = substep_discharge_m3_s[reach_idx]
-        if q_cand < np.float32(0.0):
-            ds_reach: int = topo.ds_inertial_k[reach_idx]
-            if ds_reach >= 0:
-                buffers.rev_demand_buf[ds_reach] += -q_cand
-
-    for reach_idx in range(n_inertial):
-        q_cand = substep_discharge_m3_s[reach_idx]
-        if q_cand < np.float32(0.0):
-            ds_reach = topo.ds_inertial_k[reach_idx]
-            if ds_reach >= 0:
-                tot_rev_demand: np.float32 = buffers.rev_demand_buf[ds_reach]
-                ds_storage: float = river_storage_m3_inertial[ds_reach]
-                q_ds: np.float32 = substep_discharge_m3_s[ds_reach]
-                ds_fwd_vol: float = (
-                    float(q_ds) * dt_substep_f64 if q_ds > np.float32(0.0) else 0.0
-                )
-                ds_avail_vol: float = max(ds_storage - ds_fwd_vol, 0.0)
-                if ds_avail_vol > 0.0 and tot_rev_demand > np.float32(0.0):
-                    max_tot_rev_rate: np.float32 = (
-                        np.float32(0.95) * np.float32(ds_avail_vol) * inv_dt_substep
-                    )
-                    if tot_rev_demand > max_tot_rev_rate:
-                        scale: np.float32 = max_tot_rev_rate / tot_rev_demand
-                        substep_discharge_m3_s[reach_idx] = q_cand * scale
-                else:
-                    substep_discharge_m3_s[reach_idx] = np.float32(0.0)
+    return solve_inertial_momentum(
+        reach_idx=reach_idx,
+        effective_depth=effective_depth,
+        water_slope=water_slope,
+        curr_discharge=substep_discharge_m3_s[reach_idx],
+        min_wet_depth_m=min_wet_depth_m,
+        geom_inbank=geom_inbank,
+        geom_floodplain_areas=geom_floodplain_flow_areas,
+        geom_floodplain_widths=geom_floodplain_widths,
+        g_dt_substep=g_dt_substep,
+        sqrt_gravity=sqrt_gravity,
+        can_reverse=False,
+        river_storage_m3_inertial=river_storage_m3_inertial,
+        inv_dt_substep=inv_dt_substep,
+    )
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
@@ -1177,217 +1148,338 @@ def _reach_room_for_stage_rise_m3(
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
-def _apply_confluence_inflow_limits(
+def _confluence_inflow_scale(
+    reach_idx: int,
+    own_outflow_m3_s: np.float32,
     substep_discharge_m3_s: ArrayFloat32,
+    stage_buf: ArrayFloat32,
+    inertial_up_reach_idx: ArrayInt32,
+    inertial_up_offsets: ArrayInt32,
+    inertial_up_indices: ArrayInt32,
+    kinematic_inflow_rate: ArrayFloat32,
     geom_inbank: TwoDArrayFloat32,
     geom_floodplain_areas: TwoDArrayFloat32,
     geom_floodplain_widths: TwoDArrayFloat32,
-    topo: InertialTopology,
-    buffers: SubstepBuffers,
     dt_substep_f32: np.float32,
-) -> None:
-    """Scales back incoming forward tributary discharges at confluences to prevent stage overshoots.
+) -> np.float32:
+    """Scale of the forward inflows of a confluence that prevents a stage overshoot.
 
     At river junctions where multiple reaches converge, simultaneously evaluating
     unconstrained momentum updates from all incoming tributaries can dump more volume
     than the confluence reach can accommodate in a single substep, causing non-physical
     stage overshoots and high-frequency numerical oscillations.
 
-    This function calculates the maximum physical absorption capacity of each confluence
-    reach—bounded by approaching upstream water stage and a maximum depth rise cap—and
-    proportionally scales down incoming forward tributary discharges if total inflow exceeds
-    that capacity. Unrouted water remains in upstream reaches, ensuring 100% mass conservation.
+    The absorption capacity of the confluence reach is bounded by the stage of the
+    approaching tributaries. When the total forward inflow exceeds it, the inflows are
+    scaled down proportionally; unrouted water remains in the upstream reaches, so
+    mass is conserved.
 
     Args:
-        substep_discharge_m3_s: Primary reach discharge array updated in-place (m³/s).
+        reach_idx: Confluence reach index.
+        own_outflow_m3_s: Outflow of the confluence reach (m³/s), after the limiter
+            of its downstream confluence when that comes earlier in the order.
+        substep_discharge_m3_s: Reach discharge after the momentum equation (m³/s).
+        stage_buf: Stages of reaches and waterbodies (m).
+        inertial_up_reach_idx: Single upstream reach, or -(offset + 2) for several.
+        inertial_up_offsets: CSR offsets of the upstream reaches.
+        inertial_up_indices: CSR upstream reach indices.
+        kinematic_inflow_rate: Inflow from upstream kinematic reaches (m³/s).
         geom_inbank: Compact 2D in-bank reach geometry table.
         geom_floodplain_areas: Storage areas (with the dead storage of depressions
             behind sills) at the 10 profile depth levels (m²).
-        geom_floodplain_widths: Precomputed total top widths at 10 fixed profile depth levels (meters).
-        topo: Network connectivity and topological ordering structure.
-        buffers: Pre-allocated workspace scratch buffers.
-        dt_substep_f32: Current adaptive sub-timestep duration (seconds).
+        geom_floodplain_widths: Total top widths at the 10 profile depth levels (m).
+        dt_substep_f32: Duration of the substep (seconds).
+
+    Returns:
+        Scale of the forward inflows, or -1 when they are not limited.
     """
-    confluence_reach_k: ArrayInt32 = topo.confluence_reach_k
-    n_confluences: int = len(confluence_reach_k)
-    if n_confluences == 0:
-        return
+    upstream_reach_k: int = inertial_up_reach_idx[reach_idx]
+    has_multiple_inertial: bool = upstream_reach_k < -1
+    has_inertial_and_kinematic: bool = upstream_reach_k >= 0 and kinematic_inflow_rate[
+        reach_idx
+    ] > np.float32(0.0)
+    if not (has_multiple_inertial or has_inertial_and_kinematic):
+        return np.float32(-1.0)
 
-    for conf_i in range(n_confluences):
-        reach_idx: int = confluence_reach_k[conf_i]
-        upstream_reach_k: int = topo.inertial_up_reach_idx[reach_idx]
-        has_multiple_inertial: bool = upstream_reach_k < -1
-        has_inertial_and_kinematic: bool = (
-            upstream_reach_k >= 0
-            and buffers.kinematic_inflow_rate_inertial[reach_idx] > np.float32(0.0)
-        )
+    tot_inertial_inflow: np.float32 = np.float32(0.0)
+    max_up_stage: np.float32 = np.float32(-1e9)
+    if has_multiple_inertial:
+        for up_i in range(-upstream_reach_k - 2, inertial_up_offsets[reach_idx + 1]):
+            u_k: int = inertial_up_indices[up_i]
+            q_up: np.float32 = substep_discharge_m3_s[u_k]
+            if q_up > np.float32(0.0):
+                tot_inertial_inflow += q_up
+                u_stage: np.float32 = stage_buf[u_k]
+                if u_stage > max_up_stage:
+                    max_up_stage = u_stage
+    else:
+        q_up_single: np.float32 = substep_discharge_m3_s[upstream_reach_k]
+        if q_up_single > np.float32(0.0):
+            tot_inertial_inflow = q_up_single
+            max_up_stage = stage_buf[upstream_reach_k]
 
-        if not (has_multiple_inertial or has_inertial_and_kinematic):
-            continue
+    if tot_inertial_inflow <= np.float32(0.0):
+        return np.float32(-1.0)
 
-        tot_inertial_inflow: np.float32 = np.float32(0.0)
-        max_up_stage: np.float32 = np.float32(-1e9)
+    stage_c: np.float32 = stage_buf[reach_idx]
+    bed_c: np.float32 = geom_inbank[reach_idx, GEOM_IN_BED_ELEVATION]
+    depth_c: np.float32 = max(stage_c - bed_c, np.float32(0.0))
 
-        if has_multiple_inertial:
-            start_up_idx: int = -upstream_reach_k - 2
-            end_up_idx: int = topo.inertial_up_offsets[reach_idx + 1]
-            for up_i in range(start_up_idx, end_up_idx):
-                u_k: int = topo.inertial_up_indices[up_i]
-                q_up: np.float32 = substep_discharge_m3_s[u_k]
-                if q_up > np.float32(0.0):
-                    tot_inertial_inflow += q_up
-                    u_stage: np.float32 = buffers.stage_buf[u_k]
-                    if u_stage > max_up_stage:
-                        max_up_stage = u_stage
-        else:
-            u_k_single: int = upstream_reach_k
-            q_up_single: np.float32 = substep_discharge_m3_s[u_k_single]
-            if q_up_single > np.float32(0.0):
-                tot_inertial_inflow = q_up_single
-                max_up_stage = buffers.stage_buf[u_k_single]
+    # Water cannot flow into the confluence reach to raise its stage above the
+    # feeding tributaries.
+    delta_z_max: np.float32 = max(max_up_stage - stage_c, np.float32(0.0))
+    delta_v_cap: np.float32 = _reach_room_for_stage_rise_m3(
+        reach_idx=reach_idx,
+        depth_m=depth_c,
+        delta_z_m=delta_z_max,
+        geom_inbank=geom_inbank,
+        geom_floodplain_areas=geom_floodplain_areas,
+        geom_floodplain_widths=geom_floodplain_widths,
+    )
 
-        if tot_inertial_inflow <= np.float32(0.0):
-            continue
-
-        stage_c: np.float32 = buffers.stage_buf[reach_idx]
-        bed_c: np.float32 = geom_inbank[reach_idx, GEOM_IN_BED_ELEVATION]
-        depth_c: np.float32 = max(stage_c - bed_c, np.float32(0.0))
-
-        # Confluence absorption capacity is bounded by approaching upstream water stage.
-        # Water cannot flow into the confluence reach to raise its stage above the feeding tributaries.
-        delta_z_max: np.float32 = max(max_up_stage - stage_c, np.float32(0.0))
-
-        delta_v_cap: np.float32 = _reach_room_for_stage_rise_m3(
-            reach_idx=reach_idx,
-            depth_m=depth_c,
-            delta_z_m=delta_z_max,
-            geom_inbank=geom_inbank,
-            geom_floodplain_areas=geom_floodplain_areas,
-            geom_floodplain_widths=geom_floodplain_widths,
-        )
-
-        q_out_c: np.float32 = substep_discharge_m3_s[reach_idx]
-        outflow_vol_c: np.float32 = (
-            q_out_c * dt_substep_f32 if q_out_c > np.float32(0.0) else np.float32(0.0)
-        )
-        kin_inflow_vol: np.float32 = (
-            buffers.kinematic_inflow_rate_inertial[reach_idx] * dt_substep_f32
-        )
-        v_in_avail: np.float32 = max(
-            delta_v_cap + outflow_vol_c - kin_inflow_vol, np.float32(0.0)
-        )
-        v_in_proposed: np.float32 = tot_inertial_inflow * dt_substep_f32
-
-        if v_in_proposed > v_in_avail:
-            scale: np.float32 = v_in_avail / v_in_proposed
-            if has_multiple_inertial:
-                start_up_idx_s = -upstream_reach_k - 2
-                end_up_idx_s = topo.inertial_up_offsets[reach_idx + 1]
-                for up_i in range(start_up_idx_s, end_up_idx_s):
-                    u_k_idx: int = topo.inertial_up_indices[up_i]
-                    q_cand: np.float32 = substep_discharge_m3_s[u_k_idx]
-                    if q_cand > np.float32(0.0):
-                        substep_discharge_m3_s[u_k_idx] = q_cand * scale
-            else:
-                u_k_single_idx: int = upstream_reach_k
-                q_cand_s: np.float32 = substep_discharge_m3_s[u_k_single_idx]
-                if q_cand_s > np.float32(0.0):
-                    substep_discharge_m3_s[u_k_single_idx] = q_cand_s * scale
+    outflow_vol_c: np.float32 = (
+        own_outflow_m3_s * dt_substep_f32
+        if own_outflow_m3_s > np.float32(0.0)
+        else np.float32(0.0)
+    )
+    kin_inflow_vol: np.float32 = kinematic_inflow_rate[reach_idx] * dt_substep_f32
+    v_in_avail: np.float32 = max(
+        delta_v_cap + outflow_vol_c - kin_inflow_vol, np.float32(0.0)
+    )
+    v_in_proposed: np.float32 = tot_inertial_inflow * dt_substep_f32
+    if v_in_proposed > v_in_avail:
+        return v_in_avail / v_in_proposed
+    return np.float32(-1.0)
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
-def _route_inertial_retention(
+def _limited_confluence_inflow_scale(
+    reach_idx: int,
+    chain: ArrayInt32,
+    substep_discharge_m3_s: ArrayFloat32,
+    confluence_chain_ds_k: ArrayInt32,
+    stage_buf: ArrayFloat32,
+    inertial_up_reach_idx: ArrayInt32,
+    inertial_up_offsets: ArrayInt32,
+    inertial_up_indices: ArrayInt32,
+    kinematic_inflow_rate: ArrayFloat32,
+    geom_inbank: TwoDArrayFloat32,
+    geom_floodplain_areas: TwoDArrayFloat32,
+    geom_floodplain_widths: TwoDArrayFloat32,
+    dt_substep_f32: np.float32,
+) -> np.float32:
+    """Inflow scale of a confluence as in a serial loop over the confluences.
+
+    In the serial confluence order, a confluence whose downstream confluence comes
+    earlier sees its own outflow already scaled by that downstream limiter, which may
+    in turn depend on its own downstream confluence. This follows that chain down to
+    its end and evaluates the limiters back up, so the result equals the serial loop.
+
+    Args:
+        reach_idx: Confluence reach index.
+        chain: Scratch array of at least the longest chain length.
+        substep_discharge_m3_s: Reach discharge after the momentum equation (m³/s).
+        confluence_chain_ds_k: Downstream confluence that limits the outflow of a
+            confluence earlier in the order, or -1 (TeamSchedule).
+        stage_buf: Stages of reaches and waterbodies (m).
+        inertial_up_reach_idx: Single upstream reach, or -(offset + 2) for several.
+        inertial_up_offsets: CSR offsets of the upstream reaches.
+        inertial_up_indices: CSR upstream reach indices.
+        kinematic_inflow_rate: Inflow from upstream kinematic reaches (m³/s).
+        geom_inbank: Compact 2D in-bank reach geometry table.
+        geom_floodplain_areas: Storage areas at the profile depth levels (m²).
+        geom_floodplain_widths: Total top widths at the profile depth levels (m).
+        dt_substep_f32: Duration of the substep (seconds).
+
+    Returns:
+        Scale of the forward inflows, or -1 when they are not limited.
+    """
+    # Walk down while the outflow is positive (only a positive outflow is scaled).
+    chain_length: int = 0
+    current_k: int = reach_idx
+    while confluence_chain_ds_k[current_k] >= 0 and substep_discharge_m3_s[
+        current_k
+    ] > np.float32(0.0):
+        current_k = confluence_chain_ds_k[current_k]
+        chain[chain_length] = current_k
+        chain_length += 1
+
+    # Evaluate the limiters from the end of the chain back up to this confluence.
+    scale: np.float32 = np.float32(-1.0)
+    for i in range(chain_length - 1, -1, -1):
+        chain_k: int = chain[i]
+        own_outflow: np.float32 = substep_discharge_m3_s[chain_k]
+        if scale >= np.float32(0.0) and own_outflow > np.float32(0.0):
+            own_outflow = own_outflow * scale
+        scale = _confluence_inflow_scale(
+            chain_k,
+            own_outflow,
+            substep_discharge_m3_s,
+            stage_buf,
+            inertial_up_reach_idx,
+            inertial_up_offsets,
+            inertial_up_indices,
+            kinematic_inflow_rate,
+            geom_inbank,
+            geom_floodplain_areas,
+            geom_floodplain_widths,
+            dt_substep_f32,
+        )
+    own_outflow = substep_discharge_m3_s[reach_idx]
+    if scale >= np.float32(0.0) and own_outflow > np.float32(0.0):
+        own_outflow = own_outflow * scale
+    return _confluence_inflow_scale(
+        reach_idx,
+        own_outflow,
+        substep_discharge_m3_s,
+        stage_buf,
+        inertial_up_reach_idx,
+        inertial_up_offsets,
+        inertial_up_indices,
+        kinematic_inflow_rate,
+        geom_inbank,
+        geom_floodplain_areas,
+        geom_floodplain_widths,
+        dt_substep_f32,
+    )
+
+
+@njit(inline="always", cache=NUMBA_CACHE)
+def _apply_confluence_inflow_scale(
+    reach_idx: int,
+    scale: np.float32,
+    substep_discharge_m3_s: ArrayFloat32,
+    inertial_up_reach_idx: ArrayInt32,
+    inertial_up_offsets: ArrayInt32,
+    inertial_up_indices: ArrayInt32,
+) -> None:
+    """Scales the forward inflows of a confluence (nothing when scale is negative).
+
+    Args:
+        reach_idx: Confluence reach index.
+        scale: Scale from _limited_confluence_inflow_scale.
+        substep_discharge_m3_s: Reach discharge, updated in place (m³/s).
+        inertial_up_reach_idx: Single upstream reach, or -(offset + 2) for several.
+        inertial_up_offsets: CSR offsets of the upstream reaches.
+        inertial_up_indices: CSR upstream reach indices.
+    """
+    if scale < np.float32(0.0):
+        return
+    upstream_reach_k: int = inertial_up_reach_idx[reach_idx]
+    if upstream_reach_k < -1:
+        for up_i in range(-upstream_reach_k - 2, inertial_up_offsets[reach_idx + 1]):
+            u_k: int = inertial_up_indices[up_i]
+            q_cand: np.float32 = substep_discharge_m3_s[u_k]
+            if q_cand > np.float32(0.0):
+                substep_discharge_m3_s[u_k] = q_cand * scale
+    else:
+        q_cand_s: np.float32 = substep_discharge_m3_s[upstream_reach_k]
+        if q_cand_s > np.float32(0.0):
+            substep_discharge_m3_s[upstream_reach_k] = q_cand_s * scale
+
+
+@njit(inline="always", cache=NUMBA_CACHE)
+def _route_retention_link(
+    reach_idx: int,
+    retention_id: int,
     substep_discharge_m3_s: ArrayFloat32,
     previous_discharge_m3_s_inertial: ArrayFloat32,
     sideflow_m3_inertial: ArrayFloat32,
     river_storage_m3_inertial: ArrayFloat64,
-    ret: RetentionCoupling,
-    buffers: SubstepBuffers,
+    ret_storage_m3: ArrayFloat32,
+    ret_inflow_m3: ArrayFloat32,
+    ret_outflow_m3: ArrayFloat32,
+    ret_max_storage_m3: ArrayFloat32,
+    ret_controlled: ArrayBool,
+    ret_activation_threshold_m3_s: ArrayFloat32,
+    release_threshold_factor: np.float32,
+    retention_inflow_limit_sub_buf: ArrayFloat64,
+    retention_max_outflow_limit_sub_buf: ArrayFloat64,
     substep_fraction_f32: np.float32,
     inv_dt_substep: np.float32,
     dt_substep: np.float32,
 ) -> None:
-    """Routes flood basin intake diversions and releases for coupled retention basins.
+    """Routes the intake diversion and release of a retention basin at one reach.
 
     Args:
-        substep_discharge_m3_s: Primary reach discharge array (m³/s).
-        previous_discharge_m3_s_inertial: Reach discharge from previous macro timestep (m³/s).
-        sideflow_m3_inertial: Macro-timestep lateral sideflow volume (m³).
-        river_storage_m3_inertial: Reach water storage volume array (m³).
-        ret: Flood retention basin state arrays and parameters.
-        buffers: Pre-allocated workspace scratch buffers.
-        substep_fraction_f32: Fraction of macro timestep represented by current substep.
+        reach_idx: Inertial reach of the link.
+        retention_id: Retention basin of the link.
+        substep_discharge_m3_s: Reach discharge, updated in place (m³/s).
+        previous_discharge_m3_s_inertial: Reach discharge of the previous routing
+            timestep (m³/s).
+        sideflow_m3_inertial: Lateral inflow per routing timestep (m³).
+        river_storage_m3_inertial: Reach storage, updated in place (m³).
+        ret_storage_m3: Storage per basin, updated in place (m³).
+        ret_inflow_m3: Diverted volume accumulator per basin (m³).
+        ret_outflow_m3: Released volume accumulator per basin (m³).
+        ret_max_storage_m3: Capacity per basin (m³).
+        ret_controlled: Whether each basin is controlled.
+        ret_activation_threshold_m3_s: Discharge above which a basin takes water (m³/s).
+        release_threshold_factor: Fraction of the activation threshold below which a
+            basin releases water.
+        retention_inflow_limit_sub_buf: Intake limit per basin in this substep (m³).
+        retention_max_outflow_limit_sub_buf: Release limit per basin in this substep (m³).
+        substep_fraction_f32: Fraction of the routing timestep in this substep.
         inv_dt_substep: Reciprocal of substep duration (1/s).
-        dt_substep: Duration of current adaptive sub-timestep (seconds).
+        dt_substep: Duration of the substep (seconds).
     """
-    n_ret_inertial: int = len(ret.inertial_retention_k)
-    if n_ret_inertial > 0:
-        for idx in range(n_ret_inertial):
-            reach_idx: int = ret.inertial_retention_k[idx]
-            retention_id: int = ret.inertial_retention_id[idx]
-            discharge_positive: np.float32 = max(
-                substep_discharge_m3_s[reach_idx], np.float32(0.0)
-            )
-            sideflow_sub: np.float32 = (
-                sideflow_m3_inertial[reach_idx] * substep_fraction_f32
-            )
-            avail_flow_rate: np.float32 = (
-                sideflow_sub * inv_dt_substep
-            ) + discharge_positive
-            inflow_limit: float = buffers.retention_inflow_limit_sub_buf[retention_id]
-            max_outflow_limit: float = buffers.retention_max_outflow_limit_sub_buf[
-                retention_id
-            ]
-            # The intake can at most take the water in the reach: the flow passing
-            # in this substep, limited by the stored volume it is drawn from.
-            river_volume_substep: np.float32 = min(
-                avail_flow_rate * dt_substep,
-                np.float32(max(river_storage_m3_inertial[reach_idx], 0.0)),
-            )
-            previous_discharge: np.float32 = max(
-                previous_discharge_m3_s_inertial[reach_idx], np.float32(0.0)
-            )
-            is_rising_limb: bool = bool(avail_flow_rate > previous_discharge)
+    discharge_positive: np.float32 = max(
+        substep_discharge_m3_s[reach_idx], np.float32(0.0)
+    )
+    sideflow_sub: np.float32 = sideflow_m3_inertial[reach_idx] * substep_fraction_f32
+    avail_flow_rate: np.float32 = (sideflow_sub * inv_dt_substep) + discharge_positive
+    inflow_limit: float = retention_inflow_limit_sub_buf[retention_id]
+    max_outflow_limit: float = retention_max_outflow_limit_sub_buf[retention_id]
+    # The intake can at most take the water in the reach: the flow passing
+    # in this substep, limited by the stored volume it is drawn from.
+    river_volume_substep: np.float32 = min(
+        avail_flow_rate * dt_substep,
+        np.float32(max(river_storage_m3_inertial[reach_idx], 0.0)),
+    )
+    previous_discharge: np.float32 = max(
+        previous_discharge_m3_s_inertial[reach_idx], np.float32(0.0)
+    )
+    is_rising_limb: bool = bool(avail_flow_rate > previous_discharge)
 
-            (
-                diverted_vol,
-                released_vol,
-                ret.storage_m3[retention_id],
-                river_volume_substep,
-            ) = compute_retention_routing(
-                dt=dt_substep,
-                river_volume_m3=river_volume_substep,
-                discharge_before_diversion_m3_s=avail_flow_rate,
-                is_rising_limb=is_rising_limb,
-                retention_storage_m3=ret.storage_m3[retention_id],
-                retention_max_storage_m3=ret.max_storage_m3[retention_id],
-                controlled_retention=ret.controlled_retention[retention_id],
-                activation_threshold_m3_s=ret.activation_threshold_m3_s[retention_id],
-                release_threshold_factor=ret.release_threshold_factor,
-                inflow_limit_m3=np.float32(inflow_limit),
-                max_outflow_limit_m3=np.float32(max_outflow_limit),
-            )
+    (
+        diverted_vol,
+        released_vol,
+        ret_storage_m3[retention_id],
+        river_volume_substep,
+    ) = compute_retention_routing(
+        dt=dt_substep,
+        river_volume_m3=river_volume_substep,
+        discharge_before_diversion_m3_s=avail_flow_rate,
+        is_rising_limb=is_rising_limb,
+        retention_storage_m3=ret_storage_m3[retention_id],
+        retention_max_storage_m3=ret_max_storage_m3[retention_id],
+        controlled_retention=ret_controlled[retention_id],
+        activation_threshold_m3_s=ret_activation_threshold_m3_s[retention_id],
+        release_threshold_factor=release_threshold_factor,
+        inflow_limit_m3=np.float32(inflow_limit),
+        max_outflow_limit_m3=np.float32(max_outflow_limit),
+    )
 
-            ret.inflow_m3[retention_id] += diverted_vol
-            ret.outflow_m3[retention_id] += released_vol
+    ret_inflow_m3[retention_id] += diverted_vol
+    ret_outflow_m3[retention_id] += released_vol
 
-            # The diverted water is taken from the reach: it intercepts the flow
-            # leaving the reach, so the outflow is reduced by the diverted volume
-            # (as far as the outflow allows) and the diverted volume leaves the
-            # reach storage. The diversion is bounded by the stored volume and the
-            # outflow by what remains, so no water is created.
-            outflow_vol: np.float32 = discharge_positive * dt_substep
-            diverted_from_outflow: np.float32 = min(diverted_vol, outflow_vol)
-            if diverted_from_outflow > np.float32(0.0):
-                substep_discharge_m3_s[reach_idx] = (
-                    discharge_positive - diverted_from_outflow * inv_dt_substep
-                )
-            river_storage_m3_inertial[reach_idx] += float(released_vol - diverted_vol)
+    # The diverted water is taken from the reach: it intercepts the flow
+    # leaving the reach, so the outflow is reduced by the diverted volume
+    # (as far as the outflow allows) and the diverted volume leaves the
+    # reach storage. The diversion is bounded by the stored volume and the
+    # outflow by what remains, so no water is created.
+    outflow_vol: np.float32 = discharge_positive * dt_substep
+    diverted_from_outflow: np.float32 = min(diverted_vol, outflow_vol)
+    if diverted_from_outflow > np.float32(0.0):
+        substep_discharge_m3_s[reach_idx] = (
+            discharge_positive - diverted_from_outflow * inv_dt_substep
+        )
+    river_storage_m3_inertial[reach_idx] += float(released_vol - diverted_vol)
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
-def _update_continuity_and_cfl(
-    n_inertial: int,
+def _update_reach_continuity_and_cfl(
+    reach_idx: int,
     substep_discharge_m3_s: ArrayFloat32,
     kinematic_inflow_rate: ArrayFloat32,
     sideflow_m3_inertial: ArrayFloat32,
@@ -1397,235 +1489,169 @@ def _update_continuity_and_cfl(
     over_abstraction_m3_inertial: ArrayFloat32,
     actual_evaporation_m3_inertial: ArrayFloat32,
     actual_transmission_loss_m3_inertial: ArrayFloat32,
-    geom: InertialGeometry,
-    topo: InertialTopology,
-    buffers: SubstepBuffers,
+    inertial_up_reach_idx: ArrayInt32,
+    inertial_up_offsets: ArrayInt32,
+    inertial_up_indices: ArrayInt32,
+    geom_inbank: TwoDArrayFloat32,
+    geom_floodplain_areas: TwoDArrayFloat32,
+    geom_floodplain_widths: TwoDArrayFloat32,
+    geom_cfl: TwoDArrayFloat32,
+    wb_release_volume_substep: ArrayFloat32,
+    discharge_vol_sum_inertial: ArrayFloat32,
+    stage_buf: ArrayFloat32,
     dt_substep: np.float32,
     dt_f32: np.float32,
     inv_dt_substep: np.float32,
-    gravity_acceleration: np.float32,
-    block_min_buf: ArrayFloat32,
+    inv_dt_macro: np.float32,
 ) -> np.float32:
-    """Updates mass continuity, abstraction, evaporation, water stage, and evaluates CFL timestep limits.
-
-    Tracks the minimum CFL timestep inline using thread-block local reduction to avoid separate memory passes.
+    """Updates storage, abstraction, losses and stage of a reach and returns its CFL timestep.
 
     Args:
-        n_inertial: Number of reaches in local inertial domain.
-        substep_discharge_m3_s: Primary reach discharge array (m³/s).
-        kinematic_inflow_rate: Upstream inflow rates from kinematic domain (m³/s).
-        sideflow_m3_inertial: Macro-timestep lateral sideflow volume (m³).
-        evaporation_m3_inertial: Macro-timestep potential channel evaporation volume (m³).
-        transmission_loss_m3_inertial: Macro-timestep potential river transmission loss volume (m³).
-        river_storage_m3_inertial: Primary reach water storage volume array (m³).
-        over_abstraction_m3_inertial: Output over-abstraction deficit volume accumulator (m³).
-        actual_evaporation_m3_inertial: Output actual evaporation volume accumulator (m³).
-        actual_transmission_loss_m3_inertial: Output actual transmission loss volume accumulator (m³).
-        geom: Static channel and floodplain geometry lookup tables.
-        topo: Network connectivity and topological ordering structure.
-        buffers: Pre-allocated workspace scratch buffers.
-        dt_substep: Duration of current adaptive sub-timestep (seconds).
-        dt_f32: Macro routing timestep duration (seconds).
+        reach_idx: Reach index within the local inertial domain.
+        substep_discharge_m3_s: Reach discharge of the substep (m³/s).
+        kinematic_inflow_rate: Inflow from upstream kinematic reaches (m³/s).
+        sideflow_m3_inertial: Lateral flow per routing timestep (m³).
+        evaporation_m3_inertial: Potential channel evaporation per routing timestep (m³).
+        transmission_loss_m3_inertial: Potential transmission loss per routing timestep (m³).
+        river_storage_m3_inertial: Reach storage, updated in place (m³).
+        over_abstraction_m3_inertial: Unmet abstraction accumulator (m³).
+        actual_evaporation_m3_inertial: Actual evaporation accumulator (m³).
+        actual_transmission_loss_m3_inertial: Actual transmission loss accumulator (m³).
+        inertial_up_reach_idx: Single upstream reach, or -(offset + 2) for several.
+        inertial_up_offsets: CSR offsets of the upstream reaches.
+        inertial_up_indices: CSR upstream reach indices.
+        geom_inbank: Compact 2D in-bank reach geometry table.
+        geom_floodplain_areas: Storage areas at the profile depth levels (m²).
+        geom_floodplain_widths: Total top widths at the profile depth levels (m).
+        geom_cfl: CFL geometry table.
+        wb_release_volume_substep: Waterbody release into each reach in this substep (m³).
+        discharge_vol_sum_inertial: Outflow volume accumulator per reach (m³).
+        stage_buf: Stages of reaches and waterbodies, updated in place (m).
+        dt_substep: Duration of the substep (seconds).
+        dt_f32: Routing timestep (seconds).
         inv_dt_substep: Reciprocal of substep duration (1/s).
-        gravity_acceleration: Gravitational acceleration constant (m/s²).
-        block_min_buf: Thread-block reduction workspace scratch buffer.
+        inv_dt_macro: Reciprocal of the routing timestep (1/s).
 
     Returns:
-        Minimum CFL stability timestep duration across all domain reaches (seconds).
+        Stable CFL timestep of the reach (seconds).
     """
-    inertial_up_reach_idx = topo.inertial_up_reach_idx
-    inertial_up_offsets = topo.inertial_up_offsets
-    inertial_up_indices = topo.inertial_up_indices
+    upstream_reach_idx: int = inertial_up_reach_idx[reach_idx]
+    incoming_upstream_inertial: np.float32 = np.float32(0.0)
+    rev_outflow_upstream: np.float32 = np.float32(0.0)
 
-    geom_inbank = geom.geom_inbank
-    geom_floodplain_areas = geom.geom_floodplain_areas
-    geom_floodplain_widths = geom.geom_floodplain_widths
-    geom_cfl = geom.geom_cfl
+    if upstream_reach_idx >= 0:
+        q_up: np.float32 = substep_discharge_m3_s[upstream_reach_idx]
+        if q_up >= np.float32(0.0):
+            incoming_upstream_inertial += q_up
+        else:
+            rev_outflow_upstream += -q_up
+    elif upstream_reach_idx < -1:
+        for idx in range(-upstream_reach_idx - 2, inertial_up_offsets[reach_idx + 1]):
+            q_up = substep_discharge_m3_s[inertial_up_indices[idx]]
+            if q_up >= np.float32(0.0):
+                incoming_upstream_inertial += q_up
+            else:
+                rev_outflow_upstream += -q_up
 
-    wb_release_volume_substep = buffers.wb_release_volume_substep
-    discharge_vol_sum_inertial = buffers.discharge_vol_sum_inertial
-    stage_buf = buffers.stage_buf
+    outflow_rate: np.float32 = substep_discharge_m3_s[reach_idx]
+    if outflow_rate >= np.float32(0.0):
+        outflow_downstream: np.float32 = outflow_rate
+        incoming_downstream_rev: np.float32 = np.float32(0.0)
+    else:
+        outflow_downstream = np.float32(0.0)
+        incoming_downstream_rev = -outflow_rate
 
-    stride: int = (
-        REDUCTION_BLOCK_STRIDE
-        if len(block_min_buf) >= REDUCTION_NUM_BLOCKS * REDUCTION_BLOCK_STRIDE
-        else 1
+    incoming_kinematic: np.float32 = kinematic_inflow_rate[reach_idx]
+    wb_inflow_rate: np.float32 = wb_release_volume_substep[reach_idx] * inv_dt_substep
+
+    sideflow_rate: np.float32 = sideflow_m3_inertial[reach_idx] * inv_dt_macro
+    if sideflow_rate >= np.float32(0.0):
+        sideflow_in: np.float32 = sideflow_rate
+        sideflow_out: np.float32 = np.float32(0.0)
+    else:
+        sideflow_in = np.float32(0.0)
+        sideflow_out = -sideflow_rate
+
+    inflow_rate: np.float32 = (
+        incoming_kinematic + incoming_upstream_inertial - rev_outflow_upstream
     )
-    n_blocks: int = min(len(block_min_buf) // stride, n_inertial)
-    if n_blocks <= 0:
-        n_blocks = 1
-    block_size: int = (n_inertial + n_blocks - 1) // n_blocks
+    net_flow_volume: np.float32 = (
+        inflow_rate - outflow_rate
+    ) * dt_substep + wb_release_volume_substep[reach_idx]
+    sideflow_volume: np.float32 = sideflow_rate * dt_substep
+    current_storage: float = river_storage_m3_inertial[reach_idx]
 
-    inv_dt_macro: np.float32 = np.float32(1.0) / dt_f32
-
-    for b in prange(n_blocks):
-        start_idx: int = b * block_size
-        end_idx: int = min(start_idx + block_size, n_inertial)
-        b_min: np.float32 = dt_f32
-
-        for reach_idx in range(start_idx, end_idx):
-            # Accumulate upstream tributary flux (decomposed into forward inflow and reverse outflow)
-            upstream_reach_idx: int = inertial_up_reach_idx[reach_idx]
-            incoming_upstream_inertial: np.float32 = np.float32(0.0)
-            rev_outflow_upstream: np.float32 = np.float32(0.0)
-
-            if upstream_reach_idx >= 0:
-                q_up: np.float32 = substep_discharge_m3_s[upstream_reach_idx]
-                if q_up >= np.float32(0.0):
-                    incoming_upstream_inertial += q_up
-                else:
-                    rev_outflow_upstream += -q_up
-            elif upstream_reach_idx < -1:
-                start_up: int = -upstream_reach_idx - 2
-                end_up: int = inertial_up_offsets[reach_idx + 1]
-                for idx in range(start_up, end_up):
-                    u_reach: int = inertial_up_indices[idx]
-                    q_up = substep_discharge_m3_s[u_reach]
-                    if q_up >= np.float32(0.0):
-                        incoming_upstream_inertial += q_up
-                    else:
-                        rev_outflow_upstream += -q_up
-
-            outflow_rate: np.float32 = substep_discharge_m3_s[reach_idx]
-            if outflow_rate >= np.float32(0.0):
-                outflow_downstream: np.float32 = outflow_rate
-                incoming_downstream_rev: np.float32 = np.float32(0.0)
-            else:
-                outflow_downstream = np.float32(0.0)
-                incoming_downstream_rev = -outflow_rate
-
-            incoming_kinematic: np.float32 = kinematic_inflow_rate[reach_idx]
-            wb_inflow_rate: np.float32 = (
-                wb_release_volume_substep[reach_idx] * inv_dt_substep
+    if sideflow_volume < np.float32(0.0):
+        abstraction_demand: np.float32 = -sideflow_volume
+        available_for_abstraction: np.float32 = max(
+            np.float32(current_storage) + net_flow_volume, np.float32(0.0)
+        )
+        if abstraction_demand > available_for_abstraction:
+            over_abstraction_m3_inertial[reach_idx] += (
+                abstraction_demand - available_for_abstraction
             )
+            sideflow_volume = -available_for_abstraction
 
-            sideflow_rate: np.float32 = sideflow_m3_inertial[reach_idx] * inv_dt_macro
-            if sideflow_rate >= np.float32(0.0):
-                sideflow_in: np.float32 = sideflow_rate
-                sideflow_out: np.float32 = np.float32(0.0)
-            else:
-                sideflow_in = np.float32(0.0)
-                sideflow_out = -sideflow_rate
+    new_storage: float = max(
+        current_storage + float(net_flow_volume + sideflow_volume), 0.0
+    )
 
-            # 1. Continuity & storage update
-            inflow_rate: np.float32 = (
-                incoming_kinematic + incoming_upstream_inertial - rev_outflow_upstream
-            )
-            net_flow_volume: np.float32 = (
-                inflow_rate - outflow_rate
-            ) * dt_substep + wb_release_volume_substep[reach_idx]
-            sideflow_volume: np.float32 = sideflow_rate * dt_substep
-            current_storage: float = river_storage_m3_inertial[reach_idx]
+    evaporation_volume: np.float32 = (
+        evaporation_m3_inertial[reach_idx] * inv_dt_macro
+    ) * dt_substep
+    actual_evaporation: np.float32 = min(evaporation_volume, np.float32(new_storage))
+    actual_evaporation_m3_inertial[reach_idx] += actual_evaporation
+    new_storage = max(new_storage - float(actual_evaporation), 0.0)
 
-            if sideflow_volume < np.float32(0.0):
-                abstraction_demand: np.float32 = -sideflow_volume
-                available_for_abstraction: np.float32 = max(
-                    np.float32(current_storage) + net_flow_volume, np.float32(0.0)
-                )
-                if abstraction_demand > available_for_abstraction:
-                    over_abstraction_m3_inertial[reach_idx] += (
-                        abstraction_demand - available_for_abstraction
-                    )
-                    sideflow_volume = -available_for_abstraction
+    trans_loss_volume: np.float32 = (
+        transmission_loss_m3_inertial[reach_idx] * inv_dt_macro
+    ) * dt_substep
+    actual_trans_loss: np.float32 = min(trans_loss_volume, np.float32(new_storage))
+    actual_transmission_loss_m3_inertial[reach_idx] += actual_trans_loss
+    new_storage = max(new_storage - float(actual_trans_loss), 0.0)
 
-            new_storage: float = max(
-                current_storage + float(net_flow_volume + sideflow_volume), 0.0
-            )
+    river_storage_m3_inertial[reach_idx] = new_storage
+    discharge_vol_sum_inertial[reach_idx] += outflow_rate * dt_substep
 
-            evaporation_volume: np.float32 = (
-                evaporation_m3_inertial[reach_idx] * inv_dt_macro
-            ) * dt_substep
-            actual_evaporation: np.float32 = min(
-                evaporation_volume, np.float32(new_storage)
-            )
-            actual_evaporation_m3_inertial[reach_idx] += actual_evaporation
-            new_storage = max(new_storage - float(actual_evaporation), 0.0)
+    reach_volume: np.float32 = np.float32(new_storage)
+    stage, h_vol = _compute_reach_stage_and_cfl_depth(
+        reach_idx,
+        reach_volume,
+        geom_inbank,
+        geom_floodplain_areas,
+        geom_floodplain_widths,
+    )
+    stage_buf[reach_idx] = stage
 
-            trans_loss_volume: np.float32 = (
-                transmission_loss_m3_inertial[reach_idx] * inv_dt_macro
-            ) * dt_substep
-            actual_trans_loss: np.float32 = min(
-                trans_loss_volume, np.float32(new_storage)
-            )
-            actual_transmission_loss_m3_inertial[reach_idx] += actual_trans_loss
-            new_storage = max(new_storage - float(actual_trans_loss), 0.0)
-
-            river_storage_m3_inertial[reach_idx] = new_storage
-            discharge_vol_sum_inertial[reach_idx] += outflow_rate * dt_substep
-
-            # 1. Calculate water stage and CFL hydraulic depth in a single pass
-            reach_volume: np.float32 = np.float32(new_storage)
-            stage, h_vol = _compute_reach_stage_and_cfl_depth(
-                reach_idx,
-                reach_volume,
-                geom_inbank,
-                geom_floodplain_areas,
-                geom_floodplain_widths,
-            )
-            stage_buf[reach_idx] = stage
-
-            # 2. Dynamic CFL stability evaluation using precalculated h_vol
-            total_incoming_rate: np.float32 = (
-                incoming_kinematic
-                + incoming_upstream_inertial
-                + incoming_downstream_rev
-                + wb_inflow_rate
-                + sideflow_in
-            )
-            total_outgoing_rate: np.float32 = (
-                outflow_downstream + rev_outflow_upstream + sideflow_out
-            )
-
-            flow_mag: np.float32 = max(total_incoming_rate, total_outgoing_rate)
-            reach_dt: np.float32 = _evaluate_reach_cfl_dt_from_depth(
-                reach_idx=reach_idx,
-                total_flow_rate=flow_mag,
-                h_vol=h_vol,
-                geom_inbank=geom_inbank,
-                geom_cfl=geom_cfl,
-                dt_f32=dt_f32,
-                geom_floodplain_widths=geom_floodplain_widths,
-            )
-            if reach_dt < b_min:
-                b_min = reach_dt
-
-        block_min_buf[b * stride] = b_min
-
-    min_dt_next: np.float32 = dt_f32
-    for b in range(n_blocks):
-        block_dt: np.float32 = block_min_buf[b * stride]
-        if block_dt < min_dt_next:
-            min_dt_next = block_dt
-
-    return min_dt_next
+    total_incoming_rate: np.float32 = (
+        incoming_kinematic
+        + incoming_upstream_inertial
+        + incoming_downstream_rev
+        + wb_inflow_rate
+        + sideflow_in
+    )
+    total_outgoing_rate: np.float32 = (
+        outflow_downstream + rev_outflow_upstream + sideflow_out
+    )
+    flow_mag: np.float32 = max(total_incoming_rate, total_outgoing_rate)
+    return _evaluate_reach_cfl_dt_from_depth(
+        reach_idx=reach_idx,
+        total_flow_rate=flow_mag,
+        h_vol=h_vol,
+        geom_inbank=geom_inbank,
+        geom_cfl=geom_cfl,
+        dt_f32=dt_f32,
+        geom_floodplain_widths=geom_floodplain_widths,
+    )
 
 
-@njit(inline="always", cache=NUMBA_CACHE)
-def _accumulate_downstream_waterbody_inflows(
-    substep_discharge_m3_s: ArrayFloat32,
-    wb: WaterbodyCoupling,
-    dt_substep: np.float32,
-) -> None:
-    """Accumulates terminal reach outflow into receiving downstream waterbodies.
-
-    Args:
-        substep_discharge_m3_s: Primary reach discharge array (m³/s).
-        wb: Waterbody coupling structure containing geometries, links, and storages.
-        dt_substep: Duration of current adaptive sub-timestep (seconds).
-    """
-    n_wb_ds: int = len(wb.inertial_wb_ds_k)
-    if n_wb_ds > 0:
-        for idx in range(n_wb_ds):
-            reach_idx: int = wb.inertial_wb_ds_k[idx]
-            waterbody_id: int = wb.inertial_wb_ds_id[idx]
-            q_wb: np.float32 = substep_discharge_m3_s[reach_idx]
-            if q_wb > np.float32(0.0):
-                inflow_vol: float = float(q_wb * dt_substep)
-                wb.inflow_m3[waterbody_id] += np.float32(inflow_vol)
-                wb.storage_m3[waterbody_id] += inflow_vol
-
-
-def _run_inertial_substeps(
+@njit(parallel=True, cache=NUMBA_CACHE)
+def _run_inertial_substeps_team(
+    n_threads: int,
+    barrier: ArrayInt64,
+    reach_bounds: TwoDArrayInt64,
+    confluence_bounds: TwoDArrayInt64,
+    substep_count_out: ArrayInt64,
     num_inertial_substeps: int,
     dt_f32: np.float32,
     n_inertial: int,
@@ -1645,18 +1671,421 @@ def _run_inertial_substeps(
     wb: WaterbodyCoupling,
     ret: RetentionCoupling,
     buffers: SubstepBuffers,
+    schedule: TeamSchedule,
+) -> None:
+    """Substep loop of the local inertial routing, run by a team of threads.
+
+    Each thread of the team runs the whole substep loop on its own share of the
+    reaches, confluences, waterbodies and retention links, and the threads wait for
+    each other at a barrier between the phases of a substep:
+
+    1. Retention limits; waterbodies: inflow of the previous substep, water level
+       and release into the outflow reach.
+    2. Momentum equation of every reach.
+    3. Inflow scale of every confluence.
+    4. Scaling of the inflows of every confluence.
+    5. Retention basin intake and release.
+    6. Continuity, stage and CFL timestep of every reach; every thread then takes
+       the minimum over the threads as the next substep.
+
+    Every value is computed with the same operations in the same order as in a
+    serial loop (see TeamSchedule), so the result does not depend on the number of
+    threads or on how the work is divided. The reach and confluence ranges of the
+    threads follow the measured busy time of each thread (rebalance_ranges, double
+    buffered in reach_bounds and confluence_bounds). See run_inertial_substeps for
+    the other arguments; results are written in place, the number of substeps to
+    substep_count_out[0].
+    """
+    gravity_acceleration: np.float32 = np.float32(9.80665)
+    sqrt_gravity: np.float32 = np.sqrt(gravity_acceleration)
+    min_wet_depth_m: np.float32 = np.float32(1e-4)
+    inv_dt_macro: np.float32 = np.float32(1.0) / dt_f32
+
+    # Unpack the containers before the parallel loop.
+    geom_inbank = geom.geom_inbank
+    geom_cfl = geom.geom_cfl
+    geom_floodplain_areas = geom.geom_floodplain_areas
+    # flow section: the width profile without the dead storage
+    geom_floodplain_flow_areas = geom.geom_floodplain_flow_areas
+    geom_floodplain_widths = geom.geom_floodplain_widths
+    pit_slope_inertial = geom.pit_slope_inertial
+
+    ds_boundary_type = topo.ds_boundary_type
+    ds_stage_idx = topo.ds_stage_idx
+    inertial_up_reach_idx = topo.inertial_up_reach_idx
+    inertial_up_offsets = topo.inertial_up_offsets
+    inertial_up_indices = topo.inertial_up_indices
+    confluence_reach_k = topo.confluence_reach_k
+
+    wb_storage_m3 = wb.storage_m3
+    wb_prescribed_outflow_m3 = wb.prescribed_outflow_m3
+    wb_inflow_m3 = wb.inflow_m3
+    wb_outflow_m3 = wb.outflow_m3
+    wb_lake_area = wb.lake_area
+    wb_lake_factor = wb.lake_factor
+    wb_outflow_height = wb.outflow_height
+    wb_outflow_bed_elev = wb.outflow_bed_elev
+    lake_outflow_target_k = wb.lake_outflow_target_k
+    lake_outflow_wb_id = wb.lake_outflow_wb_id
+
+    ret_storage_m3 = ret.storage_m3
+    ret_inflow_m3 = ret.inflow_m3
+    ret_outflow_m3 = ret.outflow_m3
+    ret_max_storage_m3 = ret.max_storage_m3
+    inertial_retention_k = ret.inertial_retention_k
+    inertial_retention_id = ret.inertial_retention_id
+    ret_controlled = ret.controlled_retention
+    ret_activation_threshold_m3_s = ret.activation_threshold_m3_s
+    release_threshold_factor = ret.release_threshold_factor
+
+    stage_buf = buffers.stage_buf
+    wb_release_volume_substep = buffers.wb_release_volume_substep
+    discharge_vol_sum_inertial = buffers.discharge_vol_sum_inertial
+    retention_inflow_limit_sub_buf = buffers.retention_inflow_limit_sub_buf
+    retention_max_outflow_limit_sub_buf = buffers.retention_max_outflow_limit_sub_buf
+    wb_outflow_avail_buf = buffers.wb_outflow_avail_buf
+    wb_extra_lateral_accum_m3 = buffers.wb_extra_lateral_accum_m3
+
+    confluence_chain_ds_k = schedule.confluence_chain_ds_k
+    waterbody_group_offsets = schedule.waterbody_group_offsets
+    waterbody_group_wb_id = schedule.waterbody_group_wb_id
+    waterbody_group_target_k = schedule.waterbody_group_target_k
+    waterbody_inflow_offsets = schedule.waterbody_inflow_offsets
+    waterbody_inflow_reach_k = schedule.waterbody_inflow_reach_k
+    retention_group_offsets = schedule.retention_group_offsets
+    retention_group_link_idx = schedule.retention_group_link_idx
+
+    n_confluences: int = confluence_reach_k.size
+    n_waterbody_groups: int = waterbody_group_target_k.size
+    n_retention_basins: int = ret_max_storage_m3.size
+    n_retention_groups: int = retention_group_offsets.size - 1
+
+    discharge_vol_sum_inertial.fill(0.0)
+    wb_extra_lateral_accum_m3.fill(0.0)
+    wb_release_volume_substep.fill(0.0)
+
+    # Per-thread scratch, TEAM_PAD apart so threads do not share cache lines.
+    thread_min_dt: ArrayFloat32 = np.empty(n_threads * TEAM_PAD, dtype=np.float32)
+    busy_reaches: ArrayFloat64 = np.zeros(n_threads * TEAM_PAD, dtype=np.float64)
+    busy_confluences: ArrayFloat64 = np.zeros(n_threads * TEAM_PAD, dtype=np.float64)
+    confluence_scale: ArrayFloat32 = np.empty(n_confluences, dtype=np.float32)
+    chains: TwoDArrayInt32 = np.empty(
+        (n_threads, schedule.max_confluence_chain_length + TEAM_PAD), dtype=np.int32
+    )
+
+    for thread_id in prange(n_threads):
+        wb_group_start, wb_group_end = team_range(
+            n_waterbody_groups, thread_id, n_threads
+        )
+        basin_start, basin_end = team_range(n_retention_basins, thread_id, n_threads)
+        ret_group_start, ret_group_end = team_range(
+            n_retention_groups, thread_id, n_threads
+        )
+        chain = chains[thread_id]
+
+        dt_substep: np.float32 = dt_f32 / np.float32(num_inertial_substeps)
+        previous_dt_substep: np.float32 = np.float32(0.0)
+        t_elapsed: np.float32 = np.float32(0.0)
+        substep_count: int = 0
+        parity: int = 0
+        completed: bool = True
+
+        while t_elapsed < dt_f32:
+            time_remaining: np.float32 = dt_f32 - t_elapsed
+            if time_remaining <= np.float32(1e-4):
+                break
+
+            if dt_substep >= time_remaining or (
+                time_remaining - dt_substep <= np.float32(1e-3)
+            ):
+                dt_substep = time_remaining
+
+            inv_dt_substep: np.float32 = np.float32(1.0) / dt_substep
+            g_dt_substep: np.float32 = gravity_acceleration * dt_substep
+            substep_fraction_f32: np.float32 = dt_substep / dt_f32
+            # float() of a float32 stays a float32 in numba
+            substep_fraction_f64: float = float(substep_fraction_f32)
+
+            # 1. Retention limits and waterbodies
+            for i in range(basin_start, basin_end):
+                ret_in_lim: np.float32 = np.float32(0.20) * ret_max_storage_m3[i]
+                ret_out_lim: np.float32 = np.float32(0.05) * ret_max_storage_m3[i]
+                retention_inflow_limit_sub_buf[i] = (
+                    np.float64(ret_in_lim) * substep_fraction_f64
+                )
+                retention_max_outflow_limit_sub_buf[i] = (
+                    np.float64(ret_out_lim) * substep_fraction_f64
+                )
+            for group in range(wb_group_start, wb_group_end):
+                target_reach: int = waterbody_group_target_k[group]
+                if target_reach >= 0:
+                    wb_release_volume_substep[target_reach] = np.float32(0.0)
+                for i in range(
+                    waterbody_group_offsets[group], waterbody_group_offsets[group + 1]
+                ):
+                    wb_id: int = waterbody_group_wb_id[i]
+                    if substep_count > 0:
+                        _add_waterbody_inflow(
+                            wb_id,
+                            previous_dt_substep,
+                            substep_discharge_m3_s,
+                            waterbody_inflow_offsets,
+                            waterbody_inflow_reach_k,
+                            wb_inflow_m3,
+                            wb_storage_m3,
+                        )
+                    _update_waterbody_substep(
+                        wb_id,
+                        target_reach,
+                        n_inertial,
+                        substep_fraction_f64,
+                        dt_substep,
+                        wb_storage_m3,
+                        wb_prescribed_outflow_m3,
+                        wb_outflow_m3,
+                        wb_lake_area,
+                        wb_lake_factor,
+                        wb_outflow_height,
+                        wb_outflow_bed_elev,
+                        stage_buf,
+                        wb_outflow_avail_buf,
+                        wb_release_volume_substep,
+                        wb_extra_lateral_accum_m3,
+                    )
+            if not barrier_wait(barrier, n_threads):
+                completed = False
+                break
+
+            # 2. Momentum equation
+            reach_start: int = reach_bounds[parity, thread_id]
+            reach_end: int = reach_bounds[parity, thread_id + 1]
+            conf_start: int = confluence_bounds[parity, thread_id]
+            conf_end: int = confluence_bounds[parity, thread_id + 1]
+            start_time: int = cycle_counter()
+            for reach_idx in range(reach_start, reach_end):
+                substep_discharge_m3_s[reach_idx] = _solve_reach_momentum(
+                    reach_idx,
+                    n_inertial,
+                    substep_discharge_m3_s,
+                    river_storage_m3_inertial,
+                    ds_boundary_type,
+                    ds_stage_idx,
+                    inertial_up_reach_idx,
+                    inertial_up_offsets,
+                    inertial_up_indices,
+                    geom_inbank,
+                    geom_floodplain_flow_areas,
+                    geom_floodplain_widths,
+                    pit_slope_inertial,
+                    stage_buf,
+                    lake_outflow_target_k,
+                    lake_outflow_wb_id,
+                    g_dt_substep,
+                    inv_dt_substep,
+                    sqrt_gravity,
+                    min_wet_depth_m,
+                )
+            busy_reach: float = float(cycle_counter() - start_time)
+            if not barrier_wait(barrier, n_threads):
+                completed = False
+                break
+
+            # 3. Inflow limits at confluences, computed before any is applied
+            start_time = cycle_counter()
+            for conf_i in range(conf_start, conf_end):
+                confluence_scale[conf_i] = _limited_confluence_inflow_scale(
+                    confluence_reach_k[conf_i],
+                    chain,
+                    substep_discharge_m3_s,
+                    confluence_chain_ds_k,
+                    stage_buf,
+                    inertial_up_reach_idx,
+                    inertial_up_offsets,
+                    inertial_up_indices,
+                    kinematic_inflow_rate,
+                    geom_inbank,
+                    geom_floodplain_areas,
+                    geom_floodplain_widths,
+                    dt_substep,
+                )
+            busy_confluence: float = float(cycle_counter() - start_time)
+            if not barrier_wait(barrier, n_threads):
+                completed = False
+                break
+
+            # 4. Apply the confluence limits
+            start_time = cycle_counter()
+            for conf_i in range(conf_start, conf_end):
+                _apply_confluence_inflow_scale(
+                    confluence_reach_k[conf_i],
+                    confluence_scale[conf_i],
+                    substep_discharge_m3_s,
+                    inertial_up_reach_idx,
+                    inertial_up_offsets,
+                    inertial_up_indices,
+                )
+            busy_confluences[thread_id * TEAM_PAD] = busy_confluence + float(
+                cycle_counter() - start_time
+            )
+            if not barrier_wait(barrier, n_threads):
+                completed = False
+                break
+
+            # 5. Retention basin diversions and releases
+            for group in range(ret_group_start, ret_group_end):
+                for i in range(
+                    retention_group_offsets[group], retention_group_offsets[group + 1]
+                ):
+                    link_idx: int = retention_group_link_idx[i]
+                    _route_retention_link(
+                        inertial_retention_k[link_idx],
+                        inertial_retention_id[link_idx],
+                        substep_discharge_m3_s,
+                        previous_discharge_m3_s_inertial,
+                        sideflow_m3_inertial,
+                        river_storage_m3_inertial,
+                        ret_storage_m3,
+                        ret_inflow_m3,
+                        ret_outflow_m3,
+                        ret_max_storage_m3,
+                        ret_controlled,
+                        ret_activation_threshold_m3_s,
+                        release_threshold_factor,
+                        retention_inflow_limit_sub_buf,
+                        retention_max_outflow_limit_sub_buf,
+                        substep_fraction_f32,
+                        inv_dt_substep,
+                        dt_substep,
+                    )
+            if not barrier_wait(barrier, n_threads):
+                completed = False
+                break
+
+            # 6. Continuity, stage and CFL timestep
+            start_time = cycle_counter()
+            min_dt: np.float32 = dt_f32
+            for reach_idx in range(reach_start, reach_end):
+                reach_dt: np.float32 = _update_reach_continuity_and_cfl(
+                    reach_idx,
+                    substep_discharge_m3_s,
+                    kinematic_inflow_rate,
+                    sideflow_m3_inertial,
+                    evaporation_m3_inertial,
+                    transmission_loss_m3_inertial,
+                    river_storage_m3_inertial,
+                    over_abstraction_m3_inertial,
+                    actual_evaporation_m3_inertial,
+                    actual_transmission_loss_m3_inertial,
+                    inertial_up_reach_idx,
+                    inertial_up_offsets,
+                    inertial_up_indices,
+                    geom_inbank,
+                    geom_floodplain_areas,
+                    geom_floodplain_widths,
+                    geom_cfl,
+                    wb_release_volume_substep,
+                    discharge_vol_sum_inertial,
+                    stage_buf,
+                    dt_substep,
+                    dt_f32,
+                    inv_dt_substep,
+                    inv_dt_macro,
+                )
+                if reach_dt < min_dt:
+                    min_dt = reach_dt
+            thread_min_dt[thread_id * TEAM_PAD] = min_dt
+            busy_reaches[thread_id * TEAM_PAD] = busy_reach + float(
+                cycle_counter() - start_time
+            )
+            if not barrier_wait(barrier, n_threads):
+                completed = False
+                break
+
+            # The other threads read the new bounds only after the next barrier.
+            if thread_id == 0:
+                rebalance_ranges(
+                    reach_bounds, busy_reaches, parity, n_threads, n_inertial
+                )
+                rebalance_ranges(
+                    confluence_bounds,
+                    busy_confluences,
+                    parity,
+                    n_threads,
+                    n_confluences,
+                )
+            parity = 1 - parity
+
+            min_dt_next: np.float32 = dt_f32
+            for other_thread in range(n_threads):
+                if thread_min_dt[other_thread * TEAM_PAD] < min_dt_next:
+                    min_dt_next = thread_min_dt[other_thread * TEAM_PAD]
+
+            previous_dt_substep = dt_substep
+            t_elapsed += dt_substep
+            substep_count += 1
+
+            if t_elapsed < dt_f32:
+                dt_substep = min_dt_next
+
+        if completed:
+            # Inflow of the last substep into the waterbodies of this thread
+            if substep_count > 0:
+                for group in range(wb_group_start, wb_group_end):
+                    for i in range(
+                        waterbody_group_offsets[group],
+                        waterbody_group_offsets[group + 1],
+                    ):
+                        _add_waterbody_inflow(
+                            waterbody_group_wb_id[i],
+                            previous_dt_substep,
+                            substep_discharge_m3_s,
+                            waterbody_inflow_offsets,
+                            waterbody_inflow_reach_k,
+                            wb_inflow_m3,
+                            wb_storage_m3,
+                        )
+            # Average discharge over the routing timestep
+            reach_start, reach_end = team_range(n_inertial, thread_id, n_threads)
+            for reach_idx in range(reach_start, reach_end):
+                updated_discharge_m3_s_inertial[reach_idx] = (
+                    discharge_vol_sum_inertial[reach_idx] * inv_dt_macro
+                )
+            if thread_id == 0:
+                substep_count_out[0] = substep_count
+
+
+def run_inertial_substeps(
+    num_inertial_substeps: int,
+    dt_f32: np.float32,
+    n_inertial: int,
+    substep_discharge_m3_s: ArrayFloat32,
+    previous_discharge_m3_s_inertial: ArrayFloat32,
+    river_storage_m3_inertial: ArrayFloat64,
+    sideflow_m3_inertial: ArrayFloat32,
+    evaporation_m3_inertial: ArrayFloat32,
+    transmission_loss_m3_inertial: ArrayFloat32,
+    over_abstraction_m3_inertial: ArrayFloat32,
+    actual_evaporation_m3_inertial: ArrayFloat32,
+    actual_transmission_loss_m3_inertial: ArrayFloat32,
+    updated_discharge_m3_s_inertial: ArrayFloat32,
+    kinematic_inflow_rate: ArrayFloat32,
+    geom: InertialGeometry,
+    topo: InertialTopology,
+    wb: WaterbodyCoupling,
+    ret: RetentionCoupling,
+    buffers: SubstepBuffers,
+    schedule: TeamSchedule,
+    n_threads: int,
     initialize_stages: bool = True,
 ) -> int:
-    """Advances dynamic local inertial routing across adaptive substeps.
+    """Advances local inertial routing over one routing timestep in adaptive substeps.
 
-    Operates using a modular architecture per substep:
-    - Stage 1: Waterbody Levels & Outflow Releases
-    - Stage 2: Momentum Equation (evaluates instantaneous flux Q across all reaches)
-    - Stage 3: Reverse Flow Limiter (off unless ALLOW_REVERSE_FLOW) and Forward Inflow Limiter at Confluences
-    - Stage 4: Retention Basin Inflow Diversion and Controlled Release
-    - Stage 5: Continuity, Storage & Stage Update
-    - Stage 6: Dynamic CFL Stability Evaluation across Reaches
-    - Stage 7: Downstream Waterbody Inflow Accumulation
+    Per substep: waterbody levels and releases, the momentum equation, the forward
+    inflow limiter at confluences, retention basin diversions and releases, and
+    continuity, stage and the CFL timestep of the next substep; the inflow into
+    downstream waterbodies is added after each substep. The substeps run on a team
+    of n_threads threads (see _run_inertial_substeps_team); the result does not
+    depend on n_threads.
 
     Args:
         num_inertial_substeps: Initial number of sub-timesteps predicted by macro CFL.
@@ -1678,20 +2107,16 @@ def _run_inertial_substeps(
         wb: Waterbody coupling parameters, links, and storage state arrays.
         ret: Flood retention basin state arrays, capacities, and control parameters.
         buffers: Pre-allocated workspace scratch buffers.
-        initialize_stages: Whether to calculate reach stages from storage initially (set False if already computed in macro CFL).
+        schedule: Work tables of the thread team, from build_team_schedule.
+        n_threads: Number of threads of the team; numba must have exactly this
+            many threads when it is above 1.
+        initialize_stages: Whether to calculate reach stages from storage initially
+            (set False if already computed in macro CFL).
 
     Returns:
         Total number of internal adaptive substeps executed.
     """
-    gravity_acceleration: np.float32 = np.float32(9.80665)
-    sqrt_gravity: np.float32 = np.sqrt(gravity_acceleration)
-    min_wet_depth_m: np.float32 = np.float32(1e-4)
-
-    buffers.discharge_vol_sum_inertial.fill(0.0)
-    buffers.wb_extra_lateral_accum_m3.fill(0.0)
-    buffers.wb_release_volume_substep.fill(0.0)
-
-    # Initialize reach water stages from current storage to ensure physical consistency
+    check_team_size(n_threads)
     if initialize_stages:
         _compute_stage_from_storage_inertial(
             n_inertial,
@@ -1701,148 +2126,34 @@ def _run_inertial_substeps(
             geom.geom_floodplain_areas,
             geom.geom_floodplain_widths,
         )
-
-    dt_substep: np.float32 = dt_f32 / np.float32(num_inertial_substeps)
-    block_min_buf: ArrayFloat32 = buffers.block_min_buf
-
-    t_elapsed: np.float32 = np.float32(0.0)
-    substep_count: int = 0
-    n_ret: int = ret.max_storage_m3.size
-
-    while t_elapsed < dt_f32:
-        time_remaining: np.float32 = dt_f32 - t_elapsed
-        if time_remaining <= np.float32(1e-4):
-            break
-
-        if dt_substep >= time_remaining or (
-            time_remaining - dt_substep <= np.float32(1e-3)
-        ):
-            dt_substep = time_remaining
-
-        inv_dt_substep: np.float32 = np.float32(1.0) / dt_substep
-        g_dt_substep: np.float32 = gravity_acceleration * dt_substep
-        dt_substep_f64: float = float(dt_substep)
-        substep_fraction_f32: np.float32 = dt_substep / dt_f32
-        substep_fraction_f64: float = float(substep_fraction_f32)
-
-        for i in range(n_ret):
-            ret_in_lim: np.float32 = np.float32(0.20) * ret.max_storage_m3[i]
-            ret_out_lim: np.float32 = np.float32(0.05) * ret.max_storage_m3[i]
-            buffers.retention_inflow_limit_sub_buf[i] = (
-                np.float64(ret_in_lim) * substep_fraction_f64
-            )
-            buffers.retention_max_outflow_limit_sub_buf[i] = (
-                np.float64(ret_out_lim) * substep_fraction_f64
-            )
-
-        if len(wb.lake_outflow_target_k) > 0:
-            buffers.wb_release_volume_substep.fill(0.0)
-
-        # 1. Update waterbody water levels and calculate continuous releases
-        _update_waterbodies_substep(
-            n_inertial=n_inertial,
-            substep_fraction_f64=substep_fraction_f64,
-            dt_substep=dt_substep,
-            wb=wb,
-            buffers=buffers,
-        )
-
-        # 2. Solve 1D inertial momentum equation directly into substep_discharge_m3_s in-place
-        _solve_momentum_loop(
-            n_inertial=n_inertial,
-            substep_discharge_m3_s=substep_discharge_m3_s,
-            river_storage_m3_inertial=river_storage_m3_inertial,
-            geom=geom,
-            topo=topo,
-            wb=wb,
-            buffers=buffers,
-            g_dt_substep=g_dt_substep,
-            inv_dt_substep=inv_dt_substep,
-            sqrt_gravity=sqrt_gravity,
-            min_wet_depth_m=min_wet_depth_m,
-        )
-
-        # 3. Scale reverse flows proportionally if total demand exceeds available storage
-        _apply_reverse_flow_limits(
-            n_inertial=n_inertial,
-            substep_discharge_m3_s=substep_discharge_m3_s,
-            river_storage_m3_inertial=river_storage_m3_inertial,
-            topo=topo,
-            buffers=buffers,
-            dt_substep_f64=dt_substep_f64,
-            inv_dt_substep=inv_dt_substep,
-        )
-
-        # 4. Limit forward inflows at confluences to prevent stage overshooting
-        _apply_confluence_inflow_limits(
-            substep_discharge_m3_s=substep_discharge_m3_s,
-            geom_inbank=geom.geom_inbank,
-            geom_floodplain_areas=geom.geom_floodplain_areas,
-            geom_floodplain_widths=geom.geom_floodplain_widths,
-            topo=topo,
-            buffers=buffers,
-            dt_substep_f32=dt_substep,
-        )
-
-        # 4. Route diversions and releases for retention basins
-        _route_inertial_retention(
-            substep_discharge_m3_s=substep_discharge_m3_s,
-            previous_discharge_m3_s_inertial=previous_discharge_m3_s_inertial,
-            sideflow_m3_inertial=sideflow_m3_inertial,
-            river_storage_m3_inertial=river_storage_m3_inertial,
-            ret=ret,
-            buffers=buffers,
-            substep_fraction_f32=substep_fraction_f32,
-            inv_dt_substep=inv_dt_substep,
-            dt_substep=dt_substep,
-        )
-
-        # 5. Continuity, Storage, Water Stage Update & Dynamic CFL Evaluation with Inline Reduction
-        min_dt_next: np.float32 = _update_continuity_and_cfl(
-            n_inertial=n_inertial,
-            substep_discharge_m3_s=substep_discharge_m3_s,
-            kinematic_inflow_rate=kinematic_inflow_rate,
-            sideflow_m3_inertial=sideflow_m3_inertial,
-            evaporation_m3_inertial=evaporation_m3_inertial,
-            transmission_loss_m3_inertial=transmission_loss_m3_inertial,
-            river_storage_m3_inertial=river_storage_m3_inertial,
-            over_abstraction_m3_inertial=over_abstraction_m3_inertial,
-            actual_evaporation_m3_inertial=actual_evaporation_m3_inertial,
-            actual_transmission_loss_m3_inertial=actual_transmission_loss_m3_inertial,
-            geom=geom,
-            topo=topo,
-            buffers=buffers,
-            dt_substep=dt_substep,
-            dt_f32=dt_f32,
-            inv_dt_substep=inv_dt_substep,
-            gravity_acceleration=gravity_acceleration,
-            block_min_buf=block_min_buf,
-        )
-
-        # 6. Accumulate inflows into downstream waterbodies
-        _accumulate_downstream_waterbody_inflows(
-            substep_discharge_m3_s=substep_discharge_m3_s,
-            wb=wb,
-            dt_substep=dt_substep,
-        )
-
-        t_elapsed += dt_substep
-        substep_count += 1
-
-        if t_elapsed < dt_f32:
-            dt_substep = min_dt_next
-
-    # Calculate average discharge over the time step
-    inv_macro_dt: np.float32 = np.float32(1.0) / dt_f32
-    updated_discharge_m3_s_inertial[:] = (
-        buffers.discharge_vol_sum_inertial * inv_macro_dt
+    barrier: ArrayInt64 = new_barrier()
+    substep_count: ArrayInt64 = np.zeros(1, dtype=np.int64)
+    _run_inertial_substeps_team(
+        n_threads,
+        barrier,
+        new_ranges(n_inertial, n_threads),
+        new_ranges(topo.confluence_reach_k.size, n_threads),
+        substep_count,
+        num_inertial_substeps,
+        dt_f32,
+        n_inertial,
+        substep_discharge_m3_s,
+        previous_discharge_m3_s_inertial,
+        river_storage_m3_inertial,
+        sideflow_m3_inertial,
+        evaporation_m3_inertial,
+        transmission_loss_m3_inertial,
+        over_abstraction_m3_inertial,
+        actual_evaporation_m3_inertial,
+        actual_transmission_loss_m3_inertial,
+        updated_discharge_m3_s_inertial,
+        kinematic_inflow_rate,
+        geom,
+        topo,
+        wb,
+        ret,
+        buffers,
+        schedule,
     )
-    # The actual losses are reported as accumulated: they are exactly what was
-    # removed from storage (their sum over the substeps cannot exceed the
-    # potential losses apart from rounding).
-
-    return substep_count
-
-
-_run_inertial_substeps_serial = njit(parallel=False)(_run_inertial_substeps)
-_run_inertial_substeps_parallel = njit(parallel=True)(_run_inertial_substeps)
+    raise_if_aborted(barrier)
+    return int(substep_count[0])
