@@ -114,7 +114,7 @@ def float32_exponent_bits(value: np.float32) -> int:
     Returns:
         The eight exponent bits as an integer.
     """
-    return (np.float32(value).view(np.int32) >> 23) & 255
+    return int((np.float32(value).view(np.int32) >> 23) & 255)
 
 
 def _discharge_pow_0_6_upper_by_exponent() -> ArrayFloat32:
@@ -132,9 +132,8 @@ def _discharge_pow_0_6_upper_by_exponent() -> ArrayFloat32:
     upper: ArrayFloat32 = np.full(256, np.inf, dtype=np.float32)
     for exponent_bits in range(254):
         next_power_of_two: np.float32 = np.ldexp(np.float32(1.0), exponent_bits - 126)
-        upper[exponent_bits] = evaluate_discharge_pow_0_6.py_func(
-            next_power_of_two
-        ) * np.float32(1.00001)
+        table_value: np.float32 = evaluate_discharge_pow_0_6.py_func(next_power_of_two)  # ty:ignore[invalid-argument-type, too-many-positional-arguments]
+        upper[exponent_bits] = table_value * np.float32(1.00001)
     return upper
 
 

@@ -1,4 +1,6 @@
-"""Tests for the thread-team barrier and atomics in geb.numba_team."""
+"""Tests for the thread-team barrier, atomics and pinning in geb.numba_team."""
+
+import os
 
 import numba
 import numpy as np
@@ -6,15 +8,23 @@ import pytest
 from numba import njit, prange
 
 from geb.numba_team import (
+    _CAN_PIN,
     TEAM_PAD,
+    TeamPinning,
+    _core_masks,
+    _get_thread_affinity,
     atomic_add_int64,
     atomic_load_int64,
     atomic_store_int64,
     barrier_wait,
     check_team_size,
     new_barrier,
+    pin_team_thread,
     raise_if_aborted,
+    restore_team_affinity,
+    team_pinning,
     team_range,
+    unpin_team_thread,
 )
 
 
@@ -130,3 +140,216 @@ def test_check_team_size() -> None:
         check_team_size(0)
     with pytest.raises(ValueError, match="numba.get_num_threads"):
         check_team_size(numba.get_num_threads() + 1)
+
+
+@njit(parallel=True)
+def _pinned_phases(
+    n_threads: int,
+    pinning: TeamPinning,
+    barrier: np.ndarray,
+    unpin: bool,
+    during: np.ndarray,
+    after: np.ndarray,
+) -> None:
+    """Pins a team, lets every thread read its CPU mask, and unpins (or not).
+
+    Args:
+        n_threads: Number of threads of the team.
+        pinning: Pinning of the call.
+        barrier: Barrier state.
+        unpin: Whether the threads restore their mask (False: as after an error).
+        during: Receives the CPU mask of each thread while pinned.
+        after: Receives the CPU mask of each thread at the end.
+    """
+    masks = pinning.masks
+    saved_masks = pinning.saved_masks
+    state = pinning.state
+    mask_words = pinning.mask_words
+    for thread_id in prange(n_threads):
+        pin_team_thread(masks, saved_masks, state, mask_words, thread_id)
+        # all threads are in the loop at the same time: each on its own thread
+        barrier_wait(barrier, n_threads)
+        _get_thread_affinity(during, thread_id * mask_words, 8 * mask_words)  # ty:ignore[missing-argument, invalid-argument-type]
+        if unpin:
+            unpin_team_thread(masks, saved_masks, state, mask_words, thread_id)
+        _get_thread_affinity(after, thread_id * mask_words, 8 * mask_words)
+
+
+def _cpus(mask: np.ndarray) -> set[int]:
+    """CPUs of a mask of int64 words.
+
+    Args:
+        mask: The words of the mask.
+
+    Returns:
+        The CPU numbers.
+    """
+    return {
+        64 * word + bit
+        for word, bits in enumerate(mask.view(np.uint64).tolist())
+        for bit in range(64)
+        if bits >> bit & 1
+    }
+
+
+def _pinning_or_skip(n_threads: int) -> TeamPinning:
+    """Returns a pinning with masks, or skips the test where threads are not pinned.
+
+    Args:
+        n_threads: Number of threads of the team.
+
+    Returns:
+        The pinning.
+    """
+    if n_threads > numba.config.NUMBA_NUM_THREADS:  # ty: ignore[missing-attribute]
+        pytest.skip(f"numba has fewer than {n_threads} threads")
+    pinning: TeamPinning = team_pinning(n_threads)
+    if pinning.masks.size == 0:
+        pytest.skip(f"threads are not pinned here ({n_threads} threads)")
+    return pinning
+
+
+@pytest.mark.parametrize("n_threads", [2, 4])
+def test_pinning_gives_each_thread_a_core_and_restores(n_threads: int) -> None:
+    """In the kernel each thread has its own core; afterwards its old CPU mask."""
+    pinning: TeamPinning = _pinning_or_skip(n_threads)
+    main_before: set[int] = os.sched_getaffinity(0)
+    during = np.zeros_like(pinning.masks)
+    after = np.zeros_like(pinning.masks)
+    original_threads: int = numba.get_num_threads()
+    numba.set_num_threads(n_threads)
+    try:
+        _pinned_phases(n_threads, pinning, new_barrier(), True, during, after)
+    finally:
+        numba.set_num_threads(original_threads)
+        restore_team_affinity(pinning)
+    assert not pinning.state.any()
+    words: int = pinning.mask_words
+    cores: list[set[int]] = []
+    for thread_id in range(n_threads):
+        row = slice(thread_id * words, (thread_id + 1) * words)
+        assert np.array_equal(during[row], pinning.masks[row])
+        assert np.array_equal(after[row], pinning.saved_masks[row])
+        assert _cpus(after[row]) >= _cpus(during[row])
+        cores.append(_cpus(during[row]))
+        # the CPUs of one core: the same core id for all of them
+        core_ids = {
+            open(f"/sys/devices/system/cpu/cpu{cpu}/topology/core_id").read()
+            for cpu in cores[-1]
+        }
+        assert len(core_ids) == 1
+    assert all(not (cores[i] & cores[j]) for i in range(n_threads) for j in range(i)), (
+        "two threads share a core"
+    )
+    assert os.sched_getaffinity(0) == main_before
+
+
+def test_restore_team_affinity_after_a_kernel_that_did_not_unpin() -> None:
+    """Threads that left the kernel pinned get their CPU mask back from Python."""
+    n_threads: int = 2
+    pinning: TeamPinning = _pinning_or_skip(n_threads)
+    main_before: set[int] = os.sched_getaffinity(0)
+    during = np.zeros_like(pinning.masks)
+    after = np.zeros_like(pinning.masks)
+    original_threads: int = numba.get_num_threads()
+    numba.set_num_threads(n_threads)
+    try:
+        _pinned_phases(n_threads, pinning, new_barrier(), False, during, after)
+        thread_ids: list[int] = pinning.state[0::2].tolist()
+        assert all(thread_ids) and len(set(thread_ids)) == n_threads
+        words: int = pinning.mask_words
+        for thread_id, os_thread in enumerate(thread_ids):
+            row = slice(thread_id * words, (thread_id + 1) * words)
+            assert os.sched_getaffinity(os_thread) == _cpus(pinning.masks[row])
+    finally:
+        numba.set_num_threads(original_threads)
+        restore_team_affinity(pinning)
+    assert not pinning.state.any()
+    for thread_id, os_thread in enumerate(thread_ids):
+        row = slice(thread_id * words, (thread_id + 1) * words)
+        assert os.sched_getaffinity(os_thread) == _cpus(pinning.saved_masks[row])
+    assert os.sched_getaffinity(0) == main_before
+
+
+def test_restore_team_affinity_raises_recorded_errors() -> None:
+    """A failed affinity call in the kernel is raised after the call, not swallowed."""
+    pinning: TeamPinning = team_pinning(3)
+    restore_team_affinity(pinning)  # nothing recorded: nothing happens
+    pinning.state[2 * 1 + 1] = 2
+    pinning.state[2 * 2 + 1] = 4
+    with pytest.raises(RuntimeError, match=r"binding to a core \(threads \[1\]\)"):
+        restore_team_affinity(pinning)
+    assert not pinning.state.any()
+
+
+def test_restore_team_affinity_tries_every_thread() -> None:
+    """A thread that cannot get its mask back does not stop the others."""
+    n_threads: int = 2
+    pinning: TeamPinning = _pinning_or_skip(n_threads)
+    original_threads: int = numba.get_num_threads()
+    numba.set_num_threads(n_threads)
+    during = np.zeros_like(pinning.masks)
+    try:
+        _pinned_phases(n_threads, pinning, new_barrier(), False, during, during.copy())
+    finally:
+        numba.set_num_threads(original_threads)
+    thread_ids: list[int] = pinning.state[0::2].tolist()
+    words: int = pinning.mask_words
+    saved_second: set[int] = _cpus(pinning.saved_masks[words:])
+    pinning.saved_masks[:words] = 0  # an empty mask cannot be set
+    try:
+        with pytest.raises(RuntimeError, match="left bound to their core"):
+            restore_team_affinity(pinning)
+        assert os.sched_getaffinity(thread_ids[1]) == saved_second
+        assert not pinning.state.any()
+    finally:
+        os.sched_setaffinity(thread_ids[0], saved_second)
+
+
+def test_no_pinning_for_a_team_of_one() -> None:
+    """A team of one thread is not pinned."""
+    assert team_pinning(1).masks.size == 0
+
+
+@pytest.mark.skipif(not _CAN_PIN, reason="threads are pinned on Linux only")
+def test_no_pinning_with_fewer_cores_than_threads() -> None:
+    """Threads are pinned only when the process may use a core for each of them."""
+    cpus_per_core: dict[str, list[int]] = {}
+    for cpu in sorted(os.sched_getaffinity(0)):
+        topology: str = f"/sys/devices/system/cpu/cpu{cpu}/topology/"
+        try:
+            core: str = (
+                open(topology + "physical_package_id").read()
+                + open(topology + "core_id").read()
+            )
+        except FileNotFoundError:
+            pytest.skip("the core layout is not known here")
+        cpus_per_core.setdefault(core, []).append(cpu)
+    cores: list[list[int]] = list(cpus_per_core.values())
+    if len(cores) < 2:
+        pytest.skip("needs two cores")
+    allowed = frozenset(cores[0] + cores[1])
+    # two cores (with all their hardware threads) cannot separate three threads
+    masks, words = _core_masks(len(allowed) + 1, allowed)
+    assert masks.size == 0 and words == 0
+    masks, words = _core_masks(3, allowed)
+    assert masks.size == 0
+    # two threads get one core each, with all allowed hardware threads of the core
+    masks, words = _core_masks(2, allowed)
+    assert masks.size == 2 * words
+    # with more cores than threads the team gets one block of whole cores
+    if len(cores) >= 4:
+        block, _ = _core_masks(2, frozenset(sum(cores[:4], [])))
+        first: int = (os.getpid() % 2) * 2
+        assert _cpus(block[:words]) == set(cores[first])
+        assert _cpus(block[words:]) == set(cores[first + 1])
+    assert _cpus(masks[:words]) == set(cores[0])
+    assert _cpus(masks[words:]) == set(cores[1])
+    # the set of CPUs of the process decides, also for team_pinning
+    main_before: set[int] = os.sched_getaffinity(0)
+    try:
+        os.sched_setaffinity(0, allowed)
+        assert team_pinning(3).masks.size == 0
+        assert team_pinning(2).masks.size == 2 * words
+    finally:
+        os.sched_setaffinity(0, main_before)

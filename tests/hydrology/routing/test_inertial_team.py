@@ -15,6 +15,7 @@ running minimum) are compared with the full computation on random and edge input
 """
 
 import copy
+import os
 
 import numba
 import numpy as np
@@ -622,6 +623,22 @@ def test_run_rejects_schedule_of_other_basins() -> None:
         run_inertial_substeps(**state, schedule=schedule, ranges=ranges)
 
 
+def test_run_rejects_ranges_of_another_network() -> None:
+    """Ranges that were not made for the network are refused."""
+    state: dict = _build_state()
+    schedule = build_team_schedule(
+        state["topo"],
+        WATERBODY_LINKS,
+        RETENTION_LINKS,
+        N_WATERBODIES,
+        N_RETENTION_BASINS,
+    )
+    ranges = new_team_ranges(state["topo"], schedule, 1)
+    ranges.confluence[:, -1] += 1
+    with pytest.raises(ValueError, match="confluence ranges"):
+        run_inertial_substeps(**state, schedule=schedule, ranges=ranges)
+
+
 def _random_bounds(rng: np.random.Generator, n: int, n_threads: int) -> np.ndarray:
     """Random shares of n items, some of them empty.
 
@@ -711,6 +728,10 @@ def test_team_equals_serial_order(n_threads: int) -> None:
     )
     ranges = new_team_ranges(team["topo"], schedule, n_threads)
     counts: np.ndarray = np.zeros(3, dtype=np.int64)
+    # the kernel binds its threads to cores where it can; afterwards the calling
+    # thread must have the CPUs it had
+    has_affinity: bool = hasattr(os, "sched_getaffinity")
+    cpus_before: set[int] = os.sched_getaffinity(0) if has_affinity else set()
     original_threads: int = numba.get_num_threads()
     numba.set_num_threads(n_threads)
     try:
@@ -732,6 +753,8 @@ def test_team_equals_serial_order(n_threads: int) -> None:
                 **team, schedule=schedule, ranges=ranges, initialize_stages=True
             )
             assert n_team == n_reference
+            if has_affinity:
+                assert os.sched_getaffinity(0) == cpus_before
             for name, expected in _arrays(reference).items():
                 got = _arrays(team)[name]
                 assert np.array_equal(got.view(np.uint8), expected.view(np.uint8)), (

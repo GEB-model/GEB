@@ -23,11 +23,32 @@ Work that differs in cost between items can be shared by ranges that follow the
 measured cost: each thread times its range with :func:`cycle_counter`, and one thread
 moves the range bounds with :func:`rebalance_ranges` at a moment when no thread
 reads the row of bounds that it writes.
+
+The operating system may place two threads of a team on the two hardware threads of
+one processor core, where each runs at about half speed while every phase waits for
+the slowest thread. A kernel can give each thread its own core for the duration of
+a call: :func:`team_pinning` picks the cores, each thread calls
+:func:`pin_team_thread` at the start and :func:`unpin_team_thread` at the end of its
+``prange`` iteration, and the caller calls :func:`restore_team_affinity` when the
+kernel has returned (in a ``finally``). A thread is bound to all hardware threads of
+its core that the process may use, so two teams that pick the same cores still have
+a hardware thread each. When the process may use several times more cores than the
+team has threads, the process id decides which block of cores is used, so that
+processes started together mostly get different cores; processes that do pick the
+same cores share them, where the operating system would have moved them apart.
+Threads are pinned only on Linux with a C
+library that has ``gettid``, when the core layout is known and when the process may
+use at least as many cores as the team has threads (a Slurm job with 32 CPUs that
+are 16 cores with 2 hardware threads each cannot separate 32 threads); in all other
+cases :func:`team_pinning` returns no masks and nothing is changed.
 """
 
 import ctypes
+import errno
+import os
 import platform
-from typing import Any
+from pathlib import Path
+from typing import Any, NamedTuple
 
 import numba
 import numpy as np
@@ -42,6 +63,7 @@ from geb.numba_config import NUMBA_CACHE
 
 __all__ = [
     "TEAM_PAD",
+    "TeamPinning",
     "atomic_add_int64",
     "atomic_load_int64",
     "atomic_store_int64",
@@ -50,9 +72,13 @@ __all__ = [
     "cycle_counter",
     "new_barrier",
     "new_ranges",
+    "pin_team_thread",
     "raise_if_aborted",
     "rebalance_ranges",
+    "restore_team_affinity",
+    "team_pinning",
     "team_range",
+    "unpin_team_thread",
 ]
 
 # Distance in int64/float slots between values written by different threads, so that
@@ -80,6 +106,29 @@ binding.add_symbol(
 )
 
 _IS_X86: bool = platform.machine().lower() in ("x86_64", "amd64", "i386", "i686")
+
+# Pinning needs the Linux calls that read and set the CPUs of one thread and that
+# give the id of a thread (gettid: glibc 2.30 or later). Like the yield call they are
+# resolved by name when compiled code is loaded.
+_LIBC: Any = ctypes.CDLL(None, use_errno=True) if platform.system() == "Linux" else None
+_CAN_PIN: bool = _LIBC is not None and all(
+    hasattr(_LIBC, name)
+    for name in ("sched_getaffinity", "sched_setaffinity", "gettid")
+)
+if _CAN_PIN:
+    for _name in ("sched_getaffinity", "sched_setaffinity", "gettid"):
+        binding.add_symbol(
+            f"geb_team_{_name}",
+            ctypes.cast(getattr(_LIBC, _name), ctypes.c_void_p).value,
+        )
+
+# Slots per thread in TeamPinning.state, and the bits of the error slot.
+_PIN_STATE_SLOTS: int = 2
+_PIN_STATE_THREAD: int = 0
+_PIN_STATE_ERROR: int = 1
+_PIN_ERROR_READ: int = 1
+_PIN_ERROR_PIN: int = 2
+_PIN_ERROR_RESTORE: int = 4
 
 
 def _item_pointer(
@@ -271,6 +320,146 @@ def _cycle_counter(typingctx: numba_typing.Context) -> tuple[Any, Any]:
             )
             return builder.call(function, [])
         return ir.Constant(ir.IntType(64), 0)
+
+    return signature, codegen
+
+
+def _affinity_call(
+    symbol: str, context: BaseContext, builder: Any, signature: Any, args: Any
+) -> Any:
+    """Generates the call symbol(0, n_bytes, &array[index]) for the calling thread.
+
+    Args:
+        symbol: Registered name of sched_getaffinity or sched_setaffinity.
+        context: Numba target context.
+        builder: LLVM IR builder.
+        signature: Numba signature of the intrinsic.
+        args: LLVM values of the array, the index and the number of bytes.
+
+    Returns:
+        LLVM value of the int32 result (0 on success); 0 where threads cannot be
+        pinned (the call is then never reached, see team_pinning).
+    """
+    if not _CAN_PIN:
+        return ir.Constant(ir.IntType(32), 0)
+    pointer = _item_pointer(context, builder, signature.args[0], args[0], args[1])
+    function = cgutils.get_or_insert_function(
+        builder.module,
+        ir.FunctionType(
+            ir.IntType(32),
+            [ir.IntType(32), ir.IntType(64), ir.IntType(64).as_pointer()],
+        ),
+        symbol,
+    )
+    return builder.call(function, [ir.Constant(ir.IntType(32), 0), args[2], pointer])
+
+
+def _check_affinity_arguments(
+    array: types.Type, index: types.Type, n_bytes: types.Type
+) -> None:
+    """Checks the numba types of the arguments of the affinity intrinsics.
+
+    Args:
+        array: Type of the mask array.
+        index: Type of the index.
+        n_bytes: Type of the number of bytes.
+
+    Raises:
+        errors.TypingError: If the array is not a C-contiguous 1D int64 array or
+            the other arguments are not int64.
+    """
+    if not (
+        isinstance(array, types.Array)
+        and array.dtype == types.int64
+        and array.ndim == 1
+        and array.layout == "C"
+        and index == types.int64
+        and n_bytes == types.int64
+    ):
+        raise errors.TypingError(
+            "Expected a C-contiguous 1D int64 array and two int64, got "
+            f"{array}, {index}, {n_bytes}."
+        )
+
+
+@intrinsic
+def _get_thread_affinity(
+    typingctx: numba_typing.Context,
+    array: types.Type,
+    index: types.Type,
+    n_bytes: types.Type,
+) -> tuple[Any, Any]:
+    """Intrinsic that reads the CPU mask of the calling thread into array[index:].
+
+    Args:
+        typingctx: Numba typing context (automatically passed by numba).
+        array: Type of the 1D int64 array that receives the mask.
+        index: Type of the index of the first word of the mask.
+        n_bytes: Type of the size of the mask in bytes.
+
+    Returns:
+        The signature and code generator of the intrinsic (0 on success).
+    """
+    _check_affinity_arguments(array, index, n_bytes)
+    signature = types.int32(array, index, n_bytes)
+
+    def codegen(context: BaseContext, builder: Any, signature: Any, args: Any) -> Any:
+        return _affinity_call(
+            "geb_team_sched_getaffinity", context, builder, signature, args
+        )
+
+    return signature, codegen
+
+
+@intrinsic
+def _set_thread_affinity(
+    typingctx: numba_typing.Context,
+    array: types.Type,
+    index: types.Type,
+    n_bytes: types.Type,
+) -> tuple[Any, Any]:
+    """Intrinsic that binds the calling thread to the CPUs of the mask at array[index:].
+
+    Args:
+        typingctx: Numba typing context (automatically passed by numba).
+        array: Type of the 1D int64 array that holds the mask.
+        index: Type of the index of the first word of the mask.
+        n_bytes: Type of the size of the mask in bytes.
+
+    Returns:
+        The signature and code generator of the intrinsic (0 on success).
+    """
+    _check_affinity_arguments(array, index, n_bytes)
+    signature = types.int32(array, index, n_bytes)
+
+    def codegen(context: BaseContext, builder: Any, signature: Any, args: Any) -> Any:
+        return _affinity_call(
+            "geb_team_sched_setaffinity", context, builder, signature, args
+        )
+
+    return signature, codegen
+
+
+@intrinsic
+def _thread_id(typingctx: numba_typing.Context) -> tuple[Any, Any]:
+    """Intrinsic that returns the operating system id of the calling thread.
+
+    Args:
+        typingctx: Numba typing context (automatically passed by numba).
+
+    Returns:
+        The signature and code generator of the intrinsic (0 where threads cannot
+        be pinned).
+    """
+    signature = types.int64()
+
+    def codegen(context: BaseContext, builder: Any, signature: Any, args: Any) -> Any:
+        if not _CAN_PIN:
+            return ir.Constant(ir.IntType(64), 0)
+        function = cgutils.get_or_insert_function(
+            builder.module, ir.FunctionType(ir.IntType(32), []), "geb_team_gettid"
+        )
+        return builder.sext(builder.call(function, []), ir.IntType(64))
 
     return signature, codegen
 
@@ -495,4 +684,240 @@ def raise_if_aborted(barrier: ArrayInt64) -> None:
             "A thread of the team did not reach the barrier (an error in one thread, "
             "or numba ran several team members on one thread); the results of this "
             "call are invalid."
+        )
+
+
+class TeamPinning(NamedTuple):
+    """Cores of the threads of a team during one kernel call, from team_pinning.
+
+    Attributes:
+        masks: CPU mask of each thread (mask_words int64 per thread): the hardware
+            threads of its core. Empty when the threads are not pinned.
+        saved_masks: The CPU mask each thread had before it was pinned.
+        state: Per thread, the operating system id of the thread while it is pinned
+            (0 otherwise) and its error bits.
+        mask_words: Number of int64 words of a CPU mask.
+    """
+
+    masks: ArrayInt64
+    saved_masks: ArrayInt64
+    state: ArrayInt64
+    mask_words: int
+
+
+def _affinity_mask_words() -> int:
+    """Finds the size of the CPU mask that the Linux kernel works with.
+
+    Returns:
+        Number of 64-bit words that sched_getaffinity accepts (at least 16).
+
+    Raises:
+        OSError: If sched_getaffinity fails for another reason than a mask that is
+            too small.
+    """
+    words: int = 16
+    while True:
+        mask = (ctypes.c_uint64 * words)()
+        if _LIBC.sched_getaffinity(0, 8 * words, mask) == 0:
+            return words
+        error: int = ctypes.get_errno()
+        if error != errno.EINVAL or words >= 1 << 16:
+            raise OSError(error, f"sched_getaffinity failed: {os.strerror(error)}")
+        words *= 2
+
+
+def _core_masks(n_threads: int, allowed_cpus: frozenset[int]) -> tuple[ArrayInt64, int]:
+    """Builds the CPU masks that give each of n_threads threads its own core.
+
+    Args:
+        n_threads: Number of threads in the team.
+        allowed_cpus: CPUs (hardware threads) the process may use.
+
+    Returns:
+        The masks of the threads one after the other, and the number of int64 words
+        per mask. The mask of a thread holds the allowed hardware threads of one
+        core. The cores, in the order of their lowest CPU number, are taken in
+        blocks of n_threads, and the process id picks the block. No masks (an empty
+        array) when the process may use fewer cores than there are threads, or when
+        the kernel does not publish the core of a CPU (no topology in /sys).
+    """
+    no_masks: ArrayInt64 = np.zeros(0, dtype=np.int64)
+    cpus_per_core: dict[tuple[str, str], list[int]] = {}
+    for cpu in sorted(allowed_cpus):
+        topology: Path = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        try:
+            core: tuple[str, str] = (
+                (topology / "physical_package_id").read_text().strip(),
+                (topology / "core_id").read_text().strip(),
+            )
+        except FileNotFoundError:
+            return no_masks, 0
+        cpus_per_core.setdefault(core, []).append(cpu)
+    if len(cpus_per_core) < n_threads:
+        return no_masks, 0
+    words: int = _affinity_mask_words()
+    masks = np.zeros((n_threads, words), dtype=np.uint64)
+    first_core: int = (os.getpid() % (len(cpus_per_core) // n_threads)) * n_threads
+    cores: list[list[int]] = list(cpus_per_core.values())
+    for thread_id, cpus in enumerate(cores[first_core : first_core + n_threads]):
+        for cpu in cpus:
+            masks[thread_id, cpu // 64] |= np.uint64(1) << np.uint64(cpu % 64)
+    return masks.view(np.int64).ravel(), words
+
+
+# Masks per team size and set of allowed CPUs (the set can change during a run).
+_CORE_MASKS: dict[tuple[int, frozenset[int]], tuple[ArrayInt64, int]] = {}
+
+
+def team_pinning(n_threads: int) -> TeamPinning:
+    """Picks a core for each thread of a team, for one kernel call.
+
+    Pass the result to the kernel, whose threads call pin_team_thread and
+    unpin_team_thread, and call restore_team_affinity after the kernel (in a
+    finally). The kernel must take the arrays out of the pinning before its prange
+    loop: numba loses what a prange loop writes to an array that it takes from a
+    tuple inside the loop.
+
+    Args:
+        n_threads: Number of threads in the team.
+
+    Returns:
+        The pinning. Its masks are empty, and the threads stay where the operating
+        system puts them, for a team of one thread, on systems other than Linux or
+        without gettid in the C library, when the process may use fewer cores than
+        the team has threads, and when the core layout is unknown (see _core_masks).
+    """
+    masks: ArrayInt64 = np.zeros(0, dtype=np.int64)
+    words: int = 0
+    if _CAN_PIN and n_threads > 1:
+        key = (n_threads, frozenset(os.sched_getaffinity(0)))
+        if key not in _CORE_MASKS:
+            _CORE_MASKS[key] = _core_masks(*key)
+        masks, words = _CORE_MASKS[key]
+    return TeamPinning(
+        masks=masks,
+        saved_masks=np.zeros_like(masks),
+        state=np.zeros(_PIN_STATE_SLOTS * n_threads, dtype=np.int64),
+        mask_words=words,
+    )
+
+
+@njit(inline="always", cache=NUMBA_CACHE)
+def pin_team_thread(
+    masks: ArrayInt64,
+    saved_masks: ArrayInt64,
+    state: ArrayInt64,
+    mask_words: int,
+    thread_id: int,
+) -> None:
+    """Binds the calling thread to the core of thread_id, after saving its CPU mask.
+
+    Does nothing when there are no masks. A failure is recorded in the state and
+    raised by restore_team_affinity. The arguments are the fields of a TeamPinning,
+    taken out of it before the prange loop.
+
+    Args:
+        masks: CPU mask of each thread (TeamPinning.masks).
+        saved_masks: Receives the CPU mask the thread had (TeamPinning.saved_masks).
+        state: State of the pinning (TeamPinning.state).
+        mask_words: Number of int64 words of a CPU mask (TeamPinning.mask_words).
+        thread_id: Index of the thread in the team.
+    """
+    if masks.size > 0:
+        first_word: int = thread_id * mask_words
+        n_bytes: int = 8 * mask_words
+        slot: int = thread_id * _PIN_STATE_SLOTS
+        if _get_thread_affinity(saved_masks, first_word, n_bytes) != 0:  # ty:ignore[missing-argument, invalid-argument-type]
+            state[slot + _PIN_STATE_ERROR] |= _PIN_ERROR_READ
+        elif _set_thread_affinity(masks, first_word, n_bytes) != 0:
+            state[slot + _PIN_STATE_ERROR] |= _PIN_ERROR_PIN
+        else:
+            state[slot + _PIN_STATE_THREAD] = _thread_id()
+
+
+@njit(inline="always", cache=NUMBA_CACHE)
+def unpin_team_thread(
+    masks: ArrayInt64,
+    saved_masks: ArrayInt64,
+    state: ArrayInt64,
+    mask_words: int,
+    thread_id: int,
+) -> None:
+    """Gives the calling thread the CPU mask it had before pin_team_thread.
+
+    Must run on the thread that called pin_team_thread with this thread_id (the
+    same prange iteration), with the same arguments.
+
+    Args:
+        masks: CPU mask of each thread (TeamPinning.masks).
+        saved_masks: The CPU mask each thread had (TeamPinning.saved_masks).
+        state: State of the pinning (TeamPinning.state).
+        mask_words: Number of int64 words of a CPU mask (TeamPinning.mask_words).
+        thread_id: Index of the thread in the team.
+    """
+    slot: int = thread_id * _PIN_STATE_SLOTS
+    if masks.size > 0 and state[slot + _PIN_STATE_THREAD] != 0:
+        if (
+            _set_thread_affinity(saved_masks, thread_id * mask_words, 8 * mask_words)  # ty:ignore[missing-argument, invalid-argument-type]
+            != 0
+        ):
+            state[slot + _PIN_STATE_ERROR] |= _PIN_ERROR_RESTORE
+        else:
+            state[slot + _PIN_STATE_THREAD] = 0
+
+
+def restore_team_affinity(pinning: TeamPinning) -> None:
+    """Finishes the pinning of a kernel call: restores what is left and reports errors.
+
+    Call it when the kernel has returned, also after an exception (in a finally). A
+    thread that is still pinned, because it left the kernel through an exception
+    before unpin_team_thread or because it could not restore its mask, gets its
+    saved CPU mask back from here; every such thread is tried before an error is
+    raised.
+
+    Args:
+        pinning: Pinning that was passed to the kernel.
+
+    Raises:
+        RuntimeError: If a thread could not read its CPU mask, could not be pinned
+            or could not restore its mask in the kernel, or could not be given its
+            mask back from here.
+    """
+    if not pinning.state.any():
+        return
+    state = pinning.state.reshape(-1, _PIN_STATE_SLOTS)
+    saved_masks = pinning.saved_masks.view(np.uint64).reshape(state.shape[0], -1)
+    still_pinned: list[str] = []
+    for thread_id in np.flatnonzero(state[:, _PIN_STATE_THREAD]):
+        cpus: list[int] = [
+            64 * word + bit
+            for word, bits in enumerate(saved_masks[thread_id].tolist())
+            for bit in range(64)
+            if bits >> bit & 1
+        ]
+        try:
+            os.sched_setaffinity(int(state[thread_id, _PIN_STATE_THREAD]), cpus)
+        except OSError as error:
+            still_pinned.append(f"thread {thread_id}: {error}")
+        state[thread_id, _PIN_STATE_THREAD] = 0
+    errors_per_thread = state[:, _PIN_STATE_ERROR].copy()
+    state[:, _PIN_STATE_ERROR] = 0
+    if errors_per_thread.any() or still_pinned:
+        failed: list[str] = [
+            f"{name} (threads {np.flatnonzero(errors_per_thread & bit).tolist()})"
+            for bit, name in (
+                (_PIN_ERROR_READ, "reading the CPU mask"),
+                (_PIN_ERROR_PIN, "binding to a core"),
+                (_PIN_ERROR_RESTORE, "restoring the CPU mask"),
+            )
+            if (errors_per_thread & bit).any()
+        ]
+        if still_pinned:
+            failed.append(
+                "threads left bound to their core (" + ", ".join(still_pinned) + ")"
+            )
+        raise RuntimeError(
+            "Pinning the threads of the team to cores failed: "
+            + "; ".join(failed)
+            + ". The results of the call do not depend on it."
         )

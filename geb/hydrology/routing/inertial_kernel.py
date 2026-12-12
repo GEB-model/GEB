@@ -21,13 +21,18 @@ from geb.geb_types import (
 from geb.numba_config import NUMBA_CACHE
 from geb.numba_team import (
     TEAM_PAD,
+    TeamPinning,
     barrier_wait,
     check_team_size,
     cycle_counter,
     new_barrier,
+    pin_team_thread,
     raise_if_aborted,
     rebalance_ranges,
+    restore_team_affinity,
+    team_pinning,
     team_range,
+    unpin_team_thread,
 )
 
 from .geometry import (
@@ -1809,6 +1814,7 @@ def _update_reach_continuity_and_cfl(
 @njit(parallel=True, cache=NUMBA_CACHE)
 def _run_inertial_substeps_team(
     n_threads: int,
+    pinning: TeamPinning,
     barrier: ArrayInt64,
     ranges: TeamRanges,
     substep_count_out: ArrayInt64,
@@ -1864,6 +1870,9 @@ def _run_inertial_substeps_team(
     phase in the first phase of the next substep), when the busy times are complete
     and no thread reads the row that is written. The waterbodies follow the reaches
     (TeamSchedule.waterbody_group_reach_offsets).
+
+    Each thread is bound to its own processor core for the duration of the call when
+    pinning has masks (team_pinning); the caller calls restore_team_affinity after it.
 
     ret holds the basin arrays in the order of schedule.retention_basin_order, and
     buffers the two retention limit buffers in that order. See
@@ -1932,6 +1941,11 @@ def _run_inertial_substeps_team(
     retention_link_basin = schedule.retention_link_basin
     is_retention_reach = schedule.is_retention_reach
 
+    pin_masks = pinning.masks
+    pin_saved_masks = pinning.saved_masks
+    pin_state = pinning.state
+    pin_mask_words = pinning.mask_words
+
     momentum_bounds = ranges.momentum
     confluence_bounds = ranges.confluence
     retention_bounds = ranges.retention
@@ -1957,9 +1971,12 @@ def _run_inertial_substeps_team(
     )
 
     # Whether the loop below runs at least one substep.
-    has_substeps: bool = dt_f32 > np.float32(1e-4)
+    has_substeps: bool = bool(dt_f32 > np.float32(1e-4))
 
     for thread_id in prange(n_threads):
+        pin_team_thread(
+            pin_masks, pin_saved_masks, pin_state, pin_mask_words, thread_id
+        )
         basin_start, basin_end = team_range(n_retention_basins, thread_id, n_threads)
         chain = chains[thread_id]
 
@@ -2212,8 +2229,8 @@ def _run_inertial_substeps_team(
             # The level is only needed when another substep follows (the same test
             # as at the start of the loop).
             t_next: np.float32 = t_elapsed + dt_substep
-            another_substep: bool = t_next < dt_f32 and not (
-                dt_f32 - t_next <= np.float32(1e-4)
+            another_substep: bool = bool(
+                t_next < dt_f32 and not (dt_f32 - t_next <= np.float32(1e-4))
             )
             for group in range(
                 waterbody_group_reach_offsets[continuity_start],
@@ -2280,6 +2297,9 @@ def _run_inertial_substeps_team(
                 elif substep_count > 0:
                     for k in range(n_threads + 1):
                         continuity_bounds[0, k] = continuity_bounds[1, k]
+        unpin_team_thread(
+            pin_masks, pin_saved_masks, pin_state, pin_mask_words, thread_id
+        )
 
 
 def run_inertial_substeps(
@@ -2343,10 +2363,13 @@ def run_inertial_substeps(
             (set False if already computed in macro CFL).
 
     Returns:
-        Total number of internal adaptive substeps executed.
+        Total number of internal adaptive substeps executed. A thread that did not
+        reach a barrier, or that could not be bound to its core or released from it,
+        raises a RuntimeError (raise_if_aborted, restore_team_affinity).
 
     Raises:
-        ValueError: If the schedule was built for another number of retention basins.
+        ValueError: If the schedule was built for another number of retention basins,
+            or the ranges for another network.
     """
     n_threads: int = ranges.momentum.shape[1] - 1
     check_team_size(n_threads)
@@ -2356,6 +2379,18 @@ def run_inertial_substeps(
             f"The team schedule was built for {basin_order.size} retention basins, "
             f"but there are {ret.max_storage_m3.size}."
         )
+    sizes: tuple[int, int, int, int] = (
+        n_inertial,
+        topo.confluence_reach_k.size,
+        schedule.retention_group_offsets.size - 1,
+        n_inertial,
+    )
+    for name, bounds, size in zip(ranges._fields, ranges, sizes):
+        if bounds.shape != (2, n_threads + 1) or bounds[0, -1] != size:
+            raise ValueError(
+                f"The {name} ranges of the team were not made for this network and "
+                f"{n_threads} threads ({size} items): use new_team_ranges."
+            )
     if initialize_stages:
         _compute_stage_from_storage_inertial(
             n_inertial,
@@ -2386,40 +2421,47 @@ def run_inertial_substeps(
     )
     barrier: ArrayInt64 = new_barrier()
     substep_count: ArrayInt64 = np.zeros(1, dtype=np.int64)
-    _run_inertial_substeps_team(
-        n_threads,
-        barrier,
-        ranges,
-        substep_count,
-        num_inertial_substeps,
-        dt_f32,
-        n_inertial,
-        substep_discharge_m3_s,
-        previous_discharge_m3_s_inertial,
-        river_storage_m3_inertial,
-        sideflow_m3_inertial,
-        evaporation_m3_inertial,
-        transmission_loss_m3_inertial,
-        over_abstraction_m3_inertial,
-        actual_evaporation_m3_inertial,
-        actual_transmission_loss_m3_inertial,
-        updated_discharge_m3_s_inertial,
-        kinematic_inflow_rate,
-        geom,
-        topo,
-        wb,
-        team_ret,
-        team_buffers,
-        schedule,
-    )
-    raise_if_aborted(barrier)
-    ret.storage_m3[basin_order] = team_ret.storage_m3
-    ret.inflow_m3[basin_order] = team_ret.inflow_m3
-    ret.outflow_m3[basin_order] = team_ret.outflow_m3
-    buffers.retention_inflow_limit_sub_buf[basin_order] = (
-        team_buffers.retention_inflow_limit_sub_buf
-    )
-    buffers.retention_max_outflow_limit_sub_buf[basin_order] = (
-        team_buffers.retention_max_outflow_limit_sub_buf
-    )
+    # Each thread on its own processor core during the call, where that is possible.
+    pinning: TeamPinning = team_pinning(n_threads)
+    try:
+        _run_inertial_substeps_team(
+            n_threads,
+            pinning,
+            barrier,
+            ranges,
+            substep_count,
+            num_inertial_substeps,
+            dt_f32,
+            n_inertial,
+            substep_discharge_m3_s,
+            previous_discharge_m3_s_inertial,
+            river_storage_m3_inertial,
+            sideflow_m3_inertial,
+            evaporation_m3_inertial,
+            transmission_loss_m3_inertial,
+            over_abstraction_m3_inertial,
+            actual_evaporation_m3_inertial,
+            actual_transmission_loss_m3_inertial,
+            updated_discharge_m3_s_inertial,
+            kinematic_inflow_rate,
+            geom,
+            topo,
+            wb,
+            team_ret,
+            team_buffers,
+            schedule,
+        )
+        raise_if_aborted(barrier)
+        ret.storage_m3[basin_order] = team_ret.storage_m3
+        ret.inflow_m3[basin_order] = team_ret.inflow_m3
+        ret.outflow_m3[basin_order] = team_ret.outflow_m3
+        buffers.retention_inflow_limit_sub_buf[basin_order] = (
+            team_buffers.retention_inflow_limit_sub_buf
+        )
+        buffers.retention_max_outflow_limit_sub_buf[basin_order] = (
+            team_buffers.retention_max_outflow_limit_sub_buf
+        )
+    finally:
+        # after the results are complete: an error of the pinning does not affect them
+        restore_team_affinity(pinning)
     return int(substep_count[0])
