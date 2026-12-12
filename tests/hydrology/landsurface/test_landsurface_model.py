@@ -1167,6 +1167,23 @@ def test_run_land_surface_with_run_on_refuses_unknown_zones() -> None:
         land_surface.run_land_surface_with_run_on(inputs)
 
 
+@pytest.mark.parametrize("value", [0.25, np.float64(0.25)])
+def test_run_land_surface_with_run_on_refuses_float64_scalars(value: float) -> None:
+    """A float64 scalar would make the kernel compute in float64: an error."""
+    land_surface: LandSurface = object.__new__(LandSurface)
+    land_surface.HRU = MagicMock()
+    land_surface.HRU.var.elevation_zone = np.array([0, 1], dtype=np.int32)
+    land_surface.HRU.var.HRU_to_grid = np.array([0, 0], dtype=np.int32)
+    inputs = LandSurfaceInputs(
+        **{field: cast(Any, None) for field in LandSurfaceInputs._fields}
+    )._replace(
+        CO2_ppm=np.float32(400.0),
+        minimum_effective_root_depth_m=cast(Any, value),
+    )
+    with pytest.raises(TypeError, match="minimum_effective_root_depth_m"):
+        land_surface.run_land_surface_with_run_on(inputs)
+
+
 def _land_surface_with_mock_hydrology(n_HRU: int) -> LandSurface:
     """A LandSurface without input files: grids map one to one onto the HRUs.
 

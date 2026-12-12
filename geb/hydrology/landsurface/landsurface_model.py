@@ -494,7 +494,7 @@ def land_surface_model(
     )
 
     # convert values to substep (i.e., per hour)
-    actual_irrigation_consumption_m = actual_irrigation_consumption_m / 24.0
+    actual_irrigation_consumption_m = actual_irrigation_consumption_m / np.float32(24.0)
 
     # daily fluxes, filled for the land units of this call
     capillar_rise_m = fluxes.capillar_rise_m
@@ -1608,7 +1608,10 @@ class LandSurface(LandSurfaceSoilProperties, LandSurfaceBalanceChecks, Module):
             ),
             green_ampt_active_layer_idx=self.HRU.var.green_ampt_active_layer_idx,
             crop_group_number=crop_group_number,
-            minimum_effective_root_depth_m=self.var.minimum_effective_root_depth_m,
+            # a Python float when loaded from the saved spinup
+            minimum_effective_root_depth_m=np.float32(
+                self.var.minimum_effective_root_depth_m
+            ),
             interflow_structural_conductivity_m_per_s=self.get_interflow_structural_conductivity_m_per_s(),
             interflow_structural_depth_m=np.float32(
                 self.model.config["hydrology"]["landsurface"][
@@ -1756,7 +1759,17 @@ class LandSurface(LandSurfaceSoilProperties, LandSurfaceBalanceChecks, Module):
 
         Raises:
             ValueError: If a land unit has an elevation zone other than 0, 1 or 2.
+            TypeError: If a scalar input is a Python float or np.float64.
         """
+        # Checked here, not in the kernel: numba compiles the kernel for the types it
+        # is given, and one float64 scalar makes all that follows from it float64
+        # (slower, and other results than with float32).
+        for name, value in land_surface_inputs._asdict().items():
+            if isinstance(value, float):
+                raise TypeError(
+                    f"Land surface input {name} must be np.float32, "
+                    f"got {type(value).__name__}"
+                )
         zone: ArrayInt32 = self.HRU.var.elevation_zone
         HRU_to_grid: ArrayInt32 = self.HRU.var.HRU_to_grid
         area_m2: ArrayFloat32 = self.HRU.var.cell_area
