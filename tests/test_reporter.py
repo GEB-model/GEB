@@ -1447,3 +1447,129 @@ def test_river_discharge_from_memory_reads_batched_values(tmp_path: Path) -> Non
     assert table.shape == (48, 4)
     np.testing.assert_array_equal(table.to_numpy(), np.concatenate(days)[:, :4])
     assert table.index[0] == pd.Timestamp("2019-12-30 00:30")
+
+
+def _names_assigned_in_step(step: Any) -> dict[str, set[bool]]:
+    """Names that a function assigns, with whether inside or outside ``if __debug__:``.
+
+    Returns:
+        Per assigned name: True if it is assigned in a branch of an
+        ``if __debug__:`` block, False if it is assigned elsewhere (both can occur).
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    assigned: dict[str, set[bool]] = {}
+
+    def names(target: ast.expr) -> list[str]:
+        if isinstance(target, ast.Name):
+            return [target.id]
+        if isinstance(target, (ast.Tuple, ast.List)):
+            return [name for element in target.elts for name in names(element)]
+        if isinstance(target, ast.Starred):
+            return names(target.value)
+        return []
+
+    def visit(node: ast.AST, in_debug: bool) -> None:
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "__debug__"
+        ):
+            for child in node.body:
+                visit(child, True)
+            # the other branch only runs when the checks are off
+            for child in node.orelse:
+                visit(child, True)
+            return
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+        elif isinstance(node, (ast.AugAssign, ast.NamedExpr, ast.For)):
+            targets = [node.target]
+        elif isinstance(node, ast.With):
+            targets = [i.optional_vars for i in node.items if i.optional_vars]
+        for target in targets:
+            for name in names(target):
+                assigned.setdefault(name, set()).add(in_debug)
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_debug)
+
+    visit(ast.parse(textwrap.dedent(inspect.getsource(step))), False)
+    return assigned
+
+
+def test_names_assigned_in_step_sees_debug_blocks() -> None:
+    """The helper of the test below tells debug-only assignments from other ones."""
+
+    def step() -> None:
+        always = 1
+        if __debug__:
+            debug_only = 2
+            both = 3
+        else:
+            in_else = 4
+        (both, unpacked) = (5, 6)
+        del always, debug_only, in_else, unpacked
+
+    assert _names_assigned_in_step(step) == {
+        "always": {False},
+        "debug_only": {True},
+        "both": {True, False},
+        "in_else": {True},
+        "unpacked": {False},
+    }
+
+
+def test_reported_local_variables_are_set_in_optimized_mode() -> None:
+    """The local variables of the standard reports also exist when asserts are off.
+
+    ``geb run --optimize`` runs Python with -O, which removes ``if __debug__:``
+    blocks. A reported local variable that a step function sets only in such a block
+    (as the total water storage of the water balance was) is then missing when the
+    reporter asks for it, and one that gets another value in the ``else`` branch (as
+    the routing losses, which were NaN) gives another report.
+    """
+    from geb import reporter as reporter_module
+    from geb.hydrology import Hydrology
+    from geb.hydrology.groundwater import GroundWater
+    from geb.hydrology.landsurface.landsurface_model import LandSurface
+    from geb.hydrology.routing import Routing
+    from geb.hydrology.water_demand import WaterDemand
+
+    modules: dict[str, Any] = {
+        "hydrology": Hydrology,
+        "hydrology.landsurface": LandSurface,
+        "hydrology.routing": Routing,
+        "hydrology.water_demand": WaterDemand,
+        "hydrology.groundwater": GroundWater,
+    }
+    reported: list[tuple[str, str]] = [
+        ("hydrology.landsurface", variable)
+        for variable in reporter_module.METEOROLOGICAL_STATION_VARIABLES
+    ] + [("hydrology.groundwater", "groundwater_head_top_layer_m")]
+    presets = [
+        getattr(reporter_module, name)
+        for name in dir(reporter_module)
+        if name.endswith("_REPORT_CONFIG")
+    ]
+    assert len(presets) >= 5
+    for preset in presets:
+        for module_name, entries in preset.items():
+            for config in entries.values():
+                if config["varname"].startswith("."):
+                    reported.append((module_name, config["varname"][1:].split("[")[0]))
+    assert ("hydrology", "current_storage") in reported
+
+    debug_only: list[tuple[str, str]] = []
+    for module_name, variable in sorted(set(reported)):
+        # a new module in the standard reports must be added to modules above
+        assigned = _names_assigned_in_step(modules[module_name].step)
+        # a name that the scan does not see would pass unnoticed
+        assert variable in assigned, (module_name, variable)
+        if True in assigned[variable]:
+            debug_only.append((module_name, variable))
+    assert debug_only == [], f"set inside `if __debug__:` but reported: {debug_only}"

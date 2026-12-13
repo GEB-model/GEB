@@ -1787,22 +1787,21 @@ class Routing(Module):
         self.var.discharge_m3_s_per_substep.fill(np.nan)
         self.var.retention_basin_storage_m3_per_substep.fill(np.nan)
 
-        if __debug__:
-            # these are for balance checks, the sum of all routing steps
-            evaporation_in_rivers_m3: ArrayFloat32 = self._evaporation_in_rivers_m3
-            evaporation_in_rivers_m3.fill(0.0)
-            waterbody_evaporation_m3: ArrayFloat32 = np.zeros(
-                self.hydrology.waterbodies.n, dtype=np.float32
-            )
-            outflow_at_pits_m3 = np.float32(0)
-            command_area_release_m3 = np.float32(0)
-            total_inflow_m3: np.float64 = np.float64(0)
+        # the sums of all routing steps, for the balance check and the reports
+        evaporation_in_rivers_m3: ArrayFloat32 = self._evaporation_in_rivers_m3
+        evaporation_in_rivers_m3.fill(0.0)
+        waterbody_evaporation_m3: ArrayFloat32 = np.zeros(
+            self.hydrology.waterbodies.n, dtype=np.float32
+        )
+        outflow_at_pits_m3 = np.float32(0)
+        command_area_release_m3 = np.float32(0)
+        total_inflow_m3: np.float64 = np.float64(0)
 
-            retention_evaporation_m3: ArrayFloat32 = np.zeros_like(
-                self.var.retention_basin_storage_m3, dtype=np.float32
-            )
+        retention_evaporation_m3: ArrayFloat32 = np.zeros_like(
+            self.var.retention_basin_storage_m3, dtype=np.float32
+        )
 
-        # retention flows are accumulated over the day (also used outside debug)
+        # retention flows are accumulated over the day
         retention_inflow_m3: ArrayFloat32 = np.zeros_like(
             self.var.retention_basin_storage_m3, dtype=np.float32
         )
@@ -1914,8 +1913,7 @@ class Routing(Module):
                     pot_evap_buf=self._pot_evap_ret_buf,
                     act_evap_buf=self._retention_act_evap_buf,
                 )
-                if __debug__:
-                    retention_evaporation_m3 += self._retention_act_evap_buf
+                retention_evaporation_m3 += self._retention_act_evap_buf
 
             outflow_per_waterbody_m3, command_area_release_m3_routing_step = (
                 self.hydrology.waterbodies.substep(
@@ -1948,8 +1946,7 @@ class Routing(Module):
             for cell_index, inflow in self._inflow_list:
                 inflow_m3 = inflow[self.inflow_idx] * np.float32(3600)
                 self._side_flow_buffer_m3[cell_index] += inflow_m3
-                if __debug__:
-                    total_inflow_m3 += inflow_m3
+                total_inflow_m3 += inflow_m3
 
             if __debug__:
                 assert not np.isnan(
@@ -2120,11 +2117,11 @@ class Routing(Module):
 
             if __debug__:
                 assert (self.var.river_storage_m3 >= 0.0).all()
-                # Discharge at outlets and lakes and reservoirs
-                outflow_at_pits_m3 += outflow_at_pits_m3_routing_step
-                waterbody_evaporation_m3 += self._wb_act_evap_buf
-                evaporation_in_rivers_m3 += actual_evaporation_in_rivers_m3_per_hour
-                command_area_release_m3 += command_area_release_m3_routing_step
+            # Discharge at outlets and lakes and reservoirs
+            outflow_at_pits_m3 += outflow_at_pits_m3_routing_step
+            waterbody_evaporation_m3 += self._wb_act_evap_buf
+            evaporation_in_rivers_m3 += actual_evaporation_in_rivers_m3_per_hour
+            command_area_release_m3 += command_area_release_m3_routing_step
 
             over_abstraction_m3 += over_abstraction_m3_routing_step
             retention_inflow_m3 += retention_inflow_m3_hour
@@ -2197,41 +2194,35 @@ class Routing(Module):
                 name="routing_1",
                 tolerance=self.var.river_storage_m3.size * 0.01,
             )
-            total_evaporation_in_rivers_m3: np.float64 = (
-                evaporation_in_rivers_m3.astype(np.float64).sum()
-            )
-            total_waterbody_evaporation_m3: np.float64 = (
-                waterbody_evaporation_m3.astype(np.float64).sum()
-            )
-            total_outflow_at_pits_m3: np.float64 = outflow_at_pits_m3.astype(
-                np.float64
-            ).sum()
-            total_retention_evaporation_m3: np.float64 = (
-                retention_evaporation_m3.astype(np.float64).sum()
-            )
 
-            assert total_evaporation_in_rivers_m3 >= 0
-            assert total_waterbody_evaporation_m3 >= 0
-            assert total_outflow_at_pits_m3 >= 0
-            assert total_retention_evaporation_m3 >= 0
+        # the totals are reported (water balance), so they are also computed when the
+        # checks are off
+        total_evaporation_in_rivers_m3: np.float64 = evaporation_in_rivers_m3.astype(
+            np.float64
+        ).sum()
+        total_waterbody_evaporation_m3: np.float64 = waterbody_evaporation_m3.astype(
+            np.float64
+        ).sum()
+        total_outflow_at_pits_m3: np.float64 = outflow_at_pits_m3.astype(
+            np.float64
+        ).sum()
+        total_retention_evaporation_m3: np.float64 = retention_evaporation_m3.astype(
+            np.float64
+        ).sum()
 
-            routing_loss: np.float64 = (
-                total_evaporation_in_rivers_m3
-                + total_waterbody_evaporation_m3
-                + total_outflow_at_pits_m3
-                + total_retention_evaporation_m3
-            )
+        assert total_evaporation_in_rivers_m3 >= 0
+        assert total_waterbody_evaporation_m3 >= 0
+        assert total_outflow_at_pits_m3 >= 0
+        assert total_retention_evaporation_m3 >= 0
 
-            assert routing_loss >= 0, "Routing loss cannot be negative"
+        routing_loss: np.float64 = (
+            total_evaporation_in_rivers_m3
+            + total_waterbody_evaporation_m3
+            + total_outflow_at_pits_m3
+            + total_retention_evaporation_m3
+        )
 
-        # outside debug, we return NaN for routing loss
-        else:
-            routing_loss: np.float64 = np.float64(np.nan)
-            total_inflow_m3 = np.float64(np.nan)
-            total_evaporation_in_rivers_m3: np.float64 = np.float64(np.nan)
-            total_waterbody_evaporation_m3: np.float64 = np.float64(np.nan)
-            total_outflow_at_pits_m3: np.float64 = np.float64(np.nan)
-            total_retention_evaporation_m3: np.float64 = np.float64(np.nan)
+        assert routing_loss >= 0, "Routing loss cannot be negative"
 
         # store daily retention basin flows
         self.var.retention_inflow_m3_daily = retention_inflow_m3

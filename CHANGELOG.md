@@ -1,6 +1,7 @@
 # dev
 - Routing: Faster routing with unchanged results. The reaches of the kinematic wave are routed tree by tree on all threads, and the quickflow and groundwater drainage into the rivers, the riverbed seepage and the mapping of the results back to the grid run in parallel.
 - Reporting: Reporting many values is faster. The values of one variable at many points (discharge stations, river outlets, observation wells) are read in one go. The report files are unchanged.
+- Fix: `geb run --optimize` failed with `KeyError: 'current_storage'` when the water balance or water circle reports were on, and the routing losses in these reports were NaN in optimized mode. Both are now computed in optimized mode too.
 
 # v1.0.0
 We are very happy to release GEB v1.0.0
