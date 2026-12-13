@@ -340,6 +340,165 @@ def test_handle_refreezing_uses_cold_content_and_liquid_limits() -> None:
     assert updated_enthalpy_J_per_m2 > snow_enthalpy_J_per_m2
 
 
+def test_handle_refreezing_leaves_exactly_zero_enthalpy_in_wet_snow() -> None:
+    """Refreezing that uses up the cold content must leave an enthalpy of exactly 0.
+
+    Liquid water is left, so the snow is at 0 °C. The energy solver tells wet snow at
+    the melting point (enthalpy 0) from dry snow below 0 °C (enthalpy < 0) by this
+    sign, so a rounding residue is not allowed, whatever the cold content.
+    """
+    random_generator = np.random.default_rng(42)
+    for _ in range(2000):
+        snow_water_equivalent_m = np.float64(random_generator.uniform(1e-4, 0.2))
+        snow_enthalpy_J_per_m2 = _snow_enthalpy(
+            snow_water_equivalent_m, np.float32(random_generator.uniform(-3.0, -0.01))
+        )
+        liquid_water_m = np.float64(0.009)
+        (
+            refreezing_m_per_hour,
+            updated_swe_m,
+            updated_liquid_m,
+            updated_enthalpy_J_per_m2,
+        ) = handle_refreezing(
+            snow_enthalpy_J_per_m2=snow_enthalpy_J_per_m2,
+            liquid_water_in_snow_m=liquid_water_m,
+            snow_water_equivalent_m=snow_water_equivalent_m,
+            activate_layer_thickness_m=np.float32(0.2),
+        )
+        assert updated_liquid_m > 0.0
+        assert updated_enthalpy_J_per_m2 == np.float32(0.0)
+        assert math.isclose(
+            refreezing_m_per_hour,
+            -snow_enthalpy_J_per_m2
+            / (RHO_WATER_KG_PER_M3 * LATENT_HEAT_FUSION_J_PER_KG),
+            rel_tol=1e-6,
+        )
+        assert math.isclose(
+            updated_swe_m + updated_liquid_m,
+            snow_water_equivalent_m + liquid_water_m,
+            rel_tol=1e-12,
+        )
+
+
+def test_handle_refreezing_limited_by_liquid_water_rate_or_active_layer() -> None:
+    """Snow stays below 0 °C when liquid water, rate limit or active layer limit refreezing."""
+    latent_heat_J_per_m3 = np.float64(RHO_WATER_KG_PER_M3) * np.float64(
+        LATENT_HEAT_FUSION_J_PER_KG
+    )
+
+    # all liquid water refreezes and releases its latent heat
+    snow_enthalpy_J_per_m2 = _snow_enthalpy(np.float64(0.1), np.float32(-5.0))
+    refreezing_m_per_hour, _, updated_liquid_m, updated_enthalpy_J_per_m2 = (
+        handle_refreezing(
+            snow_enthalpy_J_per_m2=snow_enthalpy_J_per_m2,
+            liquid_water_in_snow_m=np.float64(0.001),
+            snow_water_equivalent_m=np.float64(0.1),
+            activate_layer_thickness_m=np.float32(0.2),
+        )
+    )
+    assert updated_liquid_m == 0.0
+    assert math.isclose(refreezing_m_per_hour, 0.001, rel_tol=1e-6)
+    assert math.isclose(
+        updated_enthalpy_J_per_m2,
+        snow_enthalpy_J_per_m2 + 0.001 * latent_heat_J_per_m3,
+        rel_tol=1e-6,
+    )
+
+    # no residue of liquid water is left, however thin the snow, and no mass is lost
+    random_generator = np.random.default_rng(42)
+    for _ in range(2000):
+        snow_water_equivalent_m = np.float64(10 ** random_generator.uniform(-7, -1.5))
+        liquid_water_m = np.float64(
+            snow_water_equivalent_m * random_generator.uniform(0.0001, 0.005)
+        )
+        (
+            refreezing_m_per_hour,
+            updated_swe_m,
+            updated_liquid_m,
+            updated_enthalpy_J_per_m2,
+        ) = handle_refreezing(
+            snow_enthalpy_J_per_m2=_snow_enthalpy(
+                snow_water_equivalent_m, np.float32(-2.0)
+            ),
+            liquid_water_in_snow_m=liquid_water_m,
+            snow_water_equivalent_m=snow_water_equivalent_m,
+            activate_layer_thickness_m=np.float32(0.2),
+        )
+        assert updated_liquid_m == 0.0
+        assert updated_swe_m == snow_water_equivalent_m + liquid_water_m
+        assert refreezing_m_per_hour == np.float32(liquid_water_m)
+        assert updated_enthalpy_J_per_m2 < np.float32(0.0)
+
+    # the hourly limit on refreezing leaves liquid water in cold snow
+    cold_snow_enthalpy_J_per_m2 = _snow_enthalpy(np.float64(0.2), np.float32(-20.0))
+    (
+        refreezing_m_per_hour,
+        updated_swe_m,
+        updated_liquid_m,
+        updated_enthalpy_J_per_m2,
+    ) = handle_refreezing(
+        snow_enthalpy_J_per_m2=cold_snow_enthalpy_J_per_m2,
+        liquid_water_in_snow_m=np.float64(0.015),
+        snow_water_equivalent_m=np.float64(0.2),
+        activate_layer_thickness_m=np.float32(0.2),
+    )
+    assert refreezing_m_per_hour == np.float32(0.01)
+    assert math.isclose(updated_liquid_m, 0.005, rel_tol=1e-6)
+    assert math.isclose(updated_swe_m + updated_liquid_m, 0.215, rel_tol=1e-12)
+    assert math.isclose(
+        updated_enthalpy_J_per_m2,
+        cold_snow_enthalpy_J_per_m2 + 0.01 * latent_heat_J_per_m3,
+        rel_tol=1e-6,
+    )
+
+    # only the cold content of the active layer (0.2 m of 0.8 m) is used
+    snow_enthalpy_J_per_m2 = _snow_enthalpy(np.float64(0.8), np.float32(-1.0))
+    refreezing_m_per_hour, _, updated_liquid_m, updated_enthalpy_J_per_m2 = (
+        handle_refreezing(
+            snow_enthalpy_J_per_m2=snow_enthalpy_J_per_m2,
+            liquid_water_in_snow_m=np.float64(0.009),
+            snow_water_equivalent_m=np.float64(0.8),
+            activate_layer_thickness_m=np.float32(0.2),
+        )
+    )
+    assert updated_liquid_m > 0.0
+    assert math.isclose(
+        updated_enthalpy_J_per_m2, 0.75 * snow_enthalpy_J_per_m2, rel_tol=1e-6
+    )
+    assert math.isclose(
+        refreezing_m_per_hour,
+        -0.25 * snow_enthalpy_J_per_m2 / latent_heat_J_per_m3,
+        rel_tol=1e-6,
+    )
+
+
+def test_handle_refreezing_without_cold_content_or_liquid_water() -> None:
+    """Nothing refreezes without snow, without cold content or without liquid water."""
+    for snow_water_equivalent_m, snow_temperature_C, liquid_water_m in (
+        (0.0, 0.0, 0.002),  # liquid water without snow
+        (0.1, 0.0, 0.002),  # snow at the melting point
+        (0.1, -5.0, 0.0),  # dry cold snow
+    ):
+        snow_enthalpy_J_per_m2 = _snow_enthalpy(
+            np.float64(snow_water_equivalent_m), np.float32(snow_temperature_C)
+        )
+        (
+            refreezing_m_per_hour,
+            updated_swe_m,
+            updated_liquid_m,
+            updated_enthalpy_J_per_m2,
+        ) = handle_refreezing(
+            snow_enthalpy_J_per_m2=snow_enthalpy_J_per_m2,
+            liquid_water_in_snow_m=np.float64(liquid_water_m),
+            snow_water_equivalent_m=np.float64(snow_water_equivalent_m),
+            activate_layer_thickness_m=np.float32(0.2),
+        )
+        assert refreezing_m_per_hour == 0.0
+        assert updated_swe_m == snow_water_equivalent_m
+        assert updated_liquid_m == liquid_water_m
+        assert updated_enthalpy_J_per_m2 == snow_enthalpy_J_per_m2
+
+
 def test_calculate_runoff_uses_active_layer_capacity() -> None:
     """Runoff should only occur once liquid water exceeds the active-layer capacity."""
     # Water holding capacity is 0.13 * min(SWE, activate_layer_thickness)

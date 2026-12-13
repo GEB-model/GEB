@@ -1189,61 +1189,95 @@ def handle_refreezing(
 
     Returns:
         A tuple of refreezing rate (m/hour), updated snow water equivalent (m),
-        updated liquid water (m), and updated snow enthalpy (J/m²).
+        updated liquid water (m), and updated snow enthalpy (J/m²). The liquid
+        water is exactly 0 when all of it froze; the enthalpy of a pack thinner than
+        the active layer is exactly 0 when its cold content was used up.
     """
     snow_temperature_C: np.float32 = get_snow_temperature_from_enthalpy(
         snow_water_equivalent_m=snow_water_equivalent_m,
         snow_enthalpy_J_per_m2=snow_enthalpy_J_per_m2,
     )
 
-    # Limit the active refreezing depth in deep snowpacks.
-    active_swe_for_refreezing_m: np.float32 = min(
-        np.float32(snow_water_equivalent_m), activate_layer_thickness_m
-    )
-
-    if snow_water_equivalent_m > 0.0:
+    # Limit the active refreezing depth in deep snowpacks. A pack thinner than the
+    # active layer takes part as a whole: the fraction is then exactly 1, so that
+    # refreezing can use up its cold content completely (see below).
+    if snow_water_equivalent_m > np.float64(activate_layer_thickness_m):
         active_fraction: np.float32 = np.float32(
-            np.float64(active_swe_for_refreezing_m) / snow_water_equivalent_m
+            np.float64(activate_layer_thickness_m) / snow_water_equivalent_m
         )
+    elif snow_water_equivalent_m > 0.0:
+        active_fraction = np.float32(1.0)
     else:
         active_fraction = np.float32(0.0)
 
     # Cold content is stored directly in the negative enthalpy reservoir.
-    cold_content_J_per_m2: np.float32 = max(
-        np.float32(0.0), -snow_enthalpy_J_per_m2 * active_fraction
-    )
+    if snow_temperature_C < np.float32(0.0):
+        cold_content_J_per_m2: np.float32 = max(
+            np.float32(0.0), -snow_enthalpy_J_per_m2 * active_fraction
+        )
+    else:
+        cold_content_J_per_m2 = np.float32(0.0)
 
     # Potential refreezing based on cold content (m/hour).
-    refreezing_denominator = LATENT_HEAT_FUSION_J_PER_KG * RHO_WATER_KG_PER_M3
-    if refreezing_denominator > np.float32(0.0):
-        potential_refreezing_m_per_hour = cold_content_J_per_m2 / refreezing_denominator
+    latent_heat_per_m_J_per_m3: np.float32 = (
+        LATENT_HEAT_FUSION_J_PER_KG * RHO_WATER_KG_PER_M3
+    )
+    potential_refreezing_m_per_hour: np.float32 = (
+        cold_content_J_per_m2 / latent_heat_per_m_J_per_m3
+    )
+
+    # Refreezing is limited by the cold content, by the liquid water that is stored,
+    # or by the cap on the refreezing rate per time step. The state that is used up is
+    # set to exactly zero rather than left to a subtraction, because later steps
+    # branch on these zeros and a rounding residue would switch them at random.
+    liquid_water_available_m: np.float32 = np.float32(liquid_water_in_snow_m)
+    if potential_refreezing_m_per_hour <= min(
+        liquid_water_available_m, max_refreezing_rate_m_per_hour
+    ):
+        # The cold content is used up and liquid water is left over, so the active
+        # layer is at 0 °C. The enthalpy gained is the cold content itself, not the
+        # refrozen mass converted back to energy: the enthalpy of a pack thinner
+        # than the active layer becomes exactly zero. With a residue just below zero
+        # the energy solver would treat this wet snow as dry snow below 0 °C in the
+        # next hour.
+        actual_refreezing_m_per_hour: np.float32 = potential_refreezing_m_per_hour
+        released_latent_heat_J_per_m2: np.float32 = cold_content_J_per_m2
+        # never more than the liquid water itself, which the comparison above can
+        # allow by the rounding of the liquid water to fewer digits
+        refrozen_m: np.float64 = min(
+            np.float64(actual_refreezing_m_per_hour), liquid_water_in_snow_m
+        )
+        updated_snow_water_equivalent_m: np.float64 = (
+            snow_water_equivalent_m + refrozen_m
+        )
+        updated_liquid_water_m: np.float64 = liquid_water_in_snow_m - refrozen_m
+    elif liquid_water_available_m <= max_refreezing_rate_m_per_hour:
+        # All liquid water freezes and the snow stays at or below 0 °C. No liquid
+        # water is left: a residue (the liquid water is stored with more digits than
+        # the refreezing rate) would make dry snow age as melting snow.
+        actual_refreezing_m_per_hour = liquid_water_available_m
+        released_latent_heat_J_per_m2 = (
+            liquid_water_available_m * latent_heat_per_m_J_per_m3
+        )
+        updated_snow_water_equivalent_m = (
+            snow_water_equivalent_m + liquid_water_in_snow_m
+        )
+        updated_liquid_water_m = np.float64(0.0)
     else:
-        potential_refreezing_m_per_hour = np.float32(0.0)
-
-    potential_refreezing_m_per_hour = (
-        potential_refreezing_m_per_hour
-        if snow_temperature_C < np.float32(0.0)
-        else np.float32(0.0)
-    )
-
-    # Liquid water available for refreezing is the stored liquid water.
-    # Cap refreezing rate per time step.
-    refreezing_capacity_m_per_hour = min(
-        np.float32(liquid_water_in_snow_m), max_refreezing_rate_m_per_hour
-    )
-    actual_refreezing_m_per_hour = min(
-        potential_refreezing_m_per_hour, refreezing_capacity_m_per_hour
-    )
-    updated_snow_water_equivalent_m = (
-        snow_water_equivalent_m + actual_refreezing_m_per_hour
-    )
-
-    updated_liquid_water_m: np.float64 = max(
-        np.float64(0.0),
-        liquid_water_in_snow_m - np.float64(actual_refreezing_m_per_hour),
-    )
-    updated_snow_enthalpy_J_per_m2: np.float32 = snow_enthalpy_J_per_m2 + (
-        actual_refreezing_m_per_hour * RHO_WATER_KG_PER_M3 * LATENT_HEAT_FUSION_J_PER_KG
+        # The cap on the refreezing rate limits: cold content and liquid water are
+        # both left over.
+        actual_refreezing_m_per_hour = max_refreezing_rate_m_per_hour
+        released_latent_heat_J_per_m2 = (
+            max_refreezing_rate_m_per_hour * latent_heat_per_m_J_per_m3
+        )
+        updated_snow_water_equivalent_m = snow_water_equivalent_m + np.float64(
+            max_refreezing_rate_m_per_hour
+        )
+        updated_liquid_water_m = liquid_water_in_snow_m - np.float64(
+            max_refreezing_rate_m_per_hour
+        )
+    updated_snow_enthalpy_J_per_m2: np.float32 = (
+        snow_enthalpy_J_per_m2 + released_latent_heat_J_per_m2
     )
 
     return (
