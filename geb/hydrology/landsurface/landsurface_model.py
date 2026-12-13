@@ -46,7 +46,7 @@ from geb.geb_types import (
     TwoDArrayFloat64,
 )
 from geb.module import Module
-from geb.numba_config import NUMBA_CACHE
+from geb.numba_config import NUMBA_CACHE, NUMBA_FASTMATH
 from geb.store import Bucket
 from geb.workflows import TimingModule
 from geb.workflows.dt import map_date_to_dekad
@@ -254,7 +254,7 @@ def allocate_land_surface_fluxes(
     return LandSurfaceFluxes(**fluxes)
 
 
-@njit(parallel=True, cache=NUMBA_CACHE)
+@njit(parallel=True, cache=NUMBA_CACHE, fastmath=NUMBA_FASTMATH)
 def land_surface_model(
     unix_time_seconds: np.int64,
     land_use_type: ArrayInt32,
