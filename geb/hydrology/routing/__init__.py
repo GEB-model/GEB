@@ -69,7 +69,6 @@ from .river_surface import (
     get_bank_height_m,
     get_meander_roughness_factor as get_meander_roughness_factor,
     get_reach_sinuosity as get_reach_sinuosity,
-    get_river_surface_slope_m_per_m,
     place_channels_below_bank_top,
 )
 
@@ -1098,22 +1097,12 @@ class Routing(Module):
         )
 
     @cached_property
-    def raw_dem_water_surface_m(self) -> ArrayFloat32:
-        """Water surface of the elevation model along the rivers (read once, static).
-
-        Returns:
-            Water surface elevation per grid cell (m).
-        """
-        return self.grid.load2d(
-            self.model.files["grid"]["routing/dem_water_surface_elevation_m"]
-        )
-
-    @cached_property
     def river_surface_m(self) -> ArrayFloat32:
-        """Water surface of the rivers without the steps of the elevation model.
+        """Water surface of the rivers in the elevation model (read once, static).
 
         The stream level of the whole model (routing, groundwater, lakes), made in the
-        build (setup_river_surface).
+        build (setup_river_surface_profiles). It keeps the steps of the rivers
+        (barrages, weirs); the floodplain profiles are measured from it.
 
         Returns:
             Water surface elevation per grid cell (m).
@@ -1121,6 +1110,51 @@ class Routing(Module):
         return self.grid.load2d(
             self.model.files["grid"]["routing/river_surface_elevation_m"]
         ).astype(np.float32)
+
+    @cached_property
+    def _build_river_slope_m_per_m(self) -> ArrayFloat32:
+        """Slope of the rivers from the build (read once, static).
+
+        The river surface is flat in the pool above a barrage or weir and drops at it,
+        so its fall per cell is not the slope on which a channel can be sized for
+        uniform flow. The build therefore takes the slope of the rivers from the
+        surface with its steps spread out (routing/river_slope_m_per_m, see
+        setup_river_surface_profiles).
+
+        Returns:
+            River slope per grid cell (m/m); NaN outside the river cells of the build.
+        """
+        return self.grid.load2d(
+            self.model.files["grid"]["routing/river_slope_m_per_m"]
+        ).astype(np.float32)
+
+    def _with_river_slope(
+        self, slope_m_per_m: ArrayFloat32, is_river_cell: ArrayBool
+    ) -> ArrayFloat32:
+        """Give the river cells the river slope of the build.
+
+        Args:
+            slope_m_per_m: Slope per grid cell (m/m), kept outside the river cells.
+            is_river_cell: Cells with a river channel (not in a lake or reservoir).
+
+        Returns:
+            Slope per grid cell (m/m).
+
+        Raises:
+            ValueError: If a river cell has no positive river slope in the build.
+        """
+        river_slope_m_per_m: ArrayFloat32 = self._build_river_slope_m_per_m
+        # not (slope > 0) also finds missing values
+        is_invalid: ArrayBool = is_river_cell & ~(river_slope_m_per_m > 0)
+        if is_invalid.any():
+            raise ValueError(
+                f"{int(is_invalid.sum())} river cells have no positive river slope in "
+                "routing/river_slope_m_per_m. Rerun the build method "
+                "setup_river_surface_profiles."
+            )
+        return np.where(is_river_cell, river_slope_m_per_m, slope_m_per_m).astype(
+            np.float32
+        )
 
     def _load_floodplain_profiles(
         self,
@@ -1226,8 +1260,7 @@ class Routing(Module):
         self.use_kinematic = self.var.river_ids == -1
         use_kinematic: ArrayBool = self.use_kinematic
 
-        # Floodplain profiles of the build, measured from the water surface of the
-        # elevation model
+        # Floodplain profiles of the build, measured from the river surface
         (
             raw_profile_widths_m,
             floodplain_storage_areas_m2_per_m,
@@ -1243,22 +1276,17 @@ class Routing(Module):
         )
         self.var.river_width = bankfull_top_width_m
 
-        # The channel, its bank top and its slope all use the smoothed river surface
-        # (the stream level of the whole model), so the channel and the routing stay
-        # consistent.
+        # The channel and its bank top lie at the river surface (the stream level of
+        # the whole model); the channel is sized on the slope of the river, which
+        # leaves out the steps of that surface. Set here as well as in the spinup, so
+        # a run that starts from an older spinup uses the slope of the current build.
         is_river_cell: ArrayBool = (self.var.river_ids != -1) & (
             self.grid.var.waterbody_ids == -1
         )
-        self.grid.var.river_slope_m_per_m = np.where(
-            is_river_cell,
-            get_river_surface_slope_m_per_m(
-                river_surface_m=self.river_surface_m,
-                downstream_index=self._compressed_ds,
-                river_length_m=self.grid.var.river_length,
-                is_river_cell=is_river_cell,
-            ),
-            self.grid.var.river_slope_m_per_m,
-        ).astype(np.float32)
+        self.grid.var.river_slope_m_per_m = self._with_river_slope(
+            slope_m_per_m=self.grid.var.river_slope_m_per_m,
+            is_river_cell=is_river_cell,
+        )
 
         # Rivers resolved by the elevation model get their channel below the bank top
         # of the profile, the other channels below the river surface. Below the river
@@ -1277,9 +1305,6 @@ class Routing(Module):
             is_resolved_channel=self._get_resolved_channels(
                 profile_widths_m=raw_profile_widths_m, is_river_cell=is_river_cell
             ),
-            river_surface_above_dem_m=np.where(
-                is_river_cell, self.river_surface_m - self.raw_dem_water_surface_m, 0.0
-            ).astype(np.float32),
         )
 
         # Continuous power-law channel shape exponent r (dimensionless):
@@ -1524,8 +1549,9 @@ class Routing(Module):
 
         Steps:
         1. Load the rivers, upstream area, river length and observed river width.
-        2. Compute the river slope from the drop of the river surface and a first
-           estimate of Manning's n (before the channels are sized).
+        2. Compute the slope from the drop of the river surface (river cells: the
+           river slope of the build) and a first estimate of Manning's n (before the
+           channels are sized).
         3. Compute the kinematic wave storage parameters.
         4. Initialize the discharge, flood-slope and retention basin variables.
         """
@@ -1597,9 +1623,14 @@ class Routing(Module):
             bed_drop / self.grid.var.river_length,
             MINIMUM_KINEMATIC_SLOPE_M_PER_M,
         )
-        self.grid.var.river_slope_m_per_m = np.maximum(
-            slope, MINIMUM_KINEMATIC_SLOPE_M_PER_M
-        ).astype(np.float32)
+        # River cells (river_ids leaves out the lakes and reservoirs) take the slope
+        # of the river from the build instead: the river surface has steps.
+        self.grid.var.river_slope_m_per_m = self._with_river_slope(
+            slope_m_per_m=np.maximum(slope, MINIMUM_KINEMATIC_SLOPE_M_PER_M).astype(
+                np.float32
+            ),
+            is_river_cell=self.var.river_ids != -1,
+        )
         assert np.all(self.grid.var.river_slope_m_per_m > np.float32(0.0)), (
             "All river slopes must be strictly positive."
         )

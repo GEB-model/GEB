@@ -51,8 +51,6 @@ setup_river_surface_profiles:
 
 setup_floodplains:
 
-setup_river_surface:
-
 setup_bankfull_return_period:
 
 setup_retention_basins:
