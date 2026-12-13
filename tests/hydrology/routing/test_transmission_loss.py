@@ -3,13 +3,60 @@
 import numpy as np
 import pytest
 
+from geb.hydrology.groundwater import exchange_groundwater_with_rivers
 from geb.hydrology.routing import (
-    calculate_potential_river_transmission_loss,
+    calculate_river_seepage_conductance,
     calculate_wetted_channel_area,
 )
 from geb.hydrology.routing.geometry import (
     NUM_FLOODPLAIN_LEVELS,
 )
+
+
+def calculate_potential_river_transmission_loss(
+    wetted_channel_area_m2: np.ndarray,
+    riverbed_hydraulic_conductivity_m_s: np.ndarray,
+    bed_elevation_m: np.ndarray,
+    water_stage_m: np.ndarray,
+    groundwater_head_m: np.ndarray,
+    aquifer_conductance_m2_per_hour: np.ndarray,
+    timestep_s: np.float32,
+    potential_transmission_loss_m3: np.ndarray,
+    aquifer_storage_coefficient_m2: float = 1e15,
+) -> None:
+    """Potential transmission loss of one step for a river that only loses water.
+
+    The riverbed and aquifer conductance of the routing, then the exchange with the
+    aquifer; with the large default storage coefficient the head does not change
+    during the step. The aquifer top lies far above the head and nothing drains.
+    """
+    n: int = wetted_channel_area_m2.size
+    seepage_conductance_m2: np.ndarray = np.zeros(n, dtype=np.float64)
+    maximum_seepage_m3: np.ndarray = np.zeros(n, dtype=np.float64)
+    calculate_river_seepage_conductance(
+        wetted_channel_area_m2=wetted_channel_area_m2,
+        riverbed_hydraulic_conductivity_m_s=riverbed_hydraulic_conductivity_m_s,
+        bed_elevation_m=bed_elevation_m,
+        water_stage_m=water_stage_m,
+        aquifer_conductance_m2_per_hour=aquifer_conductance_m2_per_hour,
+        timestep_s=timestep_s,
+        seepage_conductance_m2=seepage_conductance_m2,
+        maximum_seepage_m3=maximum_seepage_m3,
+    )
+    exchange_groundwater_with_rivers(
+        head_m=groundwater_head_m.copy(),
+        drain_elevation_m=water_stage_m.astype(np.float64),
+        drain_conductance_m2_per_hour=np.zeros(n, dtype=np.float64),
+        river_stage_m=water_stage_m,
+        seepage_conductance_m2_per_hour=seepage_conductance_m2,
+        maximum_seepage_m3_per_hour=maximum_seepage_m3,
+        aquifer_top_m=np.full(n, 1e6, dtype=np.float64),
+        storage_coefficient_m2=np.full(n, aquifer_storage_coefficient_m2),
+        confined_storage_coefficient_m2=np.ones(n, dtype=np.float64),
+        drainage_m3=np.zeros(n, dtype=np.float64),
+        potential_seepage_m3=potential_transmission_loss_m3,
+        remaining_storage_m3=np.full(n, 1e15, dtype=np.float64),
+    )
 
 
 def test_calculate_wetted_channel_area_kinematic() -> None:
@@ -304,30 +351,28 @@ def test_potential_transmission_loss_no_aquifer_conductance() -> None:
     assert out[0] == 0.0
 
 
-def test_add_river_transmission_loss_equals_array_expressions() -> None:
-    """The kernel adds the seepage to the daily sum and the water table as the array code."""
-    from geb.hydrology.routing import add_river_transmission_loss
+def test_potential_transmission_loss_stops_at_the_river_level() -> None:
+    """Verify that seepage into a small aquifer raises its head to the river level at most.
 
-    rng = np.random.default_rng(2)
-    n: int = 20_000
-    loss = np.where(rng.random(n) < 0.5, 0.0, rng.uniform(0.0, 500.0, n)).astype(
-        np.float32
+    The head relaxes to the river level during the step, so the loss is at most the
+    water that fits between the head and the river level.
+    """
+    out: np.ndarray = np.zeros(1, dtype=np.float32)
+    calculate_potential_river_transmission_loss(
+        wetted_channel_area_m2=np.array([1e6], dtype=np.float32),
+        riverbed_hydraulic_conductivity_m_s=np.array([1e-5], dtype=np.float32),
+        bed_elevation_m=np.array([100.0], dtype=np.float32),
+        water_stage_m=np.array([102.0], dtype=np.float32),
+        groundwater_head_m=np.array([101.5], dtype=np.float64),
+        aquifer_conductance_m2_per_hour=np.array([1e12], dtype=np.float64),
+        timestep_s=np.float32(3600.0),
+        potential_transmission_loss_m3=out,
+        aquifer_storage_coefficient_m2=1000.0,
     )
-    storage_coefficient = rng.uniform(1e3, 1e5, n)
-    loss_day = rng.uniform(0.0, 100.0, n).astype(np.float32)
-    head = rng.uniform(-50.0, 500.0, n)
-    expected_day = loss_day + loss
-    expected_head = head + loss / storage_coefficient
-
-    add_river_transmission_loss(
-        transmission_loss_m3=loss,
-        storage_coefficient_m2=storage_coefficient,
-        transmission_loss_day_m3=loss_day,
-        groundwater_head_m=head,
-    )
-    assert loss_day.dtype == np.float32 and head.dtype == np.float64
-    np.testing.assert_array_equal(loss_day.view(np.uint8), expected_day.view(np.uint8))
-    np.testing.assert_array_equal(head.view(np.uint8), expected_head.view(np.uint8))
+    riverbed_conductance: float = 1e-5 * 1e6 * 3600.0 / 2.0
+    expected: float = 0.5 * 1000.0 * (1.0 - np.exp(-riverbed_conductance / 1000.0))
+    assert np.isclose(out[0], expected, rtol=1e-5)
+    assert out[0] <= 0.5 * 1000.0
 
 
 def test_scatter_outputs_writes_end_of_timestep_discharge_state() -> None:
