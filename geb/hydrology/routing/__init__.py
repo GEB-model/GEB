@@ -27,7 +27,10 @@ from geb.geb_types import (
     TwoDArrayInt32,
     TwoDArrayUint8,
 )
-from geb.hydrology.groundwater import drain_groundwater_to_rivers
+from geb.hydrology.groundwater import (
+    add_river_seepage_to_aquifer,
+    exchange_groundwater_with_rivers,
+)
 from geb.module import Module
 from geb.numba_config import NUMBA_CACHE
 from geb.store import Bucket
@@ -298,17 +301,17 @@ def calculate_potential_river_evaporation(
 
 
 @njit(parallel=True, cache=NUMBA_CACHE)
-def calculate_potential_river_transmission_loss(
+def calculate_river_seepage_conductance(
     wetted_channel_area_m2: ArrayFloat32,
     riverbed_hydraulic_conductivity_m_s: ArrayFloat32,
     bed_elevation_m: ArrayFloat32,
     water_stage_m: ArrayFloat32,
-    groundwater_head_m: ArrayFloat64,
     aquifer_conductance_m2_per_hour: ArrayFloat64,
     timestep_s: np.float32,
-    potential_transmission_loss_m3: ArrayFloat32,
+    seepage_conductance_m2: ArrayFloat64,
+    maximum_seepage_m3: ArrayFloat64,
 ) -> None:
-    """Calculates potential transmission loss in river reaches.
+    """Calculates the conductance for river water that seeps into the aquifer.
 
     River water seeps through the riverbed and then flows through the aquifer to the
     rest of the cell (whose head is the cell mean), two resistances in series:
@@ -323,40 +326,44 @@ def calculate_potential_river_transmission_loss(
 
     Connected reach: V = C_bed * C_aquifer / (C_bed + C_aquifer) * (water_stage - head).
     At most the rate of a disconnected reach (unit gradient): V <= k_bed * A_channel * dt.
-    No seepage where the head is at or above the river stage (groundwater drainage
-    handles gaining reaches). The routing solver limits the loss to the water in the
-    river.
+    The seepage itself follows from the groundwater head during the step
+    (``exchange_groundwater_with_rivers``): none where the head is at or above the river
+    stage (groundwater drainage handles gaining reaches). The routing solver limits the
+    loss to the water in the river.
 
     Args:
         wetted_channel_area_m2: Planform wetted channel surface area array (m²).
         riverbed_hydraulic_conductivity_m_s: Riverbed hydraulic conductivity array (m/s).
         bed_elevation_m: Channel bed elevation array (meters).
         water_stage_m: River water stage elevation array (meters).
-        groundwater_head_m: Mean groundwater head of the top aquifer layer per cell (meters).
         aquifer_conductance_m2_per_hour: Conductance of the aquifer between the river and
             the mean head of the cell (m²/hour).
         timestep_s: Routing step duration (seconds).
-        potential_transmission_loss_m3: Pre-allocated output array receiving potential transmission loss volume (m³).
+        seepage_conductance_m2: Pre-allocated output array receiving the conductance of
+            the riverbed and the aquifer in series (m² per step), 0 where no river water
+            can seep into the aquifer.
+        maximum_seepage_m3: Pre-allocated output array receiving the seepage of a
+            disconnected reach (m³ per step).
     """
     n: int = wetted_channel_area_m2.shape[0]
     for i in prange(n):
         wetted_area: np.float32 = wetted_channel_area_m2[i]
         hydraulic_conductivity: np.float32 = riverbed_hydraulic_conductivity_m_s[i]
-        water_stage: np.float32 = water_stage_m[i]
-        gw_head: np.float64 = groundwater_head_m[i]
         aquifer_conductance_m2: np.float64 = aquifer_conductance_m2_per_hour[i] * (
             np.float64(timestep_s) / 3600.0
         )
+        # not (x > 0) also leaves out NaN
         if (
-            wetted_area <= np.float32(0.0)
-            or hydraulic_conductivity <= np.float32(0.0)
-            or gw_head >= water_stage
+            not wetted_area > np.float32(0.0)
+            or not hydraulic_conductivity > np.float32(0.0)
+            or not aquifer_conductance_m2 > 0.0
         ):
-            potential_transmission_loss_m3[i] = np.float32(0.0)
+            seepage_conductance_m2[i] = 0.0
+            maximum_seepage_m3[i] = 0.0
             continue
 
         water_depth_m: np.float32 = max(
-            water_stage - bed_elevation_m[i], np.float32(0.01)
+            water_stage_m[i] - bed_elevation_m[i], np.float32(0.01)
         )
         riverbed_conductance_m2: np.float64 = (
             np.float64(hydraulic_conductivity)
@@ -364,21 +371,15 @@ def calculate_potential_river_transmission_loss(
             * np.float64(timestep_s)
             / np.float64(water_depth_m)
         )
-        series_conductance_m2: np.float64 = (
+        seepage_conductance_m2[i] = (
             riverbed_conductance_m2
             * aquifer_conductance_m2
             / (riverbed_conductance_m2 + aquifer_conductance_m2)
         )
-        disconnected_loss_m3: np.float64 = (
+        maximum_seepage_m3[i] = (
             np.float64(hydraulic_conductivity)
             * np.float64(wetted_area)
             * np.float64(timestep_s)
-        )
-        potential_transmission_loss_m3[i] = np.float32(
-            min(
-                series_conductance_m2 * (np.float64(water_stage) - gw_head),
-                disconnected_loss_m3,
-            )
         )
 
 
@@ -859,6 +860,13 @@ class Routing(Module):
         )
         # float64 like MODFLOW: the hourly drainage must match its storage to the m3
         self._river_seepage_conductance_m2_per_hour: ArrayFloat64 = (
+            self.grid.full_compressed(0.0, dtype=np.float64)
+        )
+        # riverbed and aquifer in series, and the seepage of a disconnected reach
+        self._seepage_conductance_buffer_m2_per_hour: ArrayFloat64 = (
+            self.grid.full_compressed(0.0, dtype=np.float64)
+        )
+        self._maximum_seepage_buffer_m3_per_hour: ArrayFloat64 = (
             self.grid.full_compressed(0.0, dtype=np.float64)
         )
         self._groundwater_head_top_layer_m: ArrayFloat64 = self.grid.full_compressed(
@@ -1794,15 +1802,11 @@ class Routing(Module):
         self.var.river_transmission_loss_m3.fill(0.0)
         self.groundwater_drainage_m3.fill(0.0)
 
-        # Water table of the top layer at the start of the day (MODFLOW), updated every
-        # hour with groundwater drainage and riverbed seepage.
-        # The head is kept at or below the aquifer top: MODFLOW (no elastic storage) holds
-        # no water above it.
-        np.minimum(
-            self.grid.var.heads[0],
-            self.grid.var.layer_boundary_elevation[0],
-            out=self._groundwater_head_top_layer_m,
-        )
+        # Head of the top layer at the start of the day (MODFLOW), updated every hour
+        # with groundwater drainage and riverbed seepage. Where it lies above the aquifer
+        # top the aquifer is full and holds only the little water of its confined storage
+        # above the top (see exchange_groundwater_with_rivers).
+        self._groundwater_head_top_layer_m[:] = self.grid.var.heads[0]
         groundwater = self.hydrology.groundwater
         # Conductance of the aquifer around the river for river water that seeps into it,
         # from the water table at the start of the day
@@ -1855,15 +1859,51 @@ class Routing(Module):
                 out=self._side_flow_buffer_m3,
             )
 
-            # groundwater drainage to the river network (baseflow) at the current water level
-            drain_groundwater_to_rivers(
+            # Exchange between the aquifer and the river network at the current water
+            # level: groundwater drainage (baseflow, and the water that seeps out at the
+            # land surface) and riverbed seepage, solved together over the hour.
+            calculate_wetted_channel_area(
+                use_kinematic=self.use_kinematic,
+                water_stage_m=self.var.water_stage_m,
+                bed_elevation_m=self.router.bed_elevation,
+                bankfull_width_m=self.router.river_width,
+                bankfull_depth_m=self.router.bankfull_depth,
+                shape_exponent=self.shape_exponent,
+                floodplain_profile_widths_m=self.floodplain_profile_widths_m,
+                floodplain_side_slope_m_per_m=self.floodplain_side_slope_m_per_m,
+                river_width_alpha=self.var.river_width_alpha,
+                river_width_beta=self.var.river_width_beta,
+                discharge_m3_s=self.var.discharge_in_rivers_m3_s_substep,
+                river_length_m=self.grid.var.river_length,
+                cell_area_m2=self.grid.var.cell_area,
+                is_waterbody=self._wb_cell_mask,
+                wetted_channel_area_m2=self._wetted_channel_area_buffer_m2,
+                levee_depth_m=self.var.levee_depth_m,
+            )
+            calculate_river_seepage_conductance(
+                wetted_channel_area_m2=self._wetted_channel_area_buffer_m2,
+                riverbed_hydraulic_conductivity_m_s=self._riverbed_hydraulic_conductivity_m_per_s,
+                bed_elevation_m=self.router.bed_elevation,
+                water_stage_m=self.var.water_stage_m,
+                aquifer_conductance_m2_per_hour=self._river_seepage_conductance_m2_per_hour,
+                timestep_s=np.float32(3600),
+                seepage_conductance_m2=self._seepage_conductance_buffer_m2_per_hour,
+                maximum_seepage_m3=self._maximum_seepage_buffer_m3_per_hour,
+            )
+            exchange_groundwater_with_rivers(
                 head_m=self._groundwater_head_top_layer_m,
                 drain_elevation_m=groundwater.get_drain_elevation(
                     water_stage_m=self.var.water_stage_m
                 ),
-                conductance_m2_per_hour=groundwater.drain_conductance_m2_per_hour,
+                drain_conductance_m2_per_hour=groundwater.drain_conductance_m2_per_hour,
+                river_stage_m=self.var.water_stage_m,
+                seepage_conductance_m2_per_hour=self._seepage_conductance_buffer_m2_per_hour,
+                maximum_seepage_m3_per_hour=self._maximum_seepage_buffer_m3_per_hour,
+                aquifer_top_m=groundwater.aquifer_top_m,
                 storage_coefficient_m2=groundwater.drain_storage_coefficient_m2,
+                confined_storage_coefficient_m2=groundwater.drain_confined_storage_coefficient_m2,
                 drainage_m3=self._groundwater_drainage_buffer_m3,
+                potential_seepage_m3=self._potential_transmission_loss_buffer_m3,
                 remaining_storage_m3=self._remaining_groundwater_storage_m3,
             )
             self._side_flow_buffer_m3 += self._groundwater_drainage_buffer_m3.astype(
@@ -1948,40 +1988,10 @@ class Routing(Module):
                 t_lateral_retention += time() - lateral_retention_start_s
             channel_losses_start_s: float = time() if record_timing else 0.0
 
-            calculate_wetted_channel_area(
-                use_kinematic=self.use_kinematic,
-                water_stage_m=self.var.water_stage_m,
-                bed_elevation_m=self.router.bed_elevation,
-                bankfull_width_m=self.router.river_width,
-                bankfull_depth_m=self.router.bankfull_depth,
-                shape_exponent=self.shape_exponent,
-                floodplain_profile_widths_m=self.floodplain_profile_widths_m,
-                floodplain_side_slope_m_per_m=self.floodplain_side_slope_m_per_m,
-                river_width_alpha=self.var.river_width_alpha,
-                river_width_beta=self.var.river_width_beta,
-                discharge_m3_s=self.var.discharge_in_rivers_m3_s_substep,
-                river_length_m=self.grid.var.river_length,
-                cell_area_m2=self.grid.var.cell_area,
-                is_waterbody=self._wb_cell_mask,
-                wetted_channel_area_m2=self._wetted_channel_area_buffer_m2,
-                levee_depth_m=self.var.levee_depth_m,
-            )
-
             calculate_potential_river_evaporation(
                 potential_evaporation_m=potential_open_water_evaporation_m[hour],
                 wetted_channel_area_m2=self._wetted_channel_area_buffer_m2,
                 potential_evaporation_m3=self._potential_river_evaporation_buffer_m3,
-            )
-
-            calculate_potential_river_transmission_loss(
-                wetted_channel_area_m2=self._wetted_channel_area_buffer_m2,
-                riverbed_hydraulic_conductivity_m_s=self._riverbed_hydraulic_conductivity_m_per_s,
-                bed_elevation_m=self.router.bed_elevation,
-                water_stage_m=self.var.water_stage_m,
-                groundwater_head_m=self._groundwater_head_top_layer_m,
-                aquifer_conductance_m2_per_hour=self._river_seepage_conductance_m2_per_hour,
-                timestep_s=np.float32(3600),
-                potential_transmission_loss_m3=self._potential_transmission_loss_buffer_m3,
             )
 
             if record_timing:
@@ -2025,10 +2035,14 @@ class Routing(Module):
             )
 
             self.var.river_transmission_loss_m3 += actual_transmission_loss_m3_per_hour
-            # riverbed seepage raises the water table for the next hour
-            self._groundwater_head_top_layer_m += (
-                actual_transmission_loss_m3_per_hour
-                / groundwater.drain_storage_coefficient_m2
+            # riverbed seepage raises the head for the next hour and can be drained again
+            add_river_seepage_to_aquifer(
+                head_m=self._groundwater_head_top_layer_m,
+                seepage_m3=actual_transmission_loss_m3_per_hour,
+                aquifer_top_m=groundwater.aquifer_top_m,
+                storage_coefficient_m2=groundwater.drain_storage_coefficient_m2,
+                confined_storage_coefficient_m2=groundwater.drain_confined_storage_coefficient_m2,
+                remaining_storage_m3=self._remaining_groundwater_storage_m3,
             )
 
             if record_timing:

@@ -1,3 +1,6 @@
+# dev
+- Groundwater: Where a river stands above the land of its cell (embanked rivers beside low land), river water seeps into the aquifer and now leaves it again at the land surface within the hour, as upward seepage to the surface water. Before, the full aquifer had no exit: the seepage piled up and raised the heads far above the land surface. Groundwater drainage and riverbed seepage are solved together every hour, and a full aquifer stores water by compression (storage coefficient 0.001; de Graaf et al., 2017). Rerun the spinup.
+
 # v1.0.0
 We are very happy to release GEB v1.0.0
 

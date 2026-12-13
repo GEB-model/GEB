@@ -821,6 +821,9 @@ class ModFlowSimulation:
             groundwater_flow,
             save_flows=self.save_flows,
             iconvert=1,
+            # compression stores water only in a full cell (head above its top), as in
+            # get_groundwater_storage_m; below the top the specific yield stores it
+            ss_confined_only=True,
             ss=specific_storage_ext.astype(np.float64),
             sy=specific_yield_ext.astype(np.float64),
             steady_state=False,
