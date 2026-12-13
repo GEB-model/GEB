@@ -80,39 +80,6 @@ MINIMUM_AQUIFER_DEPTH_BELOW_STREAM_M: float = 50.0
 # weathering front (m). A choice without a source: it keeps the aquifer bottom below
 # its top where the weathering front lies above the land surface of the cell.
 MINIMUM_HARD_ROCK_AQUIFER_THICKNESS_M: float = 1.0
-# Storage coefficient of a full aquifer (-): the water that a column of the aquifer
-# takes up per metre of head rise once the water table has reached the aquifer top,
-# by compression of the water and the rock. The GLOBGM data set, from which the
-# specific yield and the aquifer thickness come, has no map of it: the global
-# groundwater model behind it uses one value for confined aquifers, 0.001 (de Graaf
-# et al., 2017, Adv. Water Resour. 102, 53-67, section 2.3.3, after Heath, 1983, USGS
-# Water-Supply Paper 2220, who gives 1e-5 to 1e-3 for most confined aquifers).
-CONFINED_STORAGE_COEFFICIENT: float = 0.001
-
-
-def get_specific_storage_per_m(
-    layer_boundary_elevation_m: TwoDArrayFloat32,
-) -> TwoDArrayFloat32:
-    """Specific storage of every layer (1/m).
-
-    The storage coefficient of a full layer (CONFINED_STORAGE_COEFFICIENT) is the
-    specific storage times the layer thickness, so the specific storage is the
-    coefficient divided by the thickness.
-
-    Args:
-        layer_boundary_elevation_m: Elevation of the top and bottom of every layer,
-            from the surface downwards, shape (number of layers + 1, cells) (m).
-
-    Returns:
-        Specific storage per layer and cell, shape (number of layers, cells) (1/m).
-
-    Raises:
-        ValueError: If a layer has no positive thickness.
-    """
-    thickness_m = layer_boundary_elevation_m[:-1] - layer_boundary_elevation_m[1:]
-    if not (thickness_m > 0.0).all():
-        raise ValueError("every groundwater layer must have a positive thickness")
-    return (np.float32(CONFINED_STORAGE_COEFFICIENT) / thickness_m).astype(np.float32)
 
 
 def get_aquifer_bottom_elevation(
@@ -441,86 +408,43 @@ def drain_groundwater_to_rivers(
     drain_elevation_m: ArrayFloat64,
     conductance_m2_per_hour: ArrayFloat64,
     storage_coefficient_m2: ArrayFloat64,
-    aquifer_top_m: ArrayFloat64,
-    confined_storage_coefficient_m2: ArrayFloat64,
     drainage_m3: ArrayFloat64,
     remaining_storage_m3: ArrayFloat64,
 ) -> None:
     """Drains groundwater above the drain level to the river network for one hour.
 
     The drain outflow is conductance * (head - drain level). With the head falling as the
-    aquifer empties, dh/dt = -C (h - z) / S, the head above the drain level decays
-    exponentially, (h - z) * exp(-C t / S). The storage coefficient S is the specific
-    yield times the cell area while the water table lies in the aquifer. Where the head
-    is above the aquifer top the aquifer is full, and only the compression of water and
-    rock stores water (the confined storage coefficient, far smaller): the head first
-    falls fast to the aquifer top and then, for the rest of the hour, with the specific
-    yield. Both parts are exact solutions, stable for any conductance (the cell drain
-    empties a cell within hours) and never drain below the drain level. Cells with the
-    head at or below the drain level do not drain. A cell cannot drain more than the
-    groundwater it still holds (the drain level can lie below the lowest level to which
-    the aquifer can be emptied). The head and the remaining storage are updated in place.
+    aquifer empties, dh/dt = -C (h - z) / (S_y A), the head above the drain level decays
+    exponentially over the hour, (h - z) * exp(-C dt / (S_y A)). This exact solution is
+    stable for any conductance (the cell drain empties a cell within hours) and never
+    drains below the drain level. Cells with the head at or below the drain level do not
+    drain. A cell cannot drain more than the groundwater it still holds (the drain
+    level can lie below the lowest level to which the aquifer can be emptied). The
+    head and the remaining storage are updated in place.
 
     Args:
-        head_m: Head of the top layer per cell (m), updated in place.
+        head_m: Water table of the top layer per cell (m), updated in place.
         drain_elevation_m: Drain level per cell (m).
         conductance_m2_per_hour: Drain conductance per cell (m2/hour).
         storage_coefficient_m2: Specific yield of the top layer times the cell area (m2).
-        aquifer_top_m: Top of the top layer per cell (m).
-        confined_storage_coefficient_m2: Storage coefficient of the full top layer
-            (specific storage times thickness) times the cell area (m2), positive.
         drainage_m3: Output: groundwater drained in this hour per cell (m3).
         remaining_storage_m3: Groundwater that can still be taken from the cell (m3),
             updated in place.
     """
     for i in prange(head_m.size):
-        head: float = head_m[i]
-        drain_level: float = drain_elevation_m[i]
-        conductance: float = conductance_m2_per_hour[i]
-        if head <= drain_level or conductance <= 0.0:
+        excess_m: float = head_m[i] - drain_elevation_m[i]
+        if excess_m <= 0.0 or conductance_m2_per_hour[i] <= 0.0:
             drainage_m3[i] = 0.0
             continue
-        top: float = aquifer_top_m[i]
-        confined_storage: float = confined_storage_coefficient_m2[i]
-        unconfined_storage: float = storage_coefficient_m2[i]
-        drained_m3: float = 0.0
-        # part of the hour that is left for the water table below the aquifer top
-        time_left_hours: float = 1.0
-        water_table: float = head
-        if head > top:
-            excess_m: float = head - drain_level
-            # head above the drain level when the head reaches the aquifer top
-            excess_at_top_m: float = max(top - drain_level, 0.0)
-            excess_after_hour_m: float = excess_m * np.exp(
-                -conductance / confined_storage
-            )
-            if excess_after_hour_m >= excess_at_top_m:
-                # the head stays above the aquifer top for the whole hour
-                drained_m3 = (excess_m - excess_after_hour_m) * confined_storage
-                time_left_hours = 0.0
-            else:
-                drained_m3 = (head - top) * confined_storage
-                time_left_hours = 1.0 - (
-                    confined_storage / conductance * np.log(excess_m / excess_at_top_m)
-                )
-                water_table = top
-        if time_left_hours > 0.0:
-            drained_m3 += (
-                (water_table - drain_level)
-                * (1.0 - np.exp(-conductance * time_left_hours / unconfined_storage))
-                * unconfined_storage
-            )
-        drained_m3 = min(drained_m3, max(remaining_storage_m3[i], 0.0))
+        drained_m: float = excess_m * (
+            1.0 - np.exp(-conductance_m2_per_hour[i] / storage_coefficient_m2[i])
+        )
+        drained_m3: float = min(
+            drained_m * storage_coefficient_m2[i], max(remaining_storage_m3[i], 0.0)
+        )
         drainage_m3[i] = drained_m3
         remaining_storage_m3[i] -= drained_m3
-        # the drained water comes first from above the aquifer top
-        confined_water_m3: float = max(head - top, 0.0) * confined_storage
-        if drained_m3 <= confined_water_m3:
-            head_m[i] = head - drained_m3 / confined_storage
-        else:
-            head_m[i] = (
-                min(head, top) - (drained_m3 - confined_water_m3) / unconfined_storage
-            )
+        head_m[i] -= drained_m3 / storage_coefficient_m2[i]
 
 
 class GroundWater(Module):
@@ -674,10 +598,7 @@ class GroundWater(Module):
         Groundwater drains to the river water level, so groundwater drainage and riverbed
         seepage use the same level: a cell drains where the head is above it and river
         water seeps into the aquifer where the head is below it. The level is kept inside
-        the top layer: never above the aquifer top and 0.1 m above its bottom. Where the
-        river stands above the land of the cell (the aquifer top), groundwater that rises
-        above the land seeps out at the surface and runs off to the river, so the drain
-        level is the aquifer top there.
+        the top layer: never above the aquifer top and 0.1 m above its bottom.
 
         Args:
             water_stage_m: River (or lake) water level per cell (m).
@@ -764,15 +685,10 @@ class GroundWater(Module):
         )
         # The groundwater drains to the active drainage network: the streams and the
         # valley bottom where the water table reaches the surface, which extends up
-        # the hillslope as the head rises. The water table lies at most at the aquifer
-        # top: a head above it is the pressure in a full aquifer.
+        # the hillslope as the head rises
         saturated_fraction: ArrayFloat32 = get_saturated_fraction(
             head_above_stream_m=(
-                np.minimum(
-                    head_m.astype(np.float32),
-                    self.grid.var.layer_boundary_elevation[0],
-                )
-                - self._stream_elevation_m
+                head_m.astype(np.float32) - self._stream_elevation_m
             ).astype(np.float32),
             land_height_percentiles_m=self._land_height_percentiles_m,
         )
@@ -946,11 +862,6 @@ class GroundWater(Module):
         )
         self.set_drain_geometry()
         self.update_drain_conductance(self.grid.var.heads[0])
-        # A full layer (head above its top) stores water only by compression of the
-        # water and the rock.
-        specific_storage_per_m: TwoDArrayFloat32 = get_specific_storage_per_m(
-            self.grid.var.layer_boundary_elevation
-        )
         self.modflow = ModFlowSimulation(
             # One MODFLOW directory per spinup/run, so parallel runs in one model folder do
             # not overwrite each other's MODFLOW input files.
@@ -960,7 +871,7 @@ class GroundWater(Module):
             modflow_bin_folder=self.model.bin_folder / "modflow",
             topography=self.grid.var.elevation,
             gt=self.model.hydrology.grid.gt,
-            specific_storage=specific_storage_per_m,
+            specific_storage=np.zeros_like(self.grid.var.specific_yield),
             specific_yield=self.grid.var.specific_yield,
             layer_boundary_elevation=self.grid.var.layer_boundary_elevation,
             basin_mask=self.model.hydrology.grid.mask,
@@ -980,19 +891,6 @@ class GroundWater(Module):
         self.drain_storage_coefficient_m2: ArrayFloat64 = self.grid.var.specific_yield[
             0
         ].astype(np.float64) * self.modflow.area.astype(np.float64)
-        # the same for the full top layer (head above its top): specific storage times
-        # the layer thickness times the cell area
-        self.drain_confined_storage_coefficient_m2: ArrayFloat64 = (
-            specific_storage_per_m[0].astype(np.float64)
-            * (
-                self.grid.var.layer_boundary_elevation[0]
-                - self.grid.var.layer_boundary_elevation[1]
-            ).astype(np.float64)
-            * self.modflow.area.astype(np.float64)
-        )
-        self.aquifer_top_m: ArrayFloat64 = self.grid.var.layer_boundary_elevation[
-            0
-        ].astype(np.float64)
 
     def step(
         self,
@@ -1213,14 +1111,8 @@ class GroundWater(Module):
         Returns:
             Depth to the water table per HRU (m).
         """
-        # The water table lies at most at the aquifer top: a head above it is the
-        # pressure in a full aquifer, not a higher water table.
         head_above_stream_m = (
-            np.minimum(
-                self.modflow.heads[0].astype(np.float32),
-                self.grid.var.layer_boundary_elevation[0],
-            )
-            - self._stream_elevation_m
+            self.modflow.heads[0].astype(np.float32) - self._stream_elevation_m
         )
         zone_height_m = self._zone_height_above_stream_m[elevation_zone, HRU_to_grid]
         assert not np.isnan(zone_height_m).any()

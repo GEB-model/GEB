@@ -1116,16 +1116,7 @@ def test_drain_groundwater_to_rivers_exact_exponential() -> None:
     storage = np.array([1000.0, 1000.0, 1000.0], dtype=np.float64)
     drainage = np.zeros(3, dtype=np.float64)
     remaining = np.full(3, 1e9, dtype=np.float64)
-    drain_groundwater_to_rivers(
-        head,
-        drain,
-        conductance,
-        storage,
-        np.full_like(head, 1e6),
-        np.ones_like(head),
-        drainage,
-        remaining,
-    )
+    drain_groundwater_to_rivers(head, drain, conductance, storage, drainage, remaining)
     np.testing.assert_allclose(head[0], 10.0 + 2.0 * np.exp(-1.0), rtol=1e-6)
     np.testing.assert_allclose(
         drainage[0], 2.0 * (1 - np.exp(-1.0)) * 1000.0, rtol=1e-5
@@ -1174,14 +1165,7 @@ def test_aquifer_drain_conductance_drains_in_the_aquifer_drainage_time() -> None
     conductance_m2_per_hour = conductance.astype(np.float64) / 24.0
     for _ in range(int(round(drainage_time_days[0] * 24))):
         drain_groundwater_to_rivers(
-            head,
-            drain,
-            conductance_m2_per_hour,
-            storage,
-            np.full_like(head, 1e6),
-            np.ones_like(head),
-            drainage,
-            remaining,
+            head, drain, conductance_m2_per_hour, storage, drainage, remaining
         )
     # after one drainage time of the first cell its head above the drain is 1 / e
     np.testing.assert_allclose((head[0] - drain[0]) / 2.0, np.exp(-1.0), rtol=0.01)
@@ -1225,30 +1209,12 @@ def test_drain_groundwater_to_rivers_limited_by_storage() -> None:
     drainage = np.zeros(1, dtype=np.float64)
     # 5 m above the drain level would give 5000 m3, but only 2000 m3 can be taken
     remaining = np.array([2000.0], dtype=np.float64)
-    drain_groundwater_to_rivers(
-        head,
-        drain,
-        conductance,
-        storage,
-        np.full_like(head, 1e6),
-        np.ones_like(head),
-        drainage,
-        remaining,
-    )
+    drain_groundwater_to_rivers(head, drain, conductance, storage, drainage, remaining)
     np.testing.assert_allclose(drainage[0], 2000.0, rtol=1e-9)
     np.testing.assert_allclose(head[0], 13.0, rtol=1e-9)
     assert remaining[0] == 0.0
     # nothing left: no drainage in the next hour
-    drain_groundwater_to_rivers(
-        head,
-        drain,
-        conductance,
-        storage,
-        np.full_like(head, 1e6),
-        np.ones_like(head),
-        drainage,
-        remaining,
-    )
+    drain_groundwater_to_rivers(head, drain, conductance, storage, drainage, remaining)
     assert drainage[0] == 0.0 and head[0] == 13.0
 
 
@@ -1662,167 +1628,3 @@ def test_drainage_conductance_grows_as_the_valley_bottom_saturates() -> None:
         for h in (0.0, 2.5, 5.0)
     ]
     assert conductances[0] < conductances[1] < conductances[2]
-
-
-def test_drain_groundwater_to_rivers_full_aquifer_drains_confined_storage_first() -> (
-    None
-):
-    """A head above the aquifer top falls with the confined storage, then with the specific yield."""
-    from geb.hydrology.groundwater import drain_groundwater_to_rivers
-
-    # cell 0: stays above the top for the whole hour; cell 1: reaches the top within
-    # the hour and drains on with the specific yield; cell 2: the drain level is the
-    # aquifer top (river above the land), only the water above the top leaves
-    head = np.array([30.0, 30.0, 30.0], dtype=np.float64)
-    top = np.array([20.0, 20.0, 20.0], dtype=np.float64)
-    drain = np.array([10.0, 10.0, 20.0], dtype=np.float64)
-    conductance = np.array([0.1, 10.0, 1e9], dtype=np.float64)
-    unconfined = np.full(3, 1000.0, dtype=np.float64)
-    confined = np.full(3, 1.0, dtype=np.float64)
-    drainage = np.zeros(3, dtype=np.float64)
-    remaining = np.full(3, 1e9, dtype=np.float64)
-    drain_groundwater_to_rivers(
-        head, drain, conductance, unconfined, top, confined, drainage, remaining
-    )
-    np.testing.assert_allclose(head[0], 10.0 + 20.0 * np.exp(-0.1), rtol=1e-12)
-    np.testing.assert_allclose(drainage[0], 30.0 - head[0], rtol=1e-9)
-
-    # the head reaches the top after ln(20 / 10) / 10 hours and drains for the rest
-    # of the hour from 10 m above the drain level with the specific yield
-    time_left_hours = 1.0 - np.log(2.0) / 10.0
-    drained_below_top_m = 10.0 * (1.0 - np.exp(-10.0 * time_left_hours / 1000.0))
-    np.testing.assert_allclose(head[1], 20.0 - drained_below_top_m, rtol=1e-12)
-    np.testing.assert_allclose(
-        drainage[1], 10.0 * 1.0 + drained_below_top_m * 1000.0, rtol=1e-12
-    )
-
-    np.testing.assert_allclose(head[2], 20.0, atol=1e-9)
-    np.testing.assert_allclose(drainage[2], 10.0, rtol=1e-9)
-    np.testing.assert_allclose(remaining, 1e9 - drainage, rtol=1e-12)
-
-
-def test_drain_groundwater_to_rivers_drain_level_above_aquifer_top() -> None:
-    """With the drain level above the aquifer top only the head above that level drains."""
-    from geb.hydrology.groundwater import drain_groundwater_to_rivers
-
-    # cell 0: head above the drain level; cell 1: head between top and drain level
-    head = np.array([30.0, 22.0], dtype=np.float64)
-    top = np.full(2, 20.0, dtype=np.float64)
-    drain = np.full(2, 25.0, dtype=np.float64)
-    conductance = np.full(2, 2.0, dtype=np.float64)
-    unconfined = np.full(2, 1000.0, dtype=np.float64)
-    confined = np.full(2, 4.0, dtype=np.float64)
-    drainage = np.zeros(2, dtype=np.float64)
-    remaining = np.full(2, 1e9, dtype=np.float64)
-    drain_groundwater_to_rivers(
-        head, drain, conductance, unconfined, top, confined, drainage, remaining
-    )
-    np.testing.assert_allclose(head[0], 25.0 + 5.0 * np.exp(-0.5), rtol=1e-12)
-    np.testing.assert_allclose(drainage[0], (30.0 - head[0]) * 4.0, rtol=1e-12)
-    assert head[1] == 22.0 and drainage[1] == 0.0
-
-
-def test_water_table_of_a_full_aquifer_lies_at_its_top() -> None:
-    """A head above the aquifer top does not raise the water table above the top."""
-    from geb.hydrology.groundwater import GroundWater
-
-    class Grid:
-        class var:  # noqa: N801
-            layer_boundary_elevation = np.array(
-                [[100.0, 100.0], [50.0, 50.0]], dtype=np.float32
-            )
-
-    class ModFlow:
-        heads = np.array([[100.0, 350.0]], dtype=np.float64)
-
-    groundwater = GroundWater.__new__(GroundWater)
-    groundwater.grid = Grid()  # ty:ignore[invalid-assignment]
-    groundwater.modflow = ModFlow()  # ty:ignore[invalid-assignment]
-    groundwater._stream_elevation_m = np.array([98.0, 98.0], dtype=np.float32)
-    # one zone per cell, 6 m above the stream, halfway up the hillslope
-    groundwater._zone_height_above_stream_m = np.array([[6.0, 6.0]], dtype=np.float32)
-    groundwater._zone_position = np.array([[0.5, 0.5]], dtype=np.float32)
-    depth_m = groundwater.get_groundwater_depth_per_zone(
-        HRU_to_grid=np.array([0, 1], dtype=np.int32),
-        elevation_zone=np.array([0, 0], dtype=np.int32),
-    )
-    # the cell with a head of 250 m above its top has the same water table as the
-    # cell with the head at its top
-    assert depth_m[0] > 0.0
-    assert depth_m[1] == depth_m[0]
-
-
-def test_drain_groundwater_to_rivers_full_aquifer_limited_by_storage() -> None:
-    """A capped drainage of a full aquifer takes the water above the top first."""
-    from geb.hydrology.groundwater import drain_groundwater_to_rivers
-
-    head = np.array([30.0, 30.0], dtype=np.float64)
-    top = np.full(2, 20.0, dtype=np.float64)
-    drain = np.full(2, 10.0, dtype=np.float64)
-    conductance = np.full(2, 1e9, dtype=np.float64)
-    unconfined = np.full(2, 1000.0, dtype=np.float64)
-    confined = np.full(2, 1.0, dtype=np.float64)
-    drainage = np.zeros(2, dtype=np.float64)
-    # 10 m3 above the top and 10,000 m3 between top and drain level; cell 0 can give
-    # 4 m3, cell 1 510 m3
-    remaining = np.array([4.0, 510.0], dtype=np.float64)
-    drain_groundwater_to_rivers(
-        head, drain, conductance, unconfined, top, confined, drainage, remaining
-    )
-    np.testing.assert_allclose(drainage, [4.0, 510.0], rtol=1e-12)
-    np.testing.assert_allclose(head, [26.0, 19.5], rtol=1e-12)
-    np.testing.assert_allclose(remaining, 0.0, atol=1e-12)
-
-
-def test_specific_storage_gives_the_confined_storage_coefficient() -> None:
-    """Specific storage times layer thickness is the confined storage coefficient."""
-    from geb.hydrology.groundwater import (
-        CONFINED_STORAGE_COEFFICIENT,
-        get_specific_storage_per_m,
-    )
-
-    layer_boundary_elevation_m = np.array(
-        [[100.0, 5.0], [50.0, 4.0], [-950.0, -6.0]], dtype=np.float32
-    )
-    specific_storage_per_m = get_specific_storage_per_m(layer_boundary_elevation_m)
-    assert specific_storage_per_m.shape == (2, 2)
-    np.testing.assert_allclose(
-        specific_storage_per_m
-        * (layer_boundary_elevation_m[:-1] - layer_boundary_elevation_m[1:]),
-        CONFINED_STORAGE_COEFFICIENT,
-        rtol=1e-6,
-    )
-    with pytest.raises(ValueError, match="positive thickness"):
-        get_specific_storage_per_m(np.array([[1.0], [1.0]], dtype=np.float32))
-
-
-def test_modflow_full_cell_stores_water_in_confined_storage() -> None:
-    """Water in cells that fill to above their top is stored as GEB's storage function says."""
-    parameters = deepcopy(default_params)
-    layer_boundary_elevation_m = parameters["layer_boundary_elevation"]
-    thickness_m = layer_boundary_elevation_m[:-1] - layer_boundary_elevation_m[1:]
-    storage_coefficient = 0.001
-    parameters["specific_storage"] = (storage_coefficient / thickness_m).astype(
-        np.float32
-    )
-    # heads 0.5 m below the top of the hill-shaped aquifer: the water flows to the
-    # foot of the hill and fills the cells there to above their top
-    parameters["heads"] = parameters["heads"] + 1.5
-    parameters["boundary_heads"] = parameters["boundary_heads"] + 1.5
-    sim: ModFlowSimulation = ModFlowSimulation(**parameters)
-    storage_before_m3 = sim.groundwater_content_m3.sum()
-
-    recharge_m = np.full((YSIZE, XSIZE), 1e-4)
-    recharge_m[9, 11] = 0.0  # no recharge in the constant-head boundary cell
-    sim.set_recharge_m3(compress(recharge_m * cell_area, sim.basin_mask))
-    sim.step()
-
-    assert (sim.heads[0] > layer_boundary_elevation_m[0] + 0.1).any()
-    # specific yield up to the top and confined storage above it hold what came in
-    assert math.isclose(
-        storage_before_m3 + np.nansum(sim.recharge_m3) + sim.boundary_flow_m3.sum(),
-        sim.groundwater_content_m3.sum(),
-        abs_tol=0.01,
-        rel_tol=0.0,
-    )
-    sim.finalize()
