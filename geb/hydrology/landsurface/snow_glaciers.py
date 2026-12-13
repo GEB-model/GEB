@@ -24,6 +24,10 @@ from .energy import (
 # Max top-layer SWE that can accumulate before excess flows to the bottom
 MAX_TOP_LAYER_SWE_M: np.float64 = np.float64(0.05)
 
+# Upper bound on the refreezing in a snow layer in one hour (m), which keeps a thick
+# active layer from freezing all its liquid water in one time step.
+MAX_REFREEZING_RATE_M_PER_HOUR: np.float32 = np.float32(0.01)
+
 # Density of newly fallen snow (kg/m³).
 FRESH_SNOW_DENSITY_KG_PER_M3: np.float32 = np.float32(100.0)
 
@@ -830,6 +834,22 @@ def update_snow_mass_and_phase(
             np.float32(0.0),
         )
 
+    # Liquid water held in the top layer refreezes first, against the cold content left
+    # by the energy solver. The solver keeps snow that starts the hour at the melting
+    # point at 0 °C and books all heat loss as negative enthalpy; as long as liquid
+    # water is left that heat comes from freezing it, and the snow really stays at
+    # 0 °C. The enthalpy after refreezing therefore gives the temperature of the snow
+    # surface for the vapour exchange: 0 °C for wet snow, colder only once all its
+    # liquid water is frozen.
+    refreezing_top_m, swe_top_m, liquid_water_top_m, enthalpy_top_J_per_m2 = (
+        handle_refreezing(
+            enthalpy_top_J_per_m2,
+            liquid_water_top_m,
+            swe_top_m,
+            activate_layer_thickness_m,
+        )
+    )
+
     # Sublimation and deposition.
     snow_surface_temperature_C: np.float32 = get_snow_temperature_from_enthalpy(
         swe_top_m, enthalpy_top_J_per_m2
@@ -879,9 +899,32 @@ def update_snow_mass_and_phase(
                 sublimation_rate_m_per_hour, np.float32(-swe_top_m)
             )
 
-            # Limit cooling to keep snow temperature at or above air temperature when below freezing.
+            # The vapour comes from or goes to the ice of the snow, so the latent heat
+            # of sublimation applies, also at 0 °C, where the flux above uses the heat
+            # of vaporization: water that evaporates from the liquid of wet snow is
+            # replaced by refreezing, which in total is the same as subliming ice.
             potential_energy_added_J_per_m2: np.float32 = (
-                latent_heat_flux_W_per_m2 * np.float32(3600.0)
+                sublimation_rate_m_per_hour
+                * RHO_WATER_KG_PER_M3
+                * LATENT_HEAT_SUBLIMATION_J_PER_KG
+            )
+            # Limit cooling to keep snow temperature at or above air temperature when below freezing.
+            # Heat drawn from wet snow first freezes its liquid water (below) and
+            # leaves the snow at 0 °C, so it does not count against this limit.
+            refreezable_latent_heat_J_per_m2: np.float32 = (
+                np.float32(
+                    min(
+                        liquid_water_top_m,
+                        np.float64(
+                            max(
+                                np.float32(0.0),
+                                MAX_REFREEZING_RATE_M_PER_HOUR - refreezing_top_m,
+                            )
+                        ),
+                    )
+                )
+                * RHO_WATER_KG_PER_M3
+                * LATENT_HEAT_FUSION_J_PER_KG
             )
             if potential_energy_added_J_per_m2 < np.float32(
                 0.0
@@ -889,8 +932,9 @@ def update_snow_mass_and_phase(
                 min_enthalpy: np.float32 = get_snow_enthalpy_from_temperature(
                     swe_top_m, air_temperature_C
                 )
-                max_cooling: np.float32 = max(
-                    np.float32(0.0), enthalpy_top_J_per_m2 - min_enthalpy
+                max_cooling: np.float32 = (
+                    max(np.float32(0.0), enthalpy_top_J_per_m2 - min_enthalpy)
+                    + refreezable_latent_heat_J_per_m2
                 )
 
                 # If the potential cooling exceeds the maximum allowed cooling,
@@ -928,9 +972,14 @@ def update_snow_mass_and_phase(
             ) and air_temperature_C <= np.float32(0.0):
                 # The cooling limit above is for the mass before sublimation; on the
                 # remaining mass the same energy would cool the snow below the air.
-                floor_enthalpy_J_per_m2: np.float32 = min(
-                    get_snow_enthalpy_from_temperature(swe_top_m, air_temperature_C),
-                    enthalpy_top_J_per_m2,
+                floor_enthalpy_J_per_m2: np.float32 = (
+                    min(
+                        get_snow_enthalpy_from_temperature(
+                            swe_top_m, air_temperature_C
+                        ),
+                        enthalpy_top_J_per_m2,
+                    )
+                    - refreezable_latent_heat_J_per_m2
                 )
                 enthalpy_top_J_per_m2 = max(
                     enthalpy_top_J_per_m2 + potential_energy_added_J_per_m2,
@@ -938,16 +987,6 @@ def update_snow_mass_and_phase(
                 )
             else:
                 enthalpy_top_J_per_m2 += potential_energy_added_J_per_m2
-
-    # Refreeze and melt in top layer.
-    refreezing_top_m, swe_top_m, liquid_water_top_m, enthalpy_top_J_per_m2 = (
-        handle_refreezing(
-            enthalpy_top_J_per_m2,
-            liquid_water_top_m,
-            swe_top_m,
-            activate_layer_thickness_m,
-        )
-    )
 
     # Sensible heat advected by rain on snow.
     if rainfall_m_per_hour > np.float32(0.0) and air_temperature_C > np.float32(0.0):
@@ -962,6 +1001,30 @@ def update_snow_mass_and_phase(
         elif swe_bottom_m > np.float64(0.0):
             enthalpy_bottom_J_per_m2 += rain_sensible_heat_J_per_m2
 
+    # Rain enters the liquid water of the top layer before it refreezes, so that rain
+    # on cold snow freezes in the same hour.
+    liquid_water_top_m += np.float64(rainfall_m_per_hour)
+
+    # The heat taken up by sublimation from wet snow, the water condensed on cold snow
+    # and the rain freeze liquid water in the same hour (within what is left of the
+    # hourly refreezing limit), so that wet snow ends the hour at 0 °C.
+    (
+        refreezing_after_vapour_exchange_m,
+        swe_top_m,
+        liquid_water_top_m,
+        enthalpy_top_J_per_m2,
+    ) = handle_refreezing(
+        enthalpy_top_J_per_m2,
+        liquid_water_top_m,
+        swe_top_m,
+        activate_layer_thickness_m,
+        max(
+            np.float32(0.0),
+            MAX_REFREEZING_RATE_M_PER_HOUR - refreezing_top_m,
+        ),
+    )
+    refreezing_top_m += refreezing_after_vapour_exchange_m
+
     melt_top_m, swe_top_m, enthalpy_top_J_per_m2 = melt_snow_from_enthalpy(
         swe_top_m, enthalpy_top_J_per_m2
     )
@@ -970,7 +1033,7 @@ def update_snow_mass_and_phase(
         enthalpy_bottom_J_per_m2 += enthalpy_top_J_per_m2
         enthalpy_top_J_per_m2 = np.float32(0.0)
 
-    liquid_water_top_m += np.float64(melt_top_m) + np.float64(rainfall_m_per_hour)
+    liquid_water_top_m += np.float64(melt_top_m)
 
     # Top layer holds liquid water up to its retention capacity (13% of swe_top_m).
     # Any excess liquid water percolates downward into the bottom layer.
@@ -1170,7 +1233,7 @@ def handle_refreezing(
     liquid_water_in_snow_m: np.float64,
     snow_water_equivalent_m: np.float64,
     activate_layer_thickness_m: np.float32,
-    max_refreezing_rate_m_per_hour: np.float32 = np.float32(0.01),
+    max_refreezing_rate_m_per_hour: np.float32 = MAX_REFREEZING_RATE_M_PER_HOUR,
 ) -> tuple[np.float32, np.float64, np.float64, np.float32]:
     """
     Handle refreezing of liquid water in the snow pack based on energy balance.
