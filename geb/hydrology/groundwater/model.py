@@ -597,6 +597,10 @@ class ModFlowSimulation:
             sim,
             print_option=None,
             complexity="SIMPLE",
+            # The Newton iterations stop when no head changes by more than 1 cm (MODFLOW's
+            # default for this complexity is 1 mm). The last iteration to 1 mm changed the
+            # heads of the Rhine-Meuse model by at most 1.6 mm, at a few full cells.
+            outer_dvclose=1e-2,
             outer_maximum=100,
             inner_maximum=200,
             linear_acceleration="BICGSTAB",
