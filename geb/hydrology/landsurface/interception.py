@@ -56,7 +56,7 @@ def interception(
     potential_interception_evaporation_m: np.float32,
     potential_transpiration_m: np.float32,
     potential_direct_evaporation_m: np.float32,
-    leaf_area_index: np.float32,
+    canopy_cover_fraction: np.float32,
 ) -> tuple[np.float32, np.float32, np.float32, np.float32, np.float32]:
     """Calculate interception storage, throughfall, and evaporation.
 
@@ -83,8 +83,8 @@ def interception(
             canopy, per unit area of canopy (m).
         potential_transpiration_m: Potential transpiration (m).
         potential_direct_evaporation_m: Potential direct evaporation (soil/water) (m).
-        leaf_area_index: Leaf Area Index (LAI) of the cell, which sets the canopy
-            cover fraction (m2 leaf per m2 ground).
+        canopy_cover_fraction: Fraction of the rain that hits the canopy, c (-; see
+            get_rain_canopy_cover_fraction).
 
     Returns:
         new_storage: Updated interception storage after evaporation (m).
@@ -110,7 +110,6 @@ def interception(
     excess_storage: np.float32 = max(np.float32(0.0), storage_m - capacity_m)
     current_storage: np.float32 = storage_m - excess_storage
 
-    canopy_cover_fraction: np.float32 = get_rain_canopy_cover_fraction(leaf_area_index)
     # Aston (1979, eq. 7) from the current storage; expm1 and min guard float32
     # rounding.
     int_captured: np.float32 = min(

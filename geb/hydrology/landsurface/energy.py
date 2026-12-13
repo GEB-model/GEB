@@ -818,7 +818,7 @@ def apply_rain_heat_advection(
 _N_SOIL_LAYERS_PLUS_ONE: int = N_SOIL_LAYERS + 1
 
 
-@njit(cache=NUMBA_CACHE)
+@njit(cache=NUMBA_CACHE, inline="always")
 def solve_soil_enthalpy_column(
     soil_enthalpies_J_per_m2: ArrayFloat32,
     layer_thicknesses_m: ArrayFloat32,
