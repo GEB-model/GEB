@@ -214,13 +214,24 @@ def _scatter_outputs(
     trans_perm: ArrayFloat32,
     over_abs_perm: ArrayFloat32,
     storage_perm: ArrayFloat64,
+    q_end_inertial: ArrayFloat32,
+    kin_to_inertial: ArrayInt32,
+    q_end_kin_to_inertial: ArrayFloat32,
+    n_kinematic: int,
+    n_inertial: int,
     q_out: ArrayFloat32,
     evap_out: ArrayFloat32,
     trans_out: ArrayFloat32,
     over_abs_out: ArrayFloat32,
     storage_out: ArrayFloat64,
+    q_state_out: ArrayFloat32,
 ) -> None:
     """Scatters permuted routing output arrays back to original geographic order.
+
+    Also writes the momentum state, the discharge at the end of the timestep: for
+    inertial reaches the discharge after the last substep, for kinematic reaches that
+    drain into an inertial reach their discharge before time-centring, and for all
+    other reaches the discharge in q_perm.
 
     Notes:
         Inverse of `_gather_inputs`.
@@ -232,13 +243,21 @@ def _scatter_outputs(
         trans_perm: Permuted actual transmission loss volume array (m³).
         over_abs_perm: Permuted over-abstraction deficit array (m³).
         storage_perm: Permuted river storage volume array (m³).
+        q_end_inertial: Discharge of the inertial reaches after the last substep (m³/s).
+        kin_to_inertial: Kinematic reaches that drain into an inertial reach (each once).
+        q_end_kin_to_inertial: End-of-timestep discharge of those reaches (m³/s).
+        n_kinematic: Number of kinematic reaches.
+        n_inertial: Number of inertial reaches.
         q_out: Target original-order discharge array (m³/s).
         evap_out: Target original-order actual evaporation array (m³).
         trans_out: Target original-order actual transmission loss array (m³).
         over_abs_out: Target original-order over-abstraction array (m³).
         storage_out: Target original-order river storage array (m³).
+        q_state_out: Target original-order end-of-timestep discharge array (m³/s).
     """
     n: int = len(sorted_idxs)
+    inertial_start: int = n_kinematic
+    inertial_end: int = n_kinematic + n_inertial
     for i in prange(n):
         idx: int = sorted_idxs[i]
         q_out[idx] = q_perm[i]
@@ -246,6 +265,14 @@ def _scatter_outputs(
         trans_out[idx] = trans_perm[i]
         over_abs_out[idx] = over_abs_perm[i]
         storage_out[idx] = storage_perm[i]
+        if inertial_start <= i < inertial_end:
+            q_state_out[idx] = q_end_inertial[i - inertial_start]
+        else:
+            q_state_out[idx] = q_perm[i]
+    # q_perm holds the time-centred outflow of these reaches; after the loop above,
+    # so that the two writes to an element do not race.
+    for j in range(kin_to_inertial.size):
+        q_state_out[sorted_idxs[kin_to_inertial[j]]] = q_end_kin_to_inertial[j]
 
 
 @njit(inline="always", cache=NUMBA_CACHE)

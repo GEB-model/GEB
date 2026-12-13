@@ -302,3 +302,92 @@ def test_potential_transmission_loss_no_aquifer_conductance() -> None:
         potential_transmission_loss_m3=out,
     )
     assert out[0] == 0.0
+
+
+def test_add_river_transmission_loss_equals_array_expressions() -> None:
+    """The kernel adds the seepage to the daily sum and the water table as the array code."""
+    from geb.hydrology.routing import add_river_transmission_loss
+
+    rng = np.random.default_rng(2)
+    n: int = 20_000
+    loss = np.where(rng.random(n) < 0.5, 0.0, rng.uniform(0.0, 500.0, n)).astype(
+        np.float32
+    )
+    storage_coefficient = rng.uniform(1e3, 1e5, n)
+    loss_day = rng.uniform(0.0, 100.0, n).astype(np.float32)
+    head = rng.uniform(-50.0, 500.0, n)
+    expected_day = loss_day + loss
+    expected_head = head + loss / storage_coefficient
+
+    add_river_transmission_loss(
+        transmission_loss_m3=loss,
+        storage_coefficient_m2=storage_coefficient,
+        transmission_loss_day_m3=loss_day,
+        groundwater_head_m=head,
+    )
+    assert loss_day.dtype == np.float32 and head.dtype == np.float64
+    np.testing.assert_array_equal(loss_day.view(np.uint8), expected_day.view(np.uint8))
+    np.testing.assert_array_equal(head.view(np.uint8), expected_head.view(np.uint8))
+
+
+def test_scatter_outputs_writes_end_of_timestep_discharge_state() -> None:
+    """The scatter gives the outputs in grid order and the momentum state of every reach."""
+    from geb.hydrology.routing.inertial_kernel import _scatter_outputs
+
+    rng = np.random.default_rng(4)
+    n_kinematic, n_inertial, n_waterbody = 700, 200, 50
+    n: int = n_kinematic + n_inertial + n_waterbody
+    sorted_idxs = rng.permutation(n).astype(np.int32)
+
+    def f32() -> np.ndarray:
+        return rng.uniform(0.0, 100.0, n).astype(np.float32)
+
+    discharge, evaporation, loss, over_abstraction = f32(), f32(), f32(), f32()
+    discharge[n_kinematic + n_inertial :] = np.nan  # waterbody cells
+    storage = rng.uniform(0.0, 1e5, n)
+    discharge_end_inertial = rng.uniform(-5.0, 100.0, n_inertial).astype(np.float32)
+    kin_to_inertial = np.sort(rng.choice(n_kinematic, 90, replace=False)).astype(
+        np.int32
+    )
+    discharge_end_kin_to_inertial = rng.uniform(0.0, 100.0, 90).astype(np.float32)
+
+    # the array code: the state in the order of the router, then to grid order
+    state_perm = discharge.copy()
+    state_perm[n_kinematic : n_kinematic + n_inertial] = discharge_end_inertial
+    state_perm[kin_to_inertial] = discharge_end_kin_to_inertial
+    expected: dict[str, np.ndarray] = {}
+    for name, values in (
+        ("discharge", discharge),
+        ("evaporation", evaporation),
+        ("loss", loss),
+        ("over_abstraction", over_abstraction),
+        ("storage", storage),
+        ("state", state_perm),
+    ):
+        expected[name] = np.empty_like(values)
+        expected[name][sorted_idxs] = values
+
+    out = {name: np.full_like(values, -1.0) for name, values in expected.items()}
+    _scatter_outputs(
+        sorted_idxs,
+        discharge,
+        evaporation,
+        loss,
+        over_abstraction,
+        storage,
+        discharge_end_inertial,
+        kin_to_inertial,
+        discharge_end_kin_to_inertial,
+        n_kinematic,
+        n_inertial,
+        out["discharge"],
+        out["evaporation"],
+        out["loss"],
+        out["over_abstraction"],
+        out["storage"],
+        out["state"],
+    )
+    for name in expected:
+        np.testing.assert_array_equal(
+            out[name].view(np.uint8), expected[name].view(np.uint8), err_msg=name
+        )

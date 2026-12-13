@@ -5305,6 +5305,152 @@ def test_kinematic_inflow_to_inertial_is_time_centred() -> None:
     )
 
 
+def _router_with_kinematic_trees() -> tuple[LocalInertial, int]:
+    """Router of a main river with trees of kinematic streams on both sides.
+
+    A 6 x 7 grid. The main river (column 3, local inertial) flows south to a pit. On
+    both sides, in every pair of rows a tree of five kinematic reaches with a confluence
+    drains into the river in the even row and a single kinematic reach in the odd row.
+
+    Returns:
+        The router and the number of cells.
+    """
+    n_rows, n_cols = 6, 7
+    ldd: np.ndarray = np.empty((n_rows, n_cols), dtype=np.uint8)
+    ldd[:, 3] = 2  # main river: south
+    ldd[-1, 3] = 5
+    ldd[:, [0, 2]] = 6  # east
+    ldd[:, [4, 6]] = 4  # west
+    ldd[0::2, 1] = 6
+    ldd[1::2, 1] = 9  # north-east, into the stream of the row above
+    ldd[0::2, 5] = 4
+    ldd[1::2, 5] = 7  # north-west
+    mask: np.ndarray = np.ones((n_rows, n_cols), dtype=bool)
+    network: pyflwdir.FlwdirRaster = create_river_network(
+        ldd, mask, transform=Affine.identity()
+    )
+    n_cells: int = n_rows * n_cols
+    rows, cols = np.divmod(np.arange(n_cells), n_cols)
+    is_river: np.ndarray = cols == 3
+    river_ids: np.ndarray = np.where(is_river, rows, -1).astype(np.int32)
+    rivers_gdf: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        {
+            "downstream_ID": np.array([1, 2, 3, 4, 5, 99], dtype=np.int32),
+            "slope": np.full(n_rows, 1e-3, dtype=np.float32),
+        },
+        index=np.arange(n_rows),
+    )
+    rng = np.random.default_rng(5)
+    router: LocalInertial = _make_local_inertial(
+        dt=3600,
+        river_network=network,
+        river_length=rng.uniform(800.0, 1200.0, n_cells).astype(np.float32),
+        river_width=np.full(n_cells, 20.0, dtype=np.float32),
+        river_ids=river_ids,
+        use_kinematic=~is_river,
+        rivers_gdf=rivers_gdf,
+        bankfull_river_elevation_m=(
+            10.0 - rows + np.where(is_river, 0.0, 5.0 + np.abs(cols - 3))
+        ).astype(np.float32),
+        river_storage_alpha=rng.uniform(0.8, 1.2, n_cells).astype(np.float32),
+    )
+    return router, n_cells
+
+
+def test_router_stores_kinematic_reaches_tree_by_tree() -> None:
+    """The kinematic reaches of a tree are contiguous and end where the river begins."""
+    router, n_cells = _router_with_kinematic_trees()
+    kin = router._kinematic_topology
+    assert router.n_inertial == 6 and router.n_kinematic == n_cells - 6
+    ds_reach: np.ndarray = kin.kin_ds_reach
+    # 12 trees: 6 of five reaches (two headwater streams that join) and 6 of one reach
+    outlets: np.ndarray = np.flatnonzero(ds_reach == -1)
+    assert outlets.size == 12
+    assert kin.part_offsets.tolist() == [0, *(outlets + 1).tolist()]
+    assert sorted(np.diff(kin.part_offsets).tolist()) == [1] * 6 + [5] * 6
+    # every reach drains into a later reach of its own tree
+    has_ds: np.ndarray = ds_reach >= 0
+    part_of_reach: np.ndarray = (
+        np.searchsorted(kin.part_offsets, np.arange(ds_reach.size), side="right") - 1
+    )
+    assert (ds_reach[has_ds] > np.flatnonzero(has_ds)).all()
+    assert (part_of_reach[ds_reach[has_ds]] == part_of_reach[has_ds]).all()
+    # in a tree the headwaters come first, then the reaches below confluences
+    n_upstream: np.ndarray = np.bincount(ds_reach[has_ds], minlength=ds_reach.size)
+    assert n_upstream.max() == 2
+    for start, end in zip(kin.part_offsets[:-1], kin.part_offsets[1:]):
+        assert (np.diff((n_upstream[start:end] > 0).astype(int)) >= 0).all()
+    # every outlet drains into a reach of the main river
+    assert sorted(router._kin_to_inertial.tolist()) == outlets.tolist()
+    assert kin.reaches_to_waterbody.size == 0
+
+
+def test_router_with_kinematic_trees_does_not_depend_on_threads() -> None:
+    """Four hours of routing give bit for bit the same results with 1 and with all threads.
+
+    Also with inputs and outputs in the order of the router (already_permuted), which
+    builds the momentum state in another way: the end-of-timestep discharge, which for
+    the tree outlets differs from their time-centred outflow.
+    """
+
+    def run(n_threads: int, already_permuted: bool) -> list[np.ndarray]:
+        router, n_cells = _router_with_kinematic_trees()
+        rng = np.random.default_rng(1)
+        order = router.sorted_idxs if already_permuted else np.arange(n_cells)
+        discharge: np.ndarray = rng.uniform(0.0, 3.0, n_cells).astype(np.float32)
+        storage: np.ndarray = rng.uniform(0.0, 5e4, n_cells)
+        discharge, storage = discharge[order], storage[order]
+        results: list[np.ndarray] = []
+        threads_before: int = numba.get_num_threads()
+        numba.set_num_threads(n_threads)
+        try:
+            for _ in range(4):
+                sideflow: np.ndarray = rng.uniform(0.0, 4e4, n_cells).astype(np.float32)
+                evaporation: np.ndarray = rng.uniform(0.0, 50.0, n_cells).astype(
+                    np.float32
+                )
+                res = router.step(
+                    Q_prev_m3_s=discharge,
+                    river_storage_m3=storage,
+                    sideflow_m3=sideflow[order],
+                    evaporation_m3=evaporation[order],
+                    transmission_loss_m3=(evaporation * np.float32(0.5))[order],
+                    waterbody_storage_m3=np.zeros(0, dtype=np.float64),
+                    outflow_per_waterbody_m3=np.zeros(0, dtype=np.float32),
+                    retention_storage_m3=np.zeros(0, dtype=np.float32),
+                    retention_activation_threshold_m3_s=np.zeros(0, dtype=np.float32),
+                    already_permuted=already_permuted,
+                )
+                # the outputs are buffers of the router: copy
+                storage = res[1].copy()
+                discharge = res[12].copy()
+                results.extend(
+                    np.atleast_1d(res[i]).copy() for i in (0, 1, 2, 3, 4, 7, 12)
+                )
+                # back to grid order for the comparison between the output orders
+                if already_permuted:
+                    for i in range(-7, 0):
+                        if results[i].size == n_cells:
+                            grid_order = np.empty_like(results[i])
+                            grid_order[router.sorted_idxs] = results[i]
+                            results[i] = grid_order
+                outlets_grid: np.ndarray = router.sorted_idxs[router._kin_to_inertial]
+                assert (results[-1][outlets_grid] != results[-7][outlets_grid]).any()
+        finally:
+            numba.set_num_threads(threads_before)
+        return results
+
+    serial = run(1, already_permuted=False)
+    for n_threads, already_permuted in (
+        (numba.config.NUMBA_NUM_THREADS, False),  # ty: ignore[missing-attribute]
+        (1, True),
+        (numba.config.NUMBA_NUM_THREADS, True),  # ty: ignore[missing-attribute]
+    ):
+        other = run(n_threads, already_permuted)
+        for a, b in zip(serial, other, strict=True):
+            np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8))
+
+
 def test_channel_bed_elevation_below_bank() -> None:
     """The bed lies one bankfull depth below the bank and never rises downstream."""
     from geb.hydrology.routing.local_inertial import get_channel_bed_elevation

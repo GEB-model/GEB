@@ -22,6 +22,7 @@ __all__: list[str] = [
     "BOUNDARY_OCEAN",
     "BOUNDARY_PIT",
     "InertialTopology",
+    "KINEMATIC_TREE_PARTS",
     "KinematicTopology",
     "RetentionCoupling",
     "RetentionLinks",
@@ -32,8 +33,10 @@ __all__: list[str] = [
     "WaterbodyLinks",
     "build_routing_topology",
     "build_team_schedule",
+    "check_kinematic_tree_parts",
     "compute_retention_routing",
     "new_team_ranges",
+    "order_kinematic_trees",
 ]
 
 # Downstream boundary classification codes for hydrodynamic inertial reaches.
@@ -49,13 +52,20 @@ BOUNDARY_PIT: int = 2
 BOUNDARY_OCEAN: int = 3
 """Coastal terminal sink discharging into the ocean at sea level (0.0 m datum)."""
 
+# Number of parts into which the trees of kinematic reaches are divided for the
+# parallel kinematic step: several parts per thread, so that the threads get about
+# the same number of reaches whatever the number of threads.
+KINEMATIC_TREE_PARTS: int = 256
+
 
 class KinematicTopology(NamedTuple):
     """Encapsulates static topology and routing parameters for kinematic reaches.
 
     Attributes:
         n_kinematic: Number of reaches routed with kinematic wave.
-        n_kin_headwater: Number of kinematic headwater reaches (solvable in parallel).
+        part_offsets: Offsets of the parts of the parallel kinematic step: contiguous
+            ranges of whole trees of reaches (see order_kinematic_trees).
+        reaches_to_waterbody: Kinematic reaches that drain into a waterbody, ascending.
         kin_ds_reach: Downstream kinematic reach index per kinematic reach (-1 if none).
         kin_inflow_m3_s: Buffer accumulating upstream inflow discharges into kinematic reaches (m³/s).
         kin_ds_waterbody_id: Downstream waterbody ID per kinematic reach (-1 if none).
@@ -76,7 +86,8 @@ class KinematicTopology(NamedTuple):
     """
 
     n_kinematic: int
-    n_kin_headwater: int
+    part_offsets: ArrayInt32
+    reaches_to_waterbody: ArrayInt32
     kin_ds_reach: ArrayInt32
     kin_inflow_m3_s: ArrayFloat32
     kin_ds_waterbody_id: ArrayInt32
@@ -228,10 +239,127 @@ def get_downstream_bed_elevation(
     return ds_bed_elevation, interface_bed_elev_max
 
 
+def order_kinematic_trees(
+    ds_reach: ArrayInt32, n_parts: int
+) -> tuple[ArrayInt32, ArrayInt32]:
+    """Orders the kinematic reaches tree by tree and divides the trees into parts.
+
+    The kinematic reaches form many small trees, each draining into a local inertial
+    reach, a waterbody or out of the domain. Reaches of different trees do not exchange
+    water within the kinematic step, so parts made of whole trees can be routed at the
+    same time. With the trees stored one after the other, every part is one contiguous
+    range of reaches and the threads do not write to the same cache lines.
+
+    The trees are ordered by their outlet reach and the reaches of a tree keep their
+    order. The order of any two reaches of one tree, and of any two outlets, is therefore
+    the same as in the given order: sums over upstream reaches and over outlets (in
+    ascending index) add the same numbers in the same order.
+
+    Args:
+        ds_reach: Downstream kinematic reach per kinematic reach (-1 if none); reaches
+            in topological order (downstream reach at a higher index).
+        n_parts: Largest number of parts.
+
+    Returns:
+        The new order (old index of every new position) and the offsets of the parts in
+        the new order (first reach of every part, then the number of reaches).
+
+    Raises:
+        ValueError: If the reaches are not in topological order or n_parts is below 1.
+    """
+    if n_parts < 1:
+        raise ValueError(f"n_parts must be at least 1, but is {n_parts}.")
+    n: int = ds_reach.size
+    if n == 0:
+        return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
+    has_ds: ArrayBool = ds_reach >= 0
+    if (ds_reach[has_ds] <= np.flatnonzero(has_ds)).any() or (ds_reach >= n).any():
+        raise ValueError("Kinematic reaches are not in topological order.")
+    root: ArrayInt32 = _kinematic_tree_roots(ds_reach.astype(np.int32))
+    # stable sort: the reaches of a tree keep their order
+    order: ArrayInt32 = np.argsort(root, kind="stable").astype(np.int32)
+    sorted_root: ArrayInt32 = root[order]
+    tree_start: ArrayInt32 = np.flatnonzero(
+        np.concatenate(([True], sorted_root[1:] != sorted_root[:-1]))
+    ).astype(np.int32)
+    # cut between trees, at about equal numbers of reaches
+    targets = (np.arange(1, n_parts) * (n / n_parts)).astype(np.int64)
+    cuts = tree_start[
+        np.minimum(np.searchsorted(tree_start, targets), tree_start.size - 1)
+    ]
+    offsets: ArrayInt32 = np.unique(np.concatenate(([0], cuts, [n]))).astype(np.int32)
+    return order, offsets
+
+
+@njit(cache=NUMBA_CACHE)
+def _kinematic_tree_roots(ds_reach: ArrayInt32) -> ArrayInt32:
+    """Outlet reach of the tree of every kinematic reach.
+
+    Args:
+        ds_reach: Downstream kinematic reach per reach (-1 if none), topologically
+            ordered.
+
+    Returns:
+        Index of the most downstream kinematic reach of the tree of each reach.
+    """
+    n: int = ds_reach.size
+    root: ArrayInt32 = np.arange(n).astype(np.int32)
+    for i in range(n - 1, -1, -1):
+        if ds_reach[i] >= 0:
+            root[i] = root[ds_reach[i]]
+    return root
+
+
+def check_kinematic_tree_parts(
+    ds_reach: ArrayInt32,
+    part_offsets: ArrayInt32,
+    retention_basin_id: ArrayInt32,
+) -> None:
+    """Checks that the parts of the kinematic step can be routed at the same time.
+
+    The parallel kinematic step (_run_kinematic_step) gives every part to one thread.
+    That is only correct if no water moves between parts within the step.
+
+    Args:
+        ds_reach: Downstream kinematic reach per kinematic reach (-1 if none).
+        part_offsets: Offsets of the parts (see order_kinematic_trees).
+        retention_basin_id: Retention basin per kinematic reach (-1 if none).
+
+    Raises:
+        ValueError: If the parts do not cover all reaches, if a reach drains into a
+            reach before it or in another part, or if a retention basin is linked to
+            more than one kinematic reach.
+    """
+    n: int = ds_reach.size
+    if (
+        part_offsets.size < 1
+        or part_offsets[0] != 0
+        or part_offsets[-1] != n
+        or (np.diff(part_offsets) <= 0).any()
+    ):
+        raise ValueError("The parts of the kinematic step do not cover all reaches.")
+    reaches_with_ds: ArrayInt32 = np.flatnonzero(ds_reach >= 0).astype(np.int32)
+    ds_of_reaches: ArrayInt32 = ds_reach[reaches_with_ds]
+    if (ds_of_reaches <= reaches_with_ds).any() or (ds_of_reaches >= n).any():
+        raise ValueError("Kinematic reaches are not in topological order.")
+    part_of_reach: ArrayInt32 = (
+        np.searchsorted(part_offsets, np.arange(n), side="right") - 1
+    ).astype(np.int32)
+    if (part_of_reach[ds_of_reaches] != part_of_reach[reaches_with_ds]).any():
+        raise ValueError(
+            "The parts of the kinematic step do not hold whole trees of reaches."
+        )
+    basins: ArrayInt32 = retention_basin_id[retention_basin_id >= 0]
+    if np.unique(basins).size != basins.size:
+        raise ValueError(
+            "A retention basin is linked to more than one kinematic reach."
+        )
+
+
 def build_routing_topology(
     n_kinematic: int,
     n_inertial: int,
-    n_kin_headwater: int,
+    kin_part_offsets: ArrayInt32,
     upstream_matrix: TwoDArrayInt32,
     ds_node: ArrayInt32,
     bed_elevation_perm: ArrayFloat32,
@@ -262,7 +390,8 @@ def build_routing_topology(
     Args:
         n_kinematic: Number of kinematic reaches.
         n_inertial: Number of local inertial hydrodynamic reaches.
-        n_kin_headwater: Number of independent headwater reaches in the kinematic subdomain.
+        kin_part_offsets: Offsets of the parts of the parallel kinematic step: ranges of
+            whole trees of kinematic reaches (see order_kinematic_trees).
         upstream_matrix: Upstream connectivity matrix in permuted order.
         ds_node: Downstream node index array in permuted order.
         bed_elevation_perm: River reach bed elevations in permuted order (meters).
@@ -292,10 +421,6 @@ def build_routing_topology(
         raise ValueError("n_kinematic must be non-negative.")
     if n_inertial < 0:
         raise ValueError("n_inertial must be non-negative.")
-    if n_kin_headwater < 0 or n_kin_headwater > n_kinematic:
-        raise ValueError(
-            f"n_kin_headwater ({n_kin_headwater}) must be between 0 and n_kinematic ({n_kinematic})."
-        )
     if np.any(river_length_perm <= 0.0):
         raise ValueError("River channel lengths must be strictly positive.")
 
@@ -495,6 +620,16 @@ def build_routing_topology(
             elif 0 <= ds < n_kinematic:
                 kin_ds_reach[i] = ds
     kin_inflow_m3_s: ArrayFloat32 = np.zeros(n_kinematic, dtype=np.float32)
+    # The kinematic step routes the parts at the same time: no water may move between
+    # them within the step.
+    check_kinematic_tree_parts(
+        ds_reach=kin_ds_reach,
+        part_offsets=kin_part_offsets,
+        retention_basin_id=retention_node_id_perm[:n_kinematic],
+    )
+    kin_reaches_to_waterbody: ArrayInt32 = np.flatnonzero(kin_ds_wb_id != -1).astype(
+        np.int32
+    )
 
     # Step 9: Build CSR graph for upstream kinematic reaches feeding inertial reaches.
     # At the kinematic-inertial domain boundary, upstream kinematic reaches supply lateral
@@ -571,7 +706,8 @@ def build_routing_topology(
 
     kinematic_topology: KinematicTopology = KinematicTopology(
         n_kinematic=n_kinematic,
-        n_kin_headwater=n_kin_headwater,
+        part_offsets=kin_part_offsets.astype(np.int32),
+        reaches_to_waterbody=kin_reaches_to_waterbody,
         kin_ds_reach=kin_ds_reach,
         kin_inflow_m3_s=kin_inflow_m3_s,
         kin_ds_waterbody_id=kin_ds_wb_id,

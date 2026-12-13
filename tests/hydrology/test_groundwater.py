@@ -1105,10 +1105,46 @@ def test_hydraulic_conductivity_multiplier_applied_at_run_time() -> None:
     )
 
 
+def _drain_groundwater_to_rivers(
+    head: np.ndarray,
+    drain: np.ndarray,
+    conductance: np.ndarray,
+    storage: np.ndarray,
+    drainage: np.ndarray,
+    remaining: np.ndarray,
+) -> None:
+    """Drains groundwater for one hour to a given drain level, without quickflow.
+
+    The top layer reaches from far below to far above the drain level, so the river
+    water level is the drain level. The drainage of the hour is written to drainage.
+    """
+    from geb.hydrology.groundwater import add_quickflow_and_groundwater_drainage
+
+    n: int = head.size
+    drainage.fill(0.0)
+    side_flow = np.zeros(n, dtype=np.float32)
+    drainage_hour = np.zeros(n, dtype=np.float32)
+    add_quickflow_and_groundwater_drainage(
+        quickflow_m=np.zeros(n, dtype=np.float32),
+        cell_area_m2=np.ones(n, dtype=np.float32),
+        water_stage_m=drain.astype(np.float32),
+        layer_top_m=np.full(n, 1e4, dtype=np.float32),
+        layer_bottom_m=np.full(n, -1e4, dtype=np.float32),
+        head_m=head,
+        conductance_m2_per_hour=conductance,
+        storage_coefficient_m2=storage,
+        remaining_storage_m3=remaining,
+        side_flow_m3=side_flow,
+        drainage_day_m3=drainage,
+        drainage_hour_m3=drainage_hour,
+    )
+    # without quickflow the side flow is the drainage
+    np.testing.assert_array_equal(side_flow, drainage.astype(np.float32))
+    np.testing.assert_array_equal(drainage_hour, drainage.astype(np.float32))
+
+
 def test_drain_groundwater_to_rivers_exact_exponential() -> None:
     """The head above the drain level decays exponentially and never drops below it."""
-    from geb.hydrology.groundwater import drain_groundwater_to_rivers
-
     head = np.array([12.0, 9.0, 15.0], dtype=np.float64)
     drain = np.array([10.0, 10.0, 10.0], dtype=np.float64)
     # cell 0: conductance = storage coefficient -> exp(-1); cell 2: huge conductance
@@ -1116,7 +1152,7 @@ def test_drain_groundwater_to_rivers_exact_exponential() -> None:
     storage = np.array([1000.0, 1000.0, 1000.0], dtype=np.float64)
     drainage = np.zeros(3, dtype=np.float64)
     remaining = np.full(3, 1e9, dtype=np.float64)
-    drain_groundwater_to_rivers(head, drain, conductance, storage, drainage, remaining)
+    _drain_groundwater_to_rivers(head, drain, conductance, storage, drainage, remaining)
     np.testing.assert_allclose(head[0], 10.0 + 2.0 * np.exp(-1.0), rtol=1e-6)
     np.testing.assert_allclose(
         drainage[0], 2.0 * (1 - np.exp(-1.0)) * 1000.0, rtol=1e-5
@@ -1131,10 +1167,7 @@ def test_drain_groundwater_to_rivers_exact_exponential() -> None:
 
 def test_aquifer_drain_conductance_drains_in_the_aquifer_drainage_time() -> None:
     """The aquifer drain empties a cell in 4 Sy L^2 / (pi^2 T) (Kraijenhoff van de Leur)."""
-    from geb.hydrology.groundwater import (
-        drain_groundwater_to_rivers,
-        get_aquifer_drain_conductance,
-    )
+    from geb.hydrology.groundwater import get_aquifer_drain_conductance
 
     specific_yield = np.float32(0.1)
     # 1 m of aquifer below the stream, thinner than its wetted perimeter: no radial
@@ -1164,7 +1197,7 @@ def test_aquifer_drain_conductance_drains_in_the_aquifer_drainage_time() -> None
     remaining = np.full(2, 1e12, dtype=np.float64)
     conductance_m2_per_hour = conductance.astype(np.float64) / 24.0
     for _ in range(int(round(drainage_time_days[0] * 24))):
-        drain_groundwater_to_rivers(
+        _drain_groundwater_to_rivers(
             head, drain, conductance_m2_per_hour, storage, drainage, remaining
         )
     # after one drainage time of the first cell its head above the drain is 1 / e
@@ -1200,8 +1233,6 @@ def test_karst_conduit_drain_does_not_grow_with_aquifer_depth() -> None:
 
 def test_drain_groundwater_to_rivers_limited_by_storage() -> None:
     """A cell does not drain more than the groundwater it still holds."""
-    from geb.hydrology.groundwater import drain_groundwater_to_rivers
-
     head = np.array([15.0], dtype=np.float64)
     drain = np.array([10.0], dtype=np.float64)
     conductance = np.array([1e9], dtype=np.float64)
@@ -1209,13 +1240,103 @@ def test_drain_groundwater_to_rivers_limited_by_storage() -> None:
     drainage = np.zeros(1, dtype=np.float64)
     # 5 m above the drain level would give 5000 m3, but only 2000 m3 can be taken
     remaining = np.array([2000.0], dtype=np.float64)
-    drain_groundwater_to_rivers(head, drain, conductance, storage, drainage, remaining)
+    _drain_groundwater_to_rivers(head, drain, conductance, storage, drainage, remaining)
     np.testing.assert_allclose(drainage[0], 2000.0, rtol=1e-9)
     np.testing.assert_allclose(head[0], 13.0, rtol=1e-9)
     assert remaining[0] == 0.0
     # nothing left: no drainage in the next hour
-    drain_groundwater_to_rivers(head, drain, conductance, storage, drainage, remaining)
+    _drain_groundwater_to_rivers(head, drain, conductance, storage, drainage, remaining)
     assert drainage[0] == 0.0 and head[0] == 13.0
+
+
+def test_quickflow_and_drainage_kernel_equals_array_expressions() -> None:
+    """The hourly side-flow kernel gives bit for bit the results of the array code.
+
+    The array code: quickflow times cell area, the drain level as
+    GroundWater.get_drain_elevation (the water level kept inside the top layer), the
+    exponential drainage, and the sums of the drainage per day and per hour.
+    """
+    from geb.hydrology.groundwater import add_quickflow_and_groundwater_drainage
+
+    rng = np.random.default_rng(0)
+    n: int = 20_000
+
+    def f32(low: float, high: float) -> np.ndarray:
+        return rng.uniform(low, high, n).astype(np.float32)
+
+    quickflow, area = f32(0.0, 0.01), f32(1e5, 4e5)
+    top = f32(0.0, 500.0)
+    # some layers are thinner than the 0.1 m above the bottom
+    bottom = (top - rng.uniform(-0.05, 30.0, n)).astype(np.float32)
+    stage = (top + rng.uniform(-40.0, 5.0, n)).astype(np.float32)
+    head_start = top.astype(np.float64) + rng.uniform(-35.0, 3.0, n)
+    # no drain (zero or negative conductance) in part of the cells
+    conductance = rng.uniform(-1.0, 5000.0, n) * (rng.random(n) > 0.2)
+    storage_coefficient = rng.uniform(1e3, 1e5, n)
+    remaining_start = rng.uniform(-10.0, 3e4, n)
+    day_start = rng.uniform(0.0, 100.0, n)
+
+    # the layer elevations can be stored in single or in double precision
+    for layer_top, layer_bottom in (
+        (top, bottom),
+        (top.astype(np.float64), bottom.astype(np.float64)),
+    ):
+        drain_level = np.clip(
+            stage.astype(np.float64),
+            layer_bottom.astype(np.float64) + 0.1,
+            layer_top.astype(np.float64),
+        )
+        excess = head_start - drain_level
+        drains = ~((excess <= 0.0) | (conductance <= 0.0))
+        # math.exp per cell: the exponential of numpy arrays can differ in the last bit
+        decay = np.array(
+            [math.exp(-c / s) for c, s in zip(conductance, storage_coefficient)]
+        )
+        drained = np.minimum(
+            excess * (1.0 - decay) * storage_coefficient,
+            np.maximum(remaining_start, 0.0),
+        )
+        drained = np.where(drains, drained, 0.0)
+        expected_head = np.where(
+            drains, head_start - drained / storage_coefficient, head_start
+        )
+        expected_remaining = np.where(
+            drains, remaining_start - drained, remaining_start
+        )
+        expected_side_flow = quickflow * area
+        expected_side_flow += drained.astype(np.float32)
+        assert drains.sum() > n // 10
+        assert ((drained > 0) & (expected_remaining <= 0)).any()  # limited by storage
+
+        head, remaining, day = (
+            head_start.copy(),
+            remaining_start.copy(),
+            day_start.copy(),
+        )
+        side_flow = np.full(n, np.nan, dtype=np.float32)
+        hour = np.full(n, np.nan, dtype=np.float32)
+        add_quickflow_and_groundwater_drainage(
+            quickflow_m=quickflow,
+            cell_area_m2=area,
+            water_stage_m=stage,
+            layer_top_m=layer_top,
+            layer_bottom_m=layer_bottom,
+            head_m=head,
+            conductance_m2_per_hour=conductance,
+            storage_coefficient_m2=storage_coefficient,
+            remaining_storage_m3=remaining,
+            side_flow_m3=side_flow,
+            drainage_day_m3=day,
+            drainage_hour_m3=hour,
+        )
+        for got, expected in (
+            (head, expected_head),
+            (remaining, expected_remaining),
+            (day, day_start + drained),
+            (side_flow, expected_side_flow),
+            (hour, drained.astype(np.float32)),
+        ):
+            np.testing.assert_array_equal(got.view(np.uint8), expected.view(np.uint8))
 
 
 def test_get_conductivity_depth_decay_factor() -> None:

@@ -27,7 +27,7 @@ from geb.geb_types import (
     TwoDArrayInt32,
     TwoDArrayUint8,
 )
-from geb.hydrology.groundwater import drain_groundwater_to_rivers
+from geb.hydrology.groundwater import add_quickflow_and_groundwater_drainage
 from geb.module import Module
 from geb.numba_config import NUMBA_CACHE
 from geb.store import Bucket
@@ -276,6 +276,28 @@ def update_max_depth_above_bank(
             )
             if depth_above_bank_m > max_depth_above_bank_m[i]:
                 max_depth_above_bank_m[i] = depth_above_bank_m
+
+
+@njit(parallel=True, cache=NUMBA_CACHE)
+def add_river_transmission_loss(
+    transmission_loss_m3: ArrayFloat32,
+    storage_coefficient_m2: ArrayFloat64,
+    transmission_loss_day_m3: ArrayFloat32,
+    groundwater_head_m: ArrayFloat64,
+) -> None:
+    """Adds the riverbed seepage of one routing hour to the daily sum and to the water table.
+
+    Args:
+        transmission_loss_m3: River transmission loss of this hour per cell (m3).
+        storage_coefficient_m2: Specific yield of the top layer times the cell area (m2).
+        transmission_loss_day_m3: River transmission loss so far today per cell (m3), added to.
+        groundwater_head_m: Water table of the top layer per cell (m), raised in place.
+    """
+    for i in prange(transmission_loss_m3.size):
+        transmission_loss_day_m3[i] += transmission_loss_m3[i]
+        groundwater_head_m[i] += (
+            np.float64(transmission_loss_m3[i]) / storage_coefficient_m2[i]
+        )
 
 
 @njit(parallel=True, cache=NUMBA_CACHE)
@@ -875,9 +897,6 @@ class Routing(Module):
             0, dtype=np.float32
         )
         self.groundwater_drainage_m3: ArrayFloat64 = self.grid.full_compressed(
-            0, dtype=np.float64
-        )
-        self._groundwater_drainage_buffer_m3: ArrayFloat64 = self.grid.full_compressed(
             0, dtype=np.float64
         )
         # the hourly groundwater drainage of the current day, for the flood model
@@ -1850,29 +1869,21 @@ class Routing(Module):
             # increment inflow index for next hour
             self.inflow_idx += 1
 
-            np.multiply(
-                quickflow_m[hour, :],
-                self.grid.var.cell_area,
-                out=self._side_flow_buffer_m3,
-            )
-
-            # groundwater drainage to the river network (baseflow) at the current water level
-            drain_groundwater_to_rivers(
+            # quickflow and groundwater drainage to the river network (baseflow) at the
+            # current water level
+            add_quickflow_and_groundwater_drainage(
+                quickflow_m=quickflow_m[hour, :],
+                cell_area_m2=self.grid.var.cell_area,
+                water_stage_m=self.var.water_stage_m,
+                layer_top_m=self.grid.var.layer_boundary_elevation[0],
+                layer_bottom_m=self.grid.var.layer_boundary_elevation[1],
                 head_m=self._groundwater_head_top_layer_m,
-                drain_elevation_m=groundwater.get_drain_elevation(
-                    water_stage_m=self.var.water_stage_m
-                ),
                 conductance_m2_per_hour=groundwater.drain_conductance_m2_per_hour,
                 storage_coefficient_m2=groundwater.drain_storage_coefficient_m2,
-                drainage_m3=self._groundwater_drainage_buffer_m3,
                 remaining_storage_m3=self._remaining_groundwater_storage_m3,
-            )
-            self._side_flow_buffer_m3 += self._groundwater_drainage_buffer_m3.astype(
-                np.float32
-            )
-            self.groundwater_drainage_m3 += self._groundwater_drainage_buffer_m3
-            self.groundwater_drainage_m3_per_hour[hour] = (
-                self._groundwater_drainage_buffer_m3
+                side_flow_m3=self._side_flow_buffer_m3,
+                drainage_day_m3=self.groundwater_drainage_m3,
+                drainage_hour_m3=self.groundwater_drainage_m3_per_hour[hour],
             )
 
             # then split the runoff into runoff directly to water bodies,
@@ -2025,11 +2036,12 @@ class Routing(Module):
                 max_depth_above_bank_m=self.daily_max_depth_above_bank_m,
             )
 
-            self.var.river_transmission_loss_m3 += actual_transmission_loss_m3_per_hour
             # riverbed seepage raises the water table for the next hour
-            self._groundwater_head_top_layer_m += (
-                actual_transmission_loss_m3_per_hour
-                / groundwater.drain_storage_coefficient_m2
+            add_river_transmission_loss(
+                transmission_loss_m3=actual_transmission_loss_m3_per_hour,
+                storage_coefficient_m2=groundwater.drain_storage_coefficient_m2,
+                transmission_loss_day_m3=self.var.river_transmission_loss_m3,
+                groundwater_head_m=self._groundwater_head_top_layer_m,
             )
 
             if record_timing:

@@ -403,16 +403,24 @@ def get_aquifer_drain_conductance(
 
 
 @njit(cache=NUMBA_CACHE, parallel=True)
-def drain_groundwater_to_rivers(
+def add_quickflow_and_groundwater_drainage(
+    quickflow_m: ArrayFloat32,
+    cell_area_m2: ArrayFloat32,
+    water_stage_m: ArrayFloat32,
+    layer_top_m: ArrayFloat32 | ArrayFloat64,
+    layer_bottom_m: ArrayFloat32 | ArrayFloat64,
     head_m: ArrayFloat64,
-    drain_elevation_m: ArrayFloat64,
     conductance_m2_per_hour: ArrayFloat64,
     storage_coefficient_m2: ArrayFloat64,
-    drainage_m3: ArrayFloat64,
     remaining_storage_m3: ArrayFloat64,
+    side_flow_m3: ArrayFloat32,
+    drainage_day_m3: ArrayFloat64,
+    drainage_hour_m3: ArrayFloat32,
 ) -> None:
-    """Drains groundwater above the drain level to the river network for one hour.
+    """Side flow of one routing hour: quickflow plus groundwater drained to the rivers.
 
+    Groundwater above the drain level drains to the river network. The drain level is
+    the river water level, kept inside the top layer (as GroundWater.get_drain_elevation).
     The drain outflow is conductance * (head - drain level). With the head falling as the
     aquifer empties, dh/dt = -C (h - z) / (S_y A), the head above the drain level decays
     exponentially over the hour, (h - z) * exp(-C dt / (S_y A)). This exact solution is
@@ -422,29 +430,51 @@ def drain_groundwater_to_rivers(
     level can lie below the lowest level to which the aquifer can be emptied). The
     head and the remaining storage are updated in place.
 
+    One pass over the cells without temporary arrays: the routing calls this every hour.
+
     Args:
+        quickflow_m: Quickflow of this hour per cell (m).
+        cell_area_m2: Cell area (m2).
+        water_stage_m: River (or lake) water level per cell (m).
+        layer_top_m: Top of the top aquifer layer per cell (m).
+        layer_bottom_m: Bottom of the top aquifer layer per cell (m).
         head_m: Water table of the top layer per cell (m), updated in place.
-        drain_elevation_m: Drain level per cell (m).
         conductance_m2_per_hour: Drain conductance per cell (m2/hour).
         storage_coefficient_m2: Specific yield of the top layer times the cell area (m2).
-        drainage_m3: Output: groundwater drained in this hour per cell (m3).
         remaining_storage_m3: Groundwater that can still be taken from the cell (m3),
             updated in place.
+        side_flow_m3: Output: quickflow plus groundwater drainage per cell (m3).
+        drainage_day_m3: Groundwater drained so far today per cell (m3), added to.
+        drainage_hour_m3: Output: groundwater drained in this hour per cell (m3), in
+            the table of the hours of the day.
     """
     for i in prange(head_m.size):
-        excess_m: float = head_m[i] - drain_elevation_m[i]
-        if excess_m <= 0.0 or conductance_m2_per_hour[i] <= 0.0:
-            drainage_m3[i] = 0.0
-            continue
-        drained_m: float = excess_m * (
-            1.0 - np.exp(-conductance_m2_per_hour[i] / storage_coefficient_m2[i])
+        # the drain level: np.clip(water stage, bottom + 0.1, top)
+        drain_elevation_m: float = np.float64(water_stage_m[i])
+        lowest_m: float = np.float64(layer_bottom_m[i]) + 0.1
+        top_m: float = np.float64(layer_top_m[i])
+        if drain_elevation_m < lowest_m:
+            drain_elevation_m = lowest_m
+        if drain_elevation_m > top_m:
+            drain_elevation_m = top_m
+
+        drained_m3: float = 0.0
+        excess_m: float = head_m[i] - drain_elevation_m
+        if not (excess_m <= 0.0 or conductance_m2_per_hour[i] <= 0.0):
+            drained_m: float = excess_m * (
+                1.0 - np.exp(-conductance_m2_per_hour[i] / storage_coefficient_m2[i])
+            )
+            drained_m3 = min(
+                drained_m * storage_coefficient_m2[i],
+                max(remaining_storage_m3[i], 0.0),
+            )
+            remaining_storage_m3[i] -= drained_m3
+            head_m[i] -= drained_m3 / storage_coefficient_m2[i]
+        side_flow_m3[i] = np.float32(quickflow_m[i] * cell_area_m2[i]) + np.float32(
+            drained_m3
         )
-        drained_m3: float = min(
-            drained_m * storage_coefficient_m2[i], max(remaining_storage_m3[i], 0.0)
-        )
-        drainage_m3[i] = drained_m3
-        remaining_storage_m3[i] -= drained_m3
-        head_m[i] -= drained_m3 / storage_coefficient_m2[i]
+        drainage_day_m3[i] += drained_m3
+        drainage_hour_m3[i] = drained_m3
 
 
 class GroundWater(Module):
@@ -884,7 +914,7 @@ class GroundWater(Module):
             boundary_layer_boundary_elevation=boundary_layer_boundary_elevation,
             boundary_hydraulic_conductivity=boundary_hydraulic_conductivity,
             # The drain to the river network is not in MODFLOW: it is computed hourly in
-            # routing (drain_groundwater_to_rivers), in step with the river water level.
+            # routing (add_quickflow_and_groundwater_drainage), in step with the river water level.
             verbose=False,
         )
         # MODFLOW's own cell area, so the hourly drainage matches its storage exactly
@@ -909,7 +939,7 @@ class GroundWater(Module):
             river_seepage_m3: Riverbed seepage into the aquifer during the previous day's
                 routing (m3/step).
             river_drainage_m3: Groundwater drained to the rivers during the previous day's
-                routing (hourly, see drain_groundwater_to_rivers) (m3/step). Seepage and
+                routing (hourly, see add_quickflow_and_groundwater_drainage) (m3/step). Seepage and
                 drainage are netted per cell: a surplus is recharge, a deficit is taken from
                 the aquifer, never more than what the hourly head drained above the drain
                 level.
