@@ -2,6 +2,7 @@
 
 import datetime
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -1022,3 +1023,427 @@ def test_get_groundwater_well_reporters(tmp_path: Path) -> None:
     assert config["type"] == "grid"
     assert config["function"] == "sample_lonlat,0.5,0.5"
     assert config["_group"] == "groundwater_well_head_m"
+
+
+def _reporter_with_grid(tmp_path: Path, report_config: dict, n_days: int) -> Any:
+    """Reporter of a mock model with a 4 x 5 grid (one masked cell) and 30 land units.
+
+    Returns:
+        The reporter; its model runs from 30 December 2019 for n_days days.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from geb.reporter import Reporter
+
+    model: MagicMock = MagicMock()
+    model.config = {
+        "report": {
+            "_config": {"compression_level": 1, "chunk_target_size_bytes": 1000000},
+            **report_config,
+        }
+    }
+    model.mode = "w"
+    model.simulate_hydrology = False
+    model.files = {}
+    start = datetime.datetime(2019, 12, 30)
+    model.simulation_start = start
+    model.simulation_end = start + datetime.timedelta(days=n_days - 1)
+    model.timestep_length = datetime.timedelta(days=1)
+    model.n_timesteps = n_days
+    reporter = Reporter(model, tmp_path, clean=True)
+
+    linear_mapping = np.arange(20, dtype=np.int32).reshape(4, 5)
+    linear_mapping[1, 2] = -1
+    linear_mapping[linear_mapping > 7] -= 1
+    hru_mapping = np.arange(30, dtype=np.int32).reshape(5, 6)
+    hydrology: Any = SimpleNamespace(
+        grid=SimpleNamespace(
+            linear_mapping=linear_mapping,
+            compressed_size=19,
+            gt=(0.0, 1.0, 0.0, 4.0, 0.0, -1.0),
+            var=SimpleNamespace(cell_area=np.linspace(1.0, 2.0, 19, dtype=np.float32)),
+        ),
+        HRU=SimpleNamespace(
+            linear_mapping=hru_mapping,
+            compressed_size=30,
+            gt=(0.0, 1.0, 0.0, 5.0, 0.0, -1.0),
+            var=SimpleNamespace(cell_area=np.ones(30, dtype=np.float32)),
+        ),
+    )
+    reporter.hydrology = hydrology
+    model.hydrology = hydrology
+    return reporter
+
+
+def _many_values_report_config() -> dict:
+    """Report configuration with batches of point samples, other entries and frequencies.
+
+    Returns:
+        Configuration of the module hydrology.routing.
+    """
+    entries: dict[str, dict] = {}
+    cells = [(x, y) for y in range(4) for x in range(5) if (x, y) != (2, 1)]
+    for i, (x, y) in enumerate(cells):
+        # hourly values at a cell, in one file (as the river outflow)
+        entries[f"outflow_{i}"] = {
+            "varname": "var.discharge_per_substep",
+            "type": "grid",
+            "function": f"sample_xy,{x},{y}",
+            "substeps": 24,
+            "_group": "outflow",
+            "_group_key": str(i),
+        }
+        # hourly values at a cell, one file per entry (as the discharge stations)
+        entries[f"station_{i}"] = {
+            "varname": "var.discharge_per_substep",
+            "type": "grid",
+            "function": f"sample_xy,{x},{y}",
+            "substeps": 24,
+            "extra_attributes": {"station_location": {"pixel_xy": [x, y]}},
+        }
+        # daily values of a local variable at a point, in one file (as the wells)
+        entries[f"well_{i}"] = {
+            "varname": ".head_m",
+            "type": "grid",
+            "function": f"sample_lonlat,{x + 0.5},{3.5 - y}",
+            "_group": "wells",
+            "_group_key": str(i),
+        }
+        # yearly values at a cell
+        entries[f"yearly_{i}"] = {
+            "varname": "var.storage",
+            "type": "grid",
+            "function": f"sample_xy,{x},{y}",
+            "frequency": {"every": "year", "month": 1, "day": 1},
+            "_group": "yearly",
+            "_group_key": str(i),
+        }
+    entries["monthly_layer_0_0"] = {
+        "varname": "var.layers[1]",
+        "type": "HRU",
+        "function": "sample_xy,3,2",
+        "frequency": {"every": "month", "day": 1},
+    }
+    entries["monthly_layer_0_1"] = {
+        "varname": "var.layers[1]",
+        "type": "HRU",
+        "function": "sample_xy,0,4",
+        "frequency": {"every": "month", "day": 1},
+    }
+    # a single point sample, sums, a scalar and values on the first and last day
+    entries["single_sample"] = {
+        "varname": "var.storage64",
+        "type": "grid",
+        "function": "sample_xy,4,3",
+    }
+    entries["total_storage"] = {
+        "varname": "var.storage",
+        "type": "grid",
+        "function": "weightedsum",
+    }
+    entries["mean_discharge"] = {
+        "varname": "var.discharge_per_substep",
+        "type": "grid",
+        "function": "mean",
+    }
+    entries["outflow_at_pits"] = {"varname": ".outflow_m3", "type": "scalar"}
+    entries["initial_storage"] = {
+        "varname": "var.storage",
+        "type": "grid",
+        "function": "sample_xy,0,0",
+        "frequency": "initial",
+    }
+    entries["final_storage"] = {
+        "varname": "var.storage",
+        "type": "grid",
+        "function": "sample_xy,0,0",
+        "frequency": "final",
+    }
+    entries["daily_storage"] = {
+        "varname": "var.storage",
+        "type": "grid",
+        "function": "sample_xy,1,0",
+        "frequency": {"every": "day"},
+    }
+    return {"hydrology.routing": entries}
+
+
+def _run_reporter(
+    reporter: Any, n_days: int, batched: bool
+) -> tuple[dict[str, dict], list[int]]:
+    """Report n_days days of values, with Reporter.report or entry by entry.
+
+    Returns:
+        The report configurations of the module (with the reported data) and the
+        number of values read from the module per day.
+    """
+    from types import SimpleNamespace
+
+    module_name: str = "hydrology.routing"
+    variables_to_report: dict = reporter.variables_to_report[module_name]
+    rng = np.random.default_rng(42)
+    values_read: list[int] = []
+    get_value = reporter._get_value
+
+    def counting_get_value(*args: Any, **kwargs: Any) -> Any:
+        values_read[-1] += 1
+        return get_value(*args, **kwargs)
+
+    reporter._get_value = counting_get_value
+    for day in range(n_days):
+        reporter.model.current_timestep = day
+        reporter.model.current_time = reporter.model.simulation_start + (
+            day * reporter.model.timestep_length
+        )
+        module = SimpleNamespace(
+            var=SimpleNamespace(
+                discharge_per_substep=rng.uniform(0, 100, (24, 19)).astype(np.float32),
+                storage=rng.uniform(0, 1e6, 19).astype(np.float32),
+                storage64=rng.uniform(0, 1e6, 19),
+                layers=rng.uniform(0, 1, (3, 30)).astype(np.float32),
+            )
+        )
+        local_variables = {
+            "head_m": rng.uniform(-10, 300, 19),
+            "outflow_m3": np.float64(rng.uniform(0, 1e5)),
+        }
+        values_read.append(0)
+        if batched:
+            reporter.report(module, local_variables, module_name, variables_to_report)
+        else:
+            for name, config in variables_to_report.items():
+                reporter.maybe_report_value(
+                    module_name=module_name,
+                    name=name,
+                    module=module,
+                    local_variables=local_variables,
+                    config=config,
+                )
+    reporter._get_value = get_value
+    return variables_to_report, values_read
+
+
+def test_report_many_values_equals_reporting_one_by_one(tmp_path: Path) -> None:
+    """Reporter.report writes the files that reporting every entry on its own writes.
+
+    The model reports hourly, daily, monthly and yearly values, values of the first
+    and the last day, point samples in batches, sums, means and a scalar. Three days
+    around 1 January 2020, so that the yearly and monthly entries report once.
+    """
+    import pandas as pd
+
+    from geb.reporter import PointSampleBatch
+
+    n_days: int = 3
+    one_by_one = _reporter_with_grid(
+        tmp_path / "one_by_one", _many_values_report_config(), n_days
+    )
+    batched = _reporter_with_grid(
+        tmp_path / "batched", _many_values_report_config(), n_days
+    )
+    expected, n_read_one_by_one = _run_reporter(one_by_one, n_days, batched=False)
+    got, n_read_batched = _run_reporter(batched, n_days, batched=True)
+
+    # the yearly and monthly entries are due on the third day only; point samples
+    # of one variable are read once
+    n_entries: int = len(expected)
+    assert n_entries == 4 * 19 + 9
+    assert n_read_one_by_one == [
+        n_entries - 19 - 2 - 1,  # without the yearly, monthly and final entries
+        n_entries - 19 - 2 - 2,  # and without the initial entry
+        n_entries - 1,
+    ]
+    assert n_read_batched == [2 + 6, 2 + 5, 2 + 5 + 1 + 1 + 1]
+    plan = batched._report_plans["hydrology.routing"]
+    batches: list[PointSampleBatch] = [b for g in plan.groups for b in g.batches]
+    # the hourly values of both kinds, the wells, the yearly and the monthly values,
+    # and four single point samples
+    assert sorted(len(b.names) for b in batches) == [1, 1, 1, 1, 2, 19, 19, 38]
+
+    # the data of every entry
+    assert list(got) == list(expected)
+    for name, config in expected.items():
+        for key in ("_data_array", "_time_array"):
+            assert got[name][key].dtype == config[key].dtype, (name, key)
+            np.testing.assert_array_equal(
+                # the data of batched entries are columns of a table
+                np.ascontiguousarray(got[name][key]).view(np.uint8),
+                config[key].view(np.uint8),
+                err_msg=f"{name} {key}",
+            )
+        assert (
+            got[name]["_var_index"]
+            == config["_var_index"]
+            == len(config["_data_array"])
+        ), name
+        assert got[name].get("substeps") == config.get("substeps"), name
+
+    # the files
+    one_by_one.finalize()
+    batched.finalize()
+    expected_files = sorted(
+        p.relative_to(tmp_path / "one_by_one")
+        for p in (tmp_path / "one_by_one").rglob("*.parquet")
+    )
+    files = sorted(
+        p.relative_to(tmp_path / "batched")
+        for p in (tmp_path / "batched").rglob("*.parquet")
+    )
+    # three files of grouped entries, the stations and the nine other entries
+    assert files == expected_files and len(files) == 3 + 19 + 9
+    for file in files:
+        a = pd.read_parquet(tmp_path / "one_by_one" / file)
+        b = pd.read_parquet(tmp_path / "batched" / file)
+        pd.testing.assert_frame_equal(a, b, check_exact=True)
+        assert a.attrs == b.attrs
+        for column in a.columns:
+            np.testing.assert_array_equal(
+                a[column].to_numpy().view(np.uint8), b[column].to_numpy().view(np.uint8)
+            )
+
+
+def test_report_skips_entries_that_are_not_due(tmp_path: Path) -> None:
+    """A day on which the yearly entries are not due does not look at them."""
+    config = {
+        "hydrology.routing": {
+            f"yearly_{i}": {
+                "varname": "var.rivers",
+                "type": "geodataframe",
+                "function": f"sample_loc,{i},depth",
+                "frequency": {"every": "year", "month": 6, "day": 1},
+            }
+            for i in range(1000)
+        }
+    }
+    reporter = _reporter_with_grid(tmp_path, config, n_days=3)
+    reporter.model.current_timestep = 0
+    reporter.model.current_time = reporter.model.simulation_start
+    looked_at: list[str] = []
+    reporter._get_value = lambda *args, **kwargs: looked_at.append("value")
+    reporter.process_value = lambda *args, **kwargs: looked_at.append("process")
+    variables_to_report = reporter.variables_to_report["hydrology.routing"]
+    reporter.report(None, {}, "hydrology.routing", variables_to_report)
+    assert looked_at == []
+    plan = reporter._report_plans["hydrology.routing"]
+    assert len(plan.groups) == 1 and len(plan.groups[0].entries) == 1000
+    # the plan is kept, and made again when entries are added
+    reporter.report(None, {}, "hydrology.routing", variables_to_report)
+    assert reporter._report_plans["hydrology.routing"] is plan
+    variables_to_report["daily"] = {"varname": ".x", "type": "scalar"}
+    reporter.report(
+        None, {"x": np.float64(1.0)}, "hydrology.routing", variables_to_report
+    )
+    assert looked_at == ["value", "process"]
+    assert reporter._report_plans["hydrology.routing"] is not plan
+
+
+def test_report_point_samples_reject_wrong_values(tmp_path: Path) -> None:
+    """Batched point samples raise the errors of single entries for wrong input."""
+    from types import SimpleNamespace
+
+    def reporter_for(function: str, n: int = 2, **extra: Any) -> tuple[Any, dict]:
+        config = {
+            "hydrology.routing": {
+                f"sample_{i}": {
+                    "varname": "var.storage",
+                    "type": "grid",
+                    "function": function,
+                    **extra,
+                }
+                for i in range(n)
+            }
+        }
+        reporter = _reporter_with_grid(tmp_path, config, n_days=2)
+        reporter.model.current_timestep = 0
+        reporter.model.current_time = reporter.model.simulation_start
+        return reporter, reporter.variables_to_report["hydrology.routing"]
+
+    def module(storage: Any) -> Any:
+        return SimpleNamespace(var=SimpleNamespace(storage=storage))
+
+    storage = np.zeros(19, dtype=np.float32)
+    reporter, variables = reporter_for("sample_xy,2,1")
+    with pytest.raises(IndexError, match="not a valid cell"):
+        reporter.report(module(storage), {}, "hydrology.routing", variables)
+    reporter, variables = reporter_for("sample_xy,7,1")
+    with pytest.raises(IndexError, match="outside the model domain"):
+        reporter.report(module(storage), {}, "hydrology.routing", variables)
+
+    reporter, variables = reporter_for("sample_xy,1,1")
+    with pytest.raises(ValueError, match="Did you mean to set type to 'HRU'"):
+        reporter.report(
+            module(np.zeros(30, dtype=np.float32)), {}, "hydrology.routing", variables
+        )
+    with pytest.raises(ValueError, match="must be a numpy ndarray"):
+        reporter.report(module([0.0] * 19), {}, "hydrology.routing", variables)
+    with pytest.raises(ValueError, match="3 dimensions"):
+        reporter.report(
+            module(np.zeros((2, 3, 19), dtype=np.float32)),
+            {},
+            "hydrology.routing",
+            variables,
+        )
+
+    # substeps are expected, but the variable has one value per cell
+    reporter, variables = reporter_for("sample_xy,1,1", substeps=24)
+    with pytest.raises(ValueError, match="24 substeps are expected"):
+        reporter.report(module(storage), {}, "hydrology.routing", variables)
+    # the number of substeps changes after the first report
+    reporter, variables = reporter_for("sample_xy,1,1")
+    hourly = np.zeros((24, 19), dtype=np.float32)
+    reporter.report(module(hourly), {}, "hydrology.routing", variables)
+    reporter.model.current_timestep = 1
+    with pytest.raises(ValueError, match="12 substeps, but 24 substeps are expected"):
+        reporter.report(module(hourly[:12]), {}, "hydrology.routing", variables)
+    # more reports than timesteps
+    reporter.report(module(hourly), {}, "hydrology.routing", variables)
+    with pytest.raises(ValueError, match="more often"):
+        reporter.report(module(hourly), {}, "hydrology.routing", variables)
+
+
+def test_river_discharge_from_memory_reads_batched_values(tmp_path: Path) -> None:
+    """get_discharge_per_river reads the reported outflow of the days so far."""
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    prefix: str = "river_outflow_hourly_m3_per_s_"
+    config = {
+        "hydrology.routing": {
+            f"{prefix}{river}": {
+                "varname": "var.discharge",
+                "type": "grid",
+                "function": f"sample_xy,{river},0",
+                "substeps": 24,
+                "_group": "river_outflow_hourly_m3_per_s",
+                "_group_key": str(river),
+            }
+            for river in range(4)
+        }
+    }
+    reporter = _reporter_with_grid(tmp_path, config, n_days=5)
+    variables = reporter.variables_to_report["hydrology.routing"]
+    rng = np.random.default_rng(0)
+    days = [rng.uniform(0, 100, (24, 19)).astype(np.float32) for _ in range(2)]
+    for day, discharge in enumerate(days):
+        reporter.model.current_timestep = day
+        reporter.model.current_time = reporter.model.simulation_start + (
+            day * reporter.model.timestep_length
+        )
+        module = SimpleNamespace(var=SimpleNamespace(discharge=discharge))
+        reporter.report(module, {}, "hydrology.routing", variables)
+
+    # as in geb.hydrology.routing.get_discharge_per_river with source="memory"
+    table = pd.DataFrame(
+        {
+            key.removeprefix(prefix): pd.Series(
+                val["_data_array"][: val["_var_index"]],
+                index=val["_time_array"][: val["_var_index"]].astype("datetime64[s]"),
+            )
+            for key, val in variables.items()
+        }
+    )
+    assert table.shape == (48, 4)
+    np.testing.assert_array_equal(table.to_numpy(), np.concatenate(days)[:, :4])
+    assert table.index[0] == pd.Timestamp("2019-12-30 00:30")
