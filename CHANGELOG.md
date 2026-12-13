@@ -1,3 +1,6 @@
+# dev
+- Groundwater: River water seeps into an aquifer only while it has room below its top (the land surface). Where the river stands above the land of a cell, the seepage went on into a full aquifer and raised the heads far above the land surface. A full aquifer now stores water by compression (storage coefficient 0.001; de Graaf et al., 2017), and groundwater above the land surface drains to the rivers. Rerun the spinup.
+
 # v1.0.0
 We are very happy to release GEB v1.0.0
 

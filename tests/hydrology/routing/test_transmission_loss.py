@@ -174,6 +174,8 @@ def test_potential_transmission_loss_disconnected_unit_gradient() -> None:
         water_stage_m=stage,
         groundwater_head_m=gw_head,
         aquifer_conductance_m2_per_hour=np.array([1e12], dtype=np.float64),
+        aquifer_top_m=np.array([1e6], dtype=np.float64),
+        aquifer_storage_coefficient_m2=np.array([1e12], dtype=np.float64),
         timestep_s=dt,
         potential_transmission_loss_m3=out,
     )
@@ -203,6 +205,8 @@ def test_potential_transmission_loss_gaining_stream_zero_loss() -> None:
         water_stage_m=stage,
         groundwater_head_m=gw_head,
         aquifer_conductance_m2_per_hour=np.array([1e12], dtype=np.float64),
+        aquifer_top_m=np.array([1e6], dtype=np.float64),
+        aquifer_storage_coefficient_m2=np.array([1e12], dtype=np.float64),
         timestep_s=dt,
         potential_transmission_loss_m3=out,
     )
@@ -230,6 +234,8 @@ def test_potential_transmission_loss_partially_connected_gradient() -> None:
         water_stage_m=stage,
         groundwater_head_m=gw_head,
         aquifer_conductance_m2_per_hour=np.array([1e12], dtype=np.float64),
+        aquifer_top_m=np.array([1e6], dtype=np.float64),
+        aquifer_storage_coefficient_m2=np.array([1e12], dtype=np.float64),
         timestep_s=dt,
         potential_transmission_loss_m3=out,
     )
@@ -256,6 +262,8 @@ def test_potential_transmission_loss_edge_cases(area: float, k_bed: float) -> No
         water_stage_m=np.array([101.0], dtype=np.float32),
         groundwater_head_m=np.array([90.0], dtype=np.float64),
         aquifer_conductance_m2_per_hour=np.array([1e12], dtype=np.float64),
+        aquifer_top_m=np.array([1e6], dtype=np.float64),
+        aquifer_storage_coefficient_m2=np.array([1e12], dtype=np.float64),
         timestep_s=np.float32(3600.0),
         potential_transmission_loss_m3=out,
     )
@@ -277,6 +285,8 @@ def test_potential_transmission_loss_limited_by_aquifer() -> None:
         water_stage_m=np.array([102.0], dtype=np.float32),
         groundwater_head_m=np.array([95.0], dtype=np.float64),
         aquifer_conductance_m2_per_hour=np.array([100.0], dtype=np.float64),
+        aquifer_top_m=np.array([1e6], dtype=np.float64),
+        aquifer_storage_coefficient_m2=np.array([1e12], dtype=np.float64),
         timestep_s=np.float32(3600.0),
         potential_transmission_loss_m3=out,
     )
@@ -298,7 +308,32 @@ def test_potential_transmission_loss_no_aquifer_conductance() -> None:
         water_stage_m=np.array([102.0], dtype=np.float32),
         groundwater_head_m=np.array([95.0], dtype=np.float64),
         aquifer_conductance_m2_per_hour=np.array([0.0], dtype=np.float64),
+        aquifer_top_m=np.array([1e6], dtype=np.float64),
+        aquifer_storage_coefficient_m2=np.array([1e12], dtype=np.float64),
         timestep_s=np.float32(3600.0),
         potential_transmission_loss_m3=out,
     )
     assert out[0] == 0.0
+
+
+def test_potential_transmission_loss_limited_by_room_in_aquifer() -> None:
+    """River water seeps only into the pore space below the aquifer top."""
+    out: np.ndarray = np.zeros(3, dtype=np.float32)
+    # river level 101.5 m above land at 100 m; heads 1 mm below the top, at the top
+    # and above it
+    calculate_potential_river_transmission_loss(
+        wetted_channel_area_m2=np.full(3, 10000.0, dtype=np.float32),
+        riverbed_hydraulic_conductivity_m_s=np.full(3, 1e-5, dtype=np.float32),
+        bed_elevation_m=np.full(3, 100.0, dtype=np.float32),
+        water_stage_m=np.full(3, 101.5, dtype=np.float32),
+        groundwater_head_m=np.array([99.999, 100.0, 100.7], dtype=np.float64),
+        aquifer_conductance_m2_per_hour=np.full(3, 1e12, dtype=np.float64),
+        aquifer_top_m=np.full(3, 100.0, dtype=np.float64),
+        aquifer_storage_coefficient_m2=np.full(3, 50000.0, dtype=np.float64),
+        timestep_s=np.float32(3600.0),
+        potential_transmission_loss_m3=out,
+    )
+    # 1 mm of room times the storage coefficient, far below the Darcy rate (360 m3)
+    assert np.isclose(out[0], 0.001 * 50000.0, rtol=1e-3)
+    assert out[1] == 0.0
+    assert out[2] == 0.0
