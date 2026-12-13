@@ -132,6 +132,10 @@ class SubstepBuffers(NamedTuple):
     Attributes:
         stage_buf: Unified water surface elevation buffer for reaches and lakes (meters).
         min_dt_buf: Scratch buffer for adaptive CFL timestep duration per reach (seconds).
+        flow_magnitude_buf: Scratch of the continuity phase of a substep: flow of the CFL
+            condition per reach (m³/s).
+        hydraulic_depth_buf: Scratch of the continuity phase of a substep: hydraulic
+            depth of the CFL condition per reach (meters).
         wb_release_volume_substep: Buffer for substep waterbody release volume per reach (m³).
         total_flow_rate_buf: Workspace buffer storing peak flow rate magnitude per reach (m³/s).
         discharge_vol_sum_inertial: Accumulator buffer integrating reach volumetric outflow (m³).
@@ -146,6 +150,8 @@ class SubstepBuffers(NamedTuple):
 
     stage_buf: ArrayFloat32
     min_dt_buf: ArrayFloat32
+    flow_magnitude_buf: ArrayFloat32
+    hydraulic_depth_buf: ArrayFloat32
     wb_release_volume_substep: ArrayFloat32
     total_flow_rate_buf: ArrayFloat32
     discharge_vol_sum_inertial: ArrayFloat32
@@ -1638,7 +1644,7 @@ def _route_retention_link(
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
-def _update_reach_continuity_and_cfl(
+def _update_reach_storage(
     reach_idx: int,
     substep_discharge_m3_s: ArrayFloat32,
     kinematic_inflow_rate: ArrayFloat32,
@@ -1652,20 +1658,19 @@ def _update_reach_continuity_and_cfl(
     inertial_up_reach_idx: ArrayInt32,
     inertial_up_offsets: ArrayInt32,
     inertial_up_indices: ArrayInt32,
-    geom_inbank: TwoDArrayFloat32,
-    geom_floodplain_areas: TwoDArrayFloat32,
-    geom_floodplain_widths: TwoDArrayFloat32,
-    geom_cfl: TwoDArrayFloat32,
     wb_release_volume_substep: ArrayFloat32,
     discharge_vol_sum_inertial: ArrayFloat32,
-    stage_buf: ArrayFloat32,
     dt_substep: np.float32,
-    dt_f32: np.float32,
     inv_dt_substep: np.float32,
     inv_dt_macro: np.float32,
-    cfl_bound: np.float32,
 ) -> np.float32:
-    """Updates storage, abstraction, losses and stage of a reach and returns its CFL timestep.
+    """Updates storage, abstraction and losses of a reach and returns its flow magnitude.
+
+    The stage and the CFL timestep of the reach follow from the new storage and the
+    returned flow magnitude (_compute_reach_stage_and_cfl_depth, _reach_cfl_dt_if_below).
+    The team kernel does these three steps in separate loops over the reaches of a
+    thread: without the power function of the stage in the loop, the storage update
+    needs no values saved around a call.
 
     Args:
         reach_idx: Reach index within the local inertial domain.
@@ -1681,23 +1686,15 @@ def _update_reach_continuity_and_cfl(
         inertial_up_reach_idx: Single upstream reach, or -(offset + 2) for several.
         inertial_up_offsets: CSR offsets of the upstream reaches.
         inertial_up_indices: CSR upstream reach indices.
-        geom_inbank: Compact 2D in-bank reach geometry table.
-        geom_floodplain_areas: Storage areas at the profile depth levels (m²).
-        geom_floodplain_widths: Total top widths at the profile depth levels (m).
-        geom_cfl: CFL geometry table.
         wb_release_volume_substep: Waterbody release into each reach in this substep (m³).
         discharge_vol_sum_inertial: Outflow volume accumulator per reach (m³).
-        stage_buf: Stages of reaches and waterbodies, updated in place (m).
         dt_substep: Duration of the substep (seconds).
-        dt_f32: Routing timestep (seconds).
         inv_dt_substep: Reciprocal of substep duration (1/s).
         inv_dt_macro: Reciprocal of the routing timestep (1/s).
-        cfl_bound: Running minimum of the CFL timestep over the reaches (seconds), at
-            most dt_f32 (dt_f32 gives the timestep of the reach itself).
 
     Returns:
-        Stable CFL timestep of the reach, or cfl_bound when the timestep is not
-        below it (seconds); see _reach_cfl_dt_if_below.
+        The larger of the total inflow and the total outflow of the reach in this
+        substep (m³/s), the flow of the CFL condition.
     """
     r = as_unsigned_index(reach_idx)
     upstream_reach_idx: int = inertial_up_reach_idx[r]
@@ -1778,16 +1775,6 @@ def _update_reach_continuity_and_cfl(
     river_storage_m3_inertial[r] = new_storage
     discharge_vol_sum_inertial[r] += outflow_rate * dt_substep
 
-    reach_volume: np.float32 = np.float32(new_storage)
-    stage, h_vol = _compute_reach_stage_and_cfl_depth(
-        reach_idx,
-        reach_volume,
-        geom_inbank,
-        geom_floodplain_areas,
-        geom_floodplain_widths,
-    )
-    stage_buf[r] = stage
-
     total_incoming_rate: np.float32 = (
         incoming_kinematic
         + incoming_upstream_inertial
@@ -1798,17 +1785,7 @@ def _update_reach_continuity_and_cfl(
     total_outgoing_rate: np.float32 = (
         outflow_downstream + rev_outflow_upstream + sideflow_out
     )
-    flow_mag: np.float32 = max(total_incoming_rate, total_outgoing_rate)
-    return _reach_cfl_dt_if_below(
-        reach_idx=reach_idx,
-        total_flow_rate=flow_mag,
-        h_vol=h_vol,
-        geom_inbank=geom_inbank,
-        geom_cfl=geom_cfl,
-        dt_f32=dt_f32,
-        geom_floodplain_widths=geom_floodplain_widths,
-        bound=cfl_bound,
-    )
+    return max(total_incoming_rate, total_outgoing_rate)
 
 
 @njit(parallel=True, cache=NUMBA_CACHE)
@@ -1921,6 +1898,8 @@ def _run_inertial_substeps_team(
     release_threshold_factor = ret.release_threshold_factor
 
     stage_buf = buffers.stage_buf
+    flow_magnitude_buf = buffers.flow_magnitude_buf
+    hydraulic_depth_buf = buffers.hydraulic_depth_buf
     wb_release_volume_substep = buffers.wb_release_volume_substep
     discharge_vol_sum_inertial = buffers.discharge_vol_sum_inertial
     retention_inflow_limit_sub_buf = buffers.retention_inflow_limit_sub_buf
@@ -2195,9 +2174,11 @@ def _run_inertial_substeps_team(
                     n_threads,
                     n_retention_groups,
                 )
-            min_dt: np.float32 = dt_f32
+            # Three loops over the reaches of the thread: storage, stage, CFL. A
+            # reach reads only its own storage and the discharges, which no thread
+            # writes in this phase, so the result is that of one loop.
             for reach_idx in range(continuity_start, continuity_end):
-                reach_dt: np.float32 = _update_reach_continuity_and_cfl(
+                flow_magnitude_buf[reach_idx] = _update_reach_storage(
                     reach_idx,
                     substep_discharge_m3_s,
                     kinematic_inflow_rate,
@@ -2211,18 +2192,33 @@ def _run_inertial_substeps_team(
                     inertial_up_reach_idx,
                     inertial_up_offsets,
                     inertial_up_indices,
+                    wb_release_volume_substep,
+                    discharge_vol_sum_inertial,
+                    dt_substep,
+                    inv_dt_substep,
+                    inv_dt_macro,
+                )
+            for reach_idx in range(continuity_start, continuity_end):
+                reach_stage, reach_hydraulic_depth = _compute_reach_stage_and_cfl_depth(
+                    reach_idx,
+                    np.float32(river_storage_m3_inertial[reach_idx]),
                     geom_inbank,
                     geom_floodplain_areas,
                     geom_floodplain_widths,
-                    geom_cfl,
-                    wb_release_volume_substep,
-                    discharge_vol_sum_inertial,
-                    stage_buf,
-                    dt_substep,
-                    dt_f32,
-                    inv_dt_substep,
-                    inv_dt_macro,
-                    min_dt,
+                )
+                stage_buf[reach_idx] = reach_stage
+                hydraulic_depth_buf[reach_idx] = reach_hydraulic_depth
+            min_dt: np.float32 = dt_f32
+            for reach_idx in range(continuity_start, continuity_end):
+                reach_dt: np.float32 = _reach_cfl_dt_if_below(
+                    reach_idx=reach_idx,
+                    total_flow_rate=flow_magnitude_buf[reach_idx],
+                    h_vol=hydraulic_depth_buf[reach_idx],
+                    geom_inbank=geom_inbank,
+                    geom_cfl=geom_cfl,
+                    dt_f32=dt_f32,
+                    geom_floodplain_widths=geom_floodplain_widths,
+                    bound=min_dt,
                 )
                 if reach_dt < min_dt:
                     min_dt = reach_dt

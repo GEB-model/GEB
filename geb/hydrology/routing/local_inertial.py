@@ -749,6 +749,8 @@ class LocalInertial:
         self._substep_buffers: SubstepBuffers = SubstepBuffers(
             stage_buf=self._stage_buf,
             min_dt_buf=np.empty(n_inertial, dtype=np.float32),
+            flow_magnitude_buf=np.empty(n_inertial, dtype=np.float32),
+            hydraulic_depth_buf=np.empty(n_inertial, dtype=np.float32),
             wb_release_volume_substep=np.empty(n_inertial, dtype=np.float32),
             total_flow_rate_buf=np.empty(n_inertial, dtype=np.float32),
             discharge_vol_sum_inertial=np.empty(n_inertial, dtype=np.float32),

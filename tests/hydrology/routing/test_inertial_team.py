@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 from numba import njit
 
-from geb.geb_types import ArrayFloat32, ArrayInt32
+from geb.geb_types import ArrayFloat32, ArrayFloat64, ArrayInt32, TwoDArrayFloat32
 from geb.hydrology.routing.geometry import (
     FLOODPLAIN_PROFILE_DEPTHS,
     GEOM_CFL_CONSTANT,
@@ -34,6 +34,7 @@ from geb.hydrology.routing.geometry import (
 from geb.hydrology.routing.inertial_kernel import (
     SubstepBuffers,
     _apply_confluence_inflow_scale,
+    _compute_reach_stage_and_cfl_depth,
     _compute_stage_from_storage_inertial,
     _confluence_inflow_scale,
     _evaluate_reach_cfl_dt_from_depth,
@@ -42,12 +43,12 @@ from geb.hydrology.routing.inertial_kernel import (
     _release_waterbody_substep,
     _route_retention_link,
     _solve_reach_momentum,
-    _update_reach_continuity_and_cfl,
     _waterbody_stage,
     run_inertial_substeps,
 )
 from geb.hydrology.routing.solver import (
     Q_POW_0_6_UPPER_BY_EXPONENT,
+    as_unsigned_index,
     evaluate_discharge_pow_0_6,
     float32_exponent_bits,
 )
@@ -224,6 +225,8 @@ def _build_state() -> dict:
     buffers: SubstepBuffers = SubstepBuffers(
         stage_buf=np.zeros(n + N_WATERBODIES, dtype=np.float32),
         min_dt_buf=np.zeros(n, dtype=np.float32),
+        flow_magnitude_buf=np.zeros(n, dtype=np.float32),
+        hydraulic_depth_buf=np.zeros(n, dtype=np.float32),
         wb_release_volume_substep=np.zeros(n, dtype=np.float32),
         total_flow_rate_buf=np.zeros(n, dtype=np.float32),
         discharge_vol_sum_inertial=np.zeros(n, dtype=np.float32),
@@ -261,6 +264,154 @@ def _build_state() -> dict:
         "ret": ret,
         "buffers": buffers,
     }
+
+
+@njit
+def _update_reach_continuity_and_cfl_in_one_loop(
+    reach_idx: int,
+    substep_discharge_m3_s: ArrayFloat32,
+    kinematic_inflow_rate: ArrayFloat32,
+    sideflow_m3_inertial: ArrayFloat32,
+    evaporation_m3_inertial: ArrayFloat32,
+    transmission_loss_m3_inertial: ArrayFloat32,
+    river_storage_m3_inertial: ArrayFloat64,
+    over_abstraction_m3_inertial: ArrayFloat32,
+    actual_evaporation_m3_inertial: ArrayFloat32,
+    actual_transmission_loss_m3_inertial: ArrayFloat32,
+    inertial_up_reach_idx: ArrayInt32,
+    inertial_up_offsets: ArrayInt32,
+    inertial_up_indices: ArrayInt32,
+    geom_inbank: TwoDArrayFloat32,
+    geom_floodplain_areas: TwoDArrayFloat32,
+    geom_floodplain_widths: TwoDArrayFloat32,
+    geom_cfl: TwoDArrayFloat32,
+    wb_release_volume_substep: ArrayFloat32,
+    discharge_vol_sum_inertial: ArrayFloat32,
+    stage_buf: ArrayFloat32,
+    dt_substep: np.float32,
+    dt_f32: np.float32,
+    inv_dt_substep: np.float32,
+    inv_dt_macro: np.float32,
+    cfl_bound: np.float32,
+) -> np.float32:
+    """Storage, stage and CFL timestep of one reach in one go.
+
+    The continuity update as it was before the team kernel split it into three loops
+    over the reaches (storage, stage, CFL timestep); kept here as the reference.
+
+    Returns:
+        The CFL timestep of the reach, or the bound if it cannot be below it (s).
+    """
+    r = as_unsigned_index(reach_idx)
+    upstream_reach_idx: int = inertial_up_reach_idx[r]
+    incoming_upstream_inertial: np.float32 = np.float32(0.0)
+    rev_outflow_upstream: np.float32 = np.float32(0.0)
+
+    if upstream_reach_idx >= 0:
+        q_up: np.float32 = substep_discharge_m3_s[as_unsigned_index(upstream_reach_idx)]
+        if q_up >= np.float32(0.0):
+            incoming_upstream_inertial += q_up
+        else:
+            rev_outflow_upstream += -q_up
+    elif upstream_reach_idx < -1:
+        for idx in range(-upstream_reach_idx - 2, inertial_up_offsets[reach_idx + 1]):
+            q_up = substep_discharge_m3_s[as_unsigned_index(inertial_up_indices[idx])]
+            if q_up >= np.float32(0.0):
+                incoming_upstream_inertial += q_up
+            else:
+                rev_outflow_upstream += -q_up
+
+    outflow_rate: np.float32 = substep_discharge_m3_s[r]
+    if outflow_rate >= np.float32(0.0):
+        outflow_downstream: np.float32 = outflow_rate
+        incoming_downstream_rev: np.float32 = np.float32(0.0)
+    else:
+        outflow_downstream = np.float32(0.0)
+        incoming_downstream_rev = -outflow_rate
+
+    incoming_kinematic: np.float32 = kinematic_inflow_rate[r]
+    wb_inflow_rate: np.float32 = wb_release_volume_substep[r] * inv_dt_substep
+
+    sideflow_rate: np.float32 = sideflow_m3_inertial[r] * inv_dt_macro
+    if sideflow_rate >= np.float32(0.0):
+        sideflow_in: np.float32 = sideflow_rate
+        sideflow_out: np.float32 = np.float32(0.0)
+    else:
+        sideflow_in = np.float32(0.0)
+        sideflow_out = -sideflow_rate
+
+    inflow_rate: np.float32 = (
+        incoming_kinematic + incoming_upstream_inertial - rev_outflow_upstream
+    )
+    net_flow_volume: np.float32 = (
+        inflow_rate - outflow_rate
+    ) * dt_substep + wb_release_volume_substep[r]
+    sideflow_volume: np.float32 = sideflow_rate * dt_substep
+    current_storage: float = river_storage_m3_inertial[r]
+
+    if sideflow_volume < np.float32(0.0):
+        abstraction_demand: np.float32 = -sideflow_volume
+        available_for_abstraction: np.float32 = max(
+            np.float32(current_storage) + net_flow_volume, np.float32(0.0)
+        )
+        if abstraction_demand > available_for_abstraction:
+            over_abstraction_m3_inertial[r] += (
+                abstraction_demand - available_for_abstraction
+            )
+            sideflow_volume = -available_for_abstraction
+
+    new_storage: float = max(
+        current_storage + float(net_flow_volume + sideflow_volume), 0.0
+    )
+
+    evaporation_volume: np.float32 = (
+        evaporation_m3_inertial[r] * inv_dt_macro
+    ) * dt_substep
+    actual_evaporation: np.float32 = min(evaporation_volume, np.float32(new_storage))
+    actual_evaporation_m3_inertial[r] += actual_evaporation
+    new_storage = max(new_storage - float(actual_evaporation), 0.0)
+
+    trans_loss_volume: np.float32 = (
+        transmission_loss_m3_inertial[r] * inv_dt_macro
+    ) * dt_substep
+    actual_trans_loss: np.float32 = min(trans_loss_volume, np.float32(new_storage))
+    actual_transmission_loss_m3_inertial[r] += actual_trans_loss
+    new_storage = max(new_storage - float(actual_trans_loss), 0.0)
+
+    river_storage_m3_inertial[r] = new_storage
+    discharge_vol_sum_inertial[r] += outflow_rate * dt_substep
+
+    reach_volume: np.float32 = np.float32(new_storage)
+    stage, h_vol = _compute_reach_stage_and_cfl_depth(
+        reach_idx,
+        reach_volume,
+        geom_inbank,
+        geom_floodplain_areas,
+        geom_floodplain_widths,
+    )
+    stage_buf[r] = stage
+
+    total_incoming_rate: np.float32 = (
+        incoming_kinematic
+        + incoming_upstream_inertial
+        + incoming_downstream_rev
+        + wb_inflow_rate
+        + sideflow_in
+    )
+    total_outgoing_rate: np.float32 = (
+        outflow_downstream + rev_outflow_upstream + sideflow_out
+    )
+    flow_mag: np.float32 = max(total_incoming_rate, total_outgoing_rate)
+    return _reach_cfl_dt_if_below(
+        reach_idx=reach_idx,
+        total_flow_rate=flow_mag,
+        h_vol=h_vol,
+        geom_inbank=geom_inbank,
+        geom_cfl=geom_cfl,
+        dt_f32=dt_f32,
+        geom_floodplain_widths=geom_floodplain_widths,
+        bound=cfl_bound,
+    )
 
 
 @njit
@@ -456,7 +607,9 @@ def _serial_reference(
             )
         min_dt: np.float32 = dt_f32
         for reach in range(n_inertial):
-            reach_dt = _update_reach_continuity_and_cfl(
+            # storage, stage and CFL timestep of one reach after the other (the team
+            # kernel runs them as three loops over the reaches of a thread)
+            reach_dt = _update_reach_continuity_and_cfl_in_one_loop(
                 reach,
                 substep_discharge_m3_s,
                 kinematic_inflow_rate,
@@ -513,6 +666,9 @@ def _arrays(state: dict) -> dict[str, np.ndarray]:
             out[name] = value
         elif hasattr(value, "_fields"):
             for field, array in value._asdict().items():
+                # scratch arrays of the team kernel that the reference does not use
+                if field in ("flow_magnitude_buf", "hydraulic_depth_buf"):
+                    continue
                 if isinstance(array, np.ndarray):
                     out[f"{name}.{field}"] = array
     return out
