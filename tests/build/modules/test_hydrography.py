@@ -537,7 +537,7 @@ def test_setup_floodplains_method() -> None:
     mock_model.grid = {
         "idxs_outflow": idxs_outflow,
         "routing/river_ids": river_ids,
-        "routing/dem_water_surface_elevation_m": xr.DataArray(
+        "routing/river_surface_elevation_m": xr.DataArray(
             np.array([[np.nan, 4.0], [np.nan, 2.0]], dtype=np.float32),
             coords=cell_area.coords,
             dims=cell_area.dims,
