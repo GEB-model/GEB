@@ -22,6 +22,7 @@ VERSION_UPDATES: dict[str, list[str]] = {
         "[update-method;setup_bankfull_return_period]",
         "[update-method;setup_poorly_drained_soil]",
         "[update-method;setup_weathered_rock]",
+        "[update-method;setup_flood_protection_standards]",
     ],
     "1.0.0b39": [
         "[manual] Fully replace your model config with the new format as shown in the examples (geb/reasonable_default_config.yml lists every key). Define the study region in a separate 'region.yml' instead of 'model.yml'. The flood protection rule is now set in model.yml (hydrology.routing.flood_protection) instead of in setup_flood_protection_standards.",
