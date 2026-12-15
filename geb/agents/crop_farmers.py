@@ -3262,15 +3262,16 @@ class CropFarmers(AgentBaseClass):
                 b = 0.0
                 a_array[g] = a
                 b_array[g] = b
-                print(
-                    "GROUP_CONSTANT_Y_FALLBACK",
-                    f"date={self.model.current_time}",
-                    f"run={self.model.run_name}",
-                    f"group={g}",
-                    f"n_farmers={len(agent_idx)}",
-                    f"n_valid_years={len(Xv)}",
-                    f"constant_y={a}",
-                    flush=True,
+                self._constant_y_events = getattr(self, "_constant_y_events", 0) + 1
+                self._constant_y_farmer_events = (
+                    getattr(self, "_constant_y_farmer_events", 0) + len(agent_idx)
+                )
+                self.model.logger.warning(
+                    f"GROUP_CONSTANT_Y_FALLBACK date={self.model.current_time} "
+                    f"run={self.model.run_name} group={g} n_farmers={len(agent_idx)} "
+                    f"n_valid_years={len(Xv)} constant_y={a} "
+                    f"events_so_far={self._constant_y_events} "
+                    f"farmer_events_so_far={self._constant_y_farmer_events}"
                 )
                 continue
 
