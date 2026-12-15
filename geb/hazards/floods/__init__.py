@@ -273,8 +273,8 @@ class Floods(Module):
         self,
         name: str,
         all_rivers: gpd.GeoDataFrame,
-        domain: gdp.GeoDataFrame,
         subbasins: gpd.GeoDataFrame,
+        domain: gpd.GeoDataFrame | None = None,
         coastal: bool = False,
         low_elevation_coastal_zone_mask: gpd.GeoDataFrame | None = None,
         coastal_boundary_exclude_mask: gpd.GeoDataFrame | None = None,
@@ -288,9 +288,11 @@ class Floods(Module):
 
         Args:
             name: Name of the SFINCS model (used for the model root directory).
-            subbasins: The subbasins to build the SFINCS model for. The model domain is defined based on the subbasins.
+            subbasins: The subbasins to build the SFINCS model for. Only the rivers of these subbasins are forced.
             all_rivers: All rivers in the area. In contrast to the subbasins, these rivers are not used to define the model domain,
                 but are only used to get the river geometries and attributes for the rivers that are included in the model domain based on the subbasins variable.
+            domain: The subbasins that span the model domain, e.g., the subbasins and their adjacent subbasins.
+                The subbasins are always part of the domain. If None, the model domain is the subbasins.
             coastal: Whether to only include coastal areas in the model.
             low_elevation_coastal_zone_mask: A GeoDataFrame defining the low elevation coastal zone to set as active cells.
             coastal_boundary_exclude_mask: GeoDataFrame defining the areas to exclude from the coastal model boundary cells.
@@ -304,8 +306,8 @@ class Floods(Module):
         )
 
         sfincs_model.build(
-            domain=domain,
             subbasins=subbasins,
+            domain=domain,
             DEMs=self.DEM_config,
             rivers=all_rivers,
             mannings=self.mannings,
@@ -737,12 +739,16 @@ class Floods(Module):
         # load model settings
         coastal_only = self.config["coastal_only"]
 
-        # load the subbasin geometry for the model domain
-        subbasins = read_geom(self.model.files["geom"]["routing/subbasins"])
+        # load the subbasin geometry for the model domain. All subbasins are kept, as
+        # the downstream and adjacent subbasins of a simulated subbasin may not be
+        # part of the selected subbasins.
+        all_subbasins: gpd.GeoDataFrame = read_geom(
+            self.model.files["geom"]["routing/subbasins"]
+        )
+        subbasins: gpd.GeoDataFrame = all_subbasins
         subbasins_of_interest: Literal["all"] | Literal["auto"] | list[int] = deepcopy(
             self.config["subbasins"]
         )
-        subbasins_in_model = subbasins.copy()
         if isinstance(subbasins_of_interest, list) and subbasins_of_interest != "auto":
             # filter subbasins to only those in the list
             subbasins = subbasins[subbasins.index.isin(subbasins_of_interest)].copy()
@@ -851,53 +857,52 @@ class Floods(Module):
 
         inland_model_names: list[str] = []
         for subbasin_id, subbasin in riverine_active_subbasin.iterrows():
-            # get upstream basin 
-            upstream_ids = rivers[rivers["downstream_ID"] == subbasin_id].index
-            downstream_basin = rivers.loc[subbasin_id]["downstream_ID"]
-            assert downstream_basin != None
-            if not (downstream_basin in subbasins.index or downstream_basin == -1):
-                all_subbasins = read_geom(self.model.files["geom"]["routing/subbasins"])
-                region_subbasins = all_subbasins[
-                    all_subbasins.index.isin([subbasin_id, downstream_basin])
-                ].copy()
-                if not downstream_basin in all_subbasins.index:
-                    downstream_basin = (
-                        -1
-                    )  # set to -1 if downstream basin is not in the subbasins file
-                    self.model.logger.warning(
-                        f"Downstream basin {downstream_basin} for subbasin {subbasin_id} is not in the subbasins file. Setting downstream basin to -1 (assuming coastal outflow). This may lead to incorrect results if the downstream basin is actually a river basin."
-                    )
-            else:
-                region_subbasins = subbasins[
-                    subbasins.index.isin([subbasin_id, downstream_basin])
-                ].copy()
+            downstream_basin = rivers.at[subbasin_id, "downstream_ID"]
+            if downstream_basin != -1 and downstream_basin not in all_subbasins.index:
+                self.model.logger.warning(
+                    f"Downstream basin {downstream_basin} for subbasin {subbasin_id} is not in the subbasins file. Setting downstream basin to -1 (assuming coastal outflow). This may lead to incorrect results if the downstream basin is actually a river basin."
+                )
+                downstream_basin = -1
 
             # if there is no downstream basin, no inland model is built
             if downstream_basin == -1:
                 continue
 
+            # the simulated subbasins: the subbasin and its downstream basin
+            region_subbasins = all_subbasins[
+                all_subbasins.index.isin([subbasin_id, downstream_basin])
+            ].copy()
             region_rivers = rivers.copy()
 
             # mark the downstream basin as downstream outflow subbasin
             region_subbasins.at[downstream_basin, "is_downstream_outflow"] = True
             region_rivers.at[downstream_basin, "is_downstream_outflow"] = True
 
-            # get the subbasins adjecent to the subbasin of interest
-            idx = subbasins_in_model.sindex.query(subbasin.geometry, predicate="touches")
-            neighbors = subbasins_in_model.iloc[idx]
-            # filter out upstream IDs
-            neighbors = neighbors[~neighbors.index.isin(upstream_ids)]
-            # add the original subbasin to the domain
-            domain = pd.concat([neighbors, subbasins_in_model.loc[[subbasin_id]]])
+            # Extend the model domain with the subbasins adjacent to the subbasin of
+            # interest, so that the flood plain is not cut off at the subbasin border.
+            # Upstream subbasins are excluded, as their discharge enters through the
+            # inflow of the subbasin. The adjacent subbasins only extend the domain:
+            # their rivers are not forced and they are not part of the flood map.
+            upstream_ids = rivers.index[rivers["downstream_ID"] == subbasin_id]
+            adjacent_subbasins: gpd.GeoDataFrame = all_subbasins.iloc[
+                all_subbasins.sindex.query(subbasin.geometry, predicate="touches")
+            ]
+            domain: gpd.GeoDataFrame = all_subbasins[
+                all_subbasins.index.isin(region_subbasins.index)
+                | (
+                    all_subbasins.index.isin(adjacent_subbasins.index)
+                    & ~all_subbasins.index.isin(upstream_ids)
+                )
+            ]
 
             sfincs_inland_root_model: SFINCSRootModel = self.build(
                 name=f"inland_subbasin_{subbasin_id}",
-                domain = domain,
                 subbasins=region_subbasins,
+                domain=domain,
                 all_rivers=region_rivers,
                 coastal=False,
             )
-            del region_rivers, region_subbasins
+            del region_rivers, region_subbasins, adjacent_subbasins, domain
 
             any_model_rebuilt |= sfincs_inland_root_model.is_build_from_scratch
             model_hashes[sfincs_inland_root_model.name] = (

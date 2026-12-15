@@ -275,6 +275,19 @@ class SFINCSRootModel:
         write_geom(subbasins, self.path / "subbasins.geoparquet")
 
     @property
+    def domain(self) -> gpd.GeoDataFrame:
+        """Gets the subbasins that span the model domain (including the subbasins)."""
+        if not hasattr(self, "_domain"):
+            self._domain = read_geom(self.path / "domain.geoparquet")
+        return self._domain
+
+    @domain.setter
+    def domain(self, domain: gpd.GeoDataFrame) -> None:
+        """Sets the subbasins that span the model domain."""
+        self._domain = domain
+        write_geom(domain, self.path / "domain.geoparquet")
+
+    @property
     def area_of_interest(self) -> xr.DataArray:
         """Gets the area of interest DataArray."""
         if not hasattr(self, "_area_of_interest"):
@@ -305,13 +318,13 @@ class SFINCSRootModel:
     def build(
         self,
         DEMs: list[dict[str, str | Path | xr.DataArray | xr.Dataset]],
-        domain: gpd.GeoDataFrame,
         subbasins: gpd.GeoDataFrame,
         rivers: gpd.GeoDataFrame,
         mannings: xr.DataArray,
         subgrid: bool,
         grid_size_multiplier: int,
         nr_subgrid_pixels: int | None,
+        domain: gpd.GeoDataFrame | None = None,
         coastal: bool = False,
         low_elevation_coastal_zone_mask: gpd.GeoDataFrame | None = None,
         coastal_boundary_exclude_mask: gpd.GeoDataFrame | None = None,
@@ -327,7 +340,9 @@ class SFINCSRootModel:
 
         Args:
             DEMs: List of DEM datasets to use for the model. Should be a list of dictionaries with 'path' and 'name' keys.
-            subbasins: A GeoDataFrame defining the subbasins of interest.
+            subbasins: A GeoDataFrame defining the subbasins that are simulated. Only the
+                rivers of these subbasins are forced, and only these subbasins (except
+                downstream outflow subbasins) are part of the area of interest.
             rivers: A GeoDataFrame containing river segments, with the channel of each
                 river from the routing: 'width', 'depth', 'manning' and 'shape_exponent'
                 (power-law exponent of the cross-section, 0.5: parabolic). With subgrid,
@@ -343,6 +358,10 @@ class SFINCSRootModel:
                 None: the subgrid has the resolution of the DEM (grid_size_multiplier
                 pixels per cell). A larger number gives a subgrid finer than the DEM;
                 the elevation is then interpolated (bilinear) to the subgrid.
+            domain: Subbasins that span the model domain: the extent of the grid, the
+                DEMs and the flood plain. The subbasins are always part of the domain;
+                other subbasins in the domain (e.g., adjacent subbasins) are not forced.
+                If None, the domain is the subbasins.
             coastal: Whether to set up coastal boundary conditions. Defaults to False.
             low_elevation_coastal_zone_mask: A GeoDataFrame defining the low elevation coastal zone to set as active cells.
             coastal_boundary_exclude_mask: A GeoDataFrame defining areas to exclude from the coastal boundary condition cells.
@@ -423,6 +442,19 @@ class SFINCSRootModel:
 
         self.outflow_boundary_width_m = outflow_boundary_width_m
 
+        # The domain always contains the subbasins. The subbasins are put last, so
+        # that they take precedence over the other subbasins on shared border cells
+        # when the domain is burned into the grid.
+        if domain is None:
+            domain = subbasins
+        else:
+            domain = pd.concat(
+                [
+                    domain[~domain.index.isin(subbasins.index)].to_crs(subbasins.crs),
+                    subbasins,
+                ]
+            )  # ty:ignore[invalid-assignment]
+
         mask: xr.DataArray = self.create_mask(
             DEMs=DEMs,
             subbasins=domain,
@@ -430,28 +462,35 @@ class SFINCSRootModel:
         )
 
         subbasins: gpd.GeoDataFrame = subbasins.to_crs(mask.rio.crs)
+        domain: gpd.GeoDataFrame = domain.to_crs(mask.rio.crs)
         rivers: gpd.GeoDataFrame = rivers.to_crs(mask.rio.crs)
 
         self.logger.info(
-            f"Starting SFINCS model build for subbasins {subbasins.index.tolist()}"
+            f"Starting SFINCS model build for subbasins {subbasins.index.tolist()} "
+            f"in domain {domain.index.tolist()}"
         )
         # build base model
         sf: SfincsModel = SfincsModel(root=str(self.path), mode="w+", write_gis=True)
         self.sfincs_model = sf
 
         # we need this later to exclude these subbasins from the area of interest
-        subbasins_of_interest = domain[
-            (~domain.index.isin(rivers[rivers["is_downstream_outflow"]].index))
+        subbasins_of_interest = subbasins[
+            (~subbasins.index.isin(rivers[rivers["is_downstream_outflow"]].index))
         ].index.tolist()
 
-        self.subbasins, subbasins_burned = self.burn_and_align_subbasins(
+        # The burned raster holds the ID of each subbasin in the domain. Only the
+        # subbasins are kept in self.subbasins, as the active (forced) rivers are
+        # derived from them.
+        self.domain, subbasins_burned = self.burn_and_align_subbasins(
             subbasins=domain, mask=mask
         )
+        self.subbasins = self.domain[self.domain.index.isin(subbasins.index)]
         self.subbasins.to_parquet(self.path / "subbasins_processed.geoparquet")
 
-        # delete mask and subbasins to ensure we don't accidentally use them later
+        # delete mask, subbasins and domain to ensure we don't accidentally use them later
         del mask
         del subbasins
+        del domain
 
         resolution: tuple[float, float] = subbasins_burned.rio.resolution()
         if abs(abs(resolution[0]) - abs(resolution[1])) > 1e-7:
@@ -496,11 +535,11 @@ class SFINCSRootModel:
         del rivers
 
         flood_plain: gpd.GeoDataFrame = self.get_flood_plain()
-        # Clip the flood plain (incl. the river buffer) to the modelled subbasins,
+        # Clip the flood plain (incl. the river buffer) to the model domain,
         # so no active cells end up on interpolated elevation outside the DEM coverage.
-        subbasin_area = self.subbasins.to_crs(flood_plain.crs).union_all()
-        flood_plain = flood_plain[flood_plain.intersects(subbasin_area)].copy()
-        flood_plain["geometry"] = flood_plain.intersection(subbasin_area)
+        domain_area = self.domain.to_crs(flood_plain.crs).union_all()
+        flood_plain = flood_plain[flood_plain.intersects(domain_area)].copy()
+        flood_plain["geometry"] = flood_plain.intersection(domain_area)
 
         # Keep only polygonal parts; grazing intersections give lines/points whose
         # union has no boundary, which breaks calculate_outflow_conditions.
@@ -829,6 +868,7 @@ class SFINCSRootModel:
 
         write_geom(self.rivers, self.path / "rivers.geoparquet")
         write_geom(self.subbasins, self.path / "subbasins.geoparquet")
+        write_geom(self.domain, self.path / "domain.geoparquet")
         write_zarr(
             self.area_of_interest,
             self.path / "area_of_interest.zarr",
@@ -993,9 +1033,9 @@ class SFINCSRootModel:
         return subbasins, subbasins_burned
 
     def plot_rivers(self) -> None:
-        """Plots the rivers and subbasins boundary and saves to file."""
+        """Plots the rivers and model domain boundary and saves to file."""
         fig, ax = plt.subplots(figsize=(10, 10))
-        self.subbasins.boundary.plot(ax=ax, color="black")
+        self.domain.boundary.plot(ax=ax, color="black")
 
         # in coastal areas, there may be no active rivers
         if not self.active_rivers.empty:
@@ -1027,7 +1067,7 @@ class SFINCSRootModel:
                 crs=self.mask.rio.crs,
             )
             write_geom(self.rivers, self.path / "debug_rivers.geoparquet")
-            write_geom(self.subbasins, self.path / "debug_region.geoparquet")
+            write_geom(self.domain, self.path / "debug_region.geoparquet")
 
             outflow_gdf = gpd.GeoDataFrame({"geometry": [outflow_point]}, crs=self.crs)
             write_geom(outflow_gdf, self.path / "debug_outflow_point.geoparquet")
@@ -1374,7 +1414,7 @@ class SFINCSRootModel:
             The flood plain as a GeoDataFrame.
         """
         subbasins_raster: xr.DataArray = rasterize_like(
-            gdf=self.subbasins,
+            gdf=self.domain,
             raster=self.elevation,
             dtype=np.uint8,
             nodata=0,
@@ -1661,7 +1701,7 @@ class SFINCSRootModel:
         self,
         DEMs: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Filter and clip DEM datasets to the subbasins area of interest for SFINCS.
+        """Filter and clip DEM datasets to the model domain for SFINCS.
 
         Args:
             DEMs: List of DEM configurations containing an 'elevation' dataset.
@@ -1670,18 +1710,16 @@ class SFINCSRootModel:
             List of cleaned, clipped DEM configurations with 'elevation' and 'da'.
 
         Raises:
-            ValueError: If none of the provided DEMs overlap with the subbasins.
+            ValueError: If none of the provided DEMs overlap with the model domain.
         """
-        # The DEMs are clipped to the subbasins with a margin, so that active cells on the
-        # border of the subbasins (coarse cells, the outflow boundary) have elevation.
+        # The DEMs are clipped to the model domain with a margin, so that active cells on the
+        # border of the domain (coarse cells, the outflow boundary) have elevation.
         clip_area: gpd.GeoDataFrame = gpd.GeoDataFrame(
             geometry=[
-                self.subbasins.to_crs(self.utm_zone)
-                .union_all()
-                .buffer(DEM_CLIP_MARGIN_M)
+                self.domain.to_crs(self.utm_zone).union_all().buffer(DEM_CLIP_MARGIN_M)
             ],
             crs=self.utm_zone,
-        ).to_crs(self.subbasins.crs)
+        ).to_crs(self.domain.crs)
 
         DEMs_in_area_of_interest: list[dict[str, Any]] = []
         for raw_dem in DEMs:
@@ -1689,16 +1727,16 @@ class SFINCSRootModel:
             assert isinstance(DEM["elevation"], xr.Dataset), (
                 "DEM must contain an 'elevation' key with an xarray Dataset"
             )
-            # DEM bounds in the CRS of the subbasins (DEMs may be in a projected CRS)
-            DEM_bounds = DEM["elevation"].rio.transform_bounds(self.subbasins.crs)
-            subbasin_bounds = self.subbasins.total_bounds
+            # DEM bounds in the CRS of the domain (DEMs may be in a projected CRS)
+            DEM_bounds = DEM["elevation"].rio.transform_bounds(self.domain.crs)
+            domain_bounds = self.domain.total_bounds
 
-            # check if any overlap between DEM and subbasins
+            # check if any overlap between DEM and domain
             if not (
-                DEM_bounds[0] <= subbasin_bounds[2]
-                and DEM_bounds[2] >= subbasin_bounds[0]
-                and DEM_bounds[1] <= subbasin_bounds[3]
-                and DEM_bounds[3] >= subbasin_bounds[1]
+                DEM_bounds[0] <= domain_bounds[2]
+                and DEM_bounds[2] >= domain_bounds[0]
+                and DEM_bounds[1] <= domain_bounds[3]
+                and DEM_bounds[3] >= domain_bounds[1]
             ):
                 continue
 
@@ -2276,13 +2314,13 @@ class SFINCSRootModel:
     def close(self) -> None:
         """Closes the SFINCS model and releases its data from memory.
 
-        Cached rivers, subbasins and area of interest are also released. The model
+        Cached rivers, subbasins, domain and area of interest are also released. The model
         can be read again from disk with `read`.
         """
         if self._sfincs_model is not None:
             self._sfincs_model.close()
             self._sfincs_model = None
-        for attribute in ("_rivers", "_subbasins", "_area_of_interest"):
+        for attribute in ("_rivers", "_subbasins", "_domain", "_area_of_interest"):
             self.__dict__.pop(attribute, None)
 
     def __enter__(self) -> SFINCSRootModel:
