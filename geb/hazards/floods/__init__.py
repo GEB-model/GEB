@@ -881,8 +881,8 @@ class Floods(Module):
             # Extend the model domain with the subbasins adjacent to the subbasin of
             # interest, so that the flood plain is not cut off at the subbasin border.
             # Upstream subbasins are excluded, as their discharge enters through the
-            # inflow of the subbasin. The adjacent subbasins only extend the domain:
-            # their rivers are not forced and they are not part of the flood map.
+            # inflow of the subbasin. The rivers of the adjacent subbasins are not
+            # forced, but flooding that spills into them is part of the flood map.
             upstream_ids = rivers.index[rivers["downstream_ID"] == subbasin_id]
             adjacent_subbasins: gpd.GeoDataFrame = all_subbasins.iloc[
                 all_subbasins.sindex.query(subbasin.geometry, predicate="touches")

@@ -341,8 +341,7 @@ class SFINCSRootModel:
         Args:
             DEMs: List of DEM datasets to use for the model. Should be a list of dictionaries with 'path' and 'name' keys.
             subbasins: A GeoDataFrame defining the subbasins that are simulated. Only the
-                rivers of these subbasins are forced, and only these subbasins (except
-                downstream outflow subbasins) are part of the area of interest.
+                rivers of these subbasins are forced.
             rivers: A GeoDataFrame containing river segments, with the channel of each
                 river from the routing: 'width', 'depth', 'manning' and 'shape_exponent'
                 (power-law exponent of the cross-section, 0.5: parabolic). With subgrid,
@@ -359,8 +358,9 @@ class SFINCSRootModel:
                 pixels per cell). A larger number gives a subgrid finer than the DEM;
                 the elevation is then interpolated (bilinear) to the subgrid.
             domain: Subbasins that span the model domain: the extent of the grid, the
-                DEMs and the flood plain. The subbasins are always part of the domain;
-                other subbasins in the domain (e.g., adjacent subbasins) are not forced.
+                DEMs, the flood plain and the area of interest (the downstream outflow
+                subbasins excepted). The subbasins are always part of the domain; other
+                subbasins in the domain (e.g., adjacent subbasins) are not forced.
                 If None, the domain is the subbasins.
             coastal: Whether to set up coastal boundary conditions. Defaults to False.
             low_elevation_coastal_zone_mask: A GeoDataFrame defining the low elevation coastal zone to set as active cells.
@@ -473,9 +473,11 @@ class SFINCSRootModel:
         sf: SfincsModel = SfincsModel(root=str(self.path), mode="w+", write_gis=True)
         self.sfincs_model = sf
 
-        # we need this later to exclude these subbasins from the area of interest
-        subbasins_of_interest = subbasins[
-            (~subbasins.index.isin(rivers[rivers["is_downstream_outflow"]].index))
+        # The area of interest is the whole domain (so flooding that spills into the
+        # adjacent subbasins is part of the flood map), except the downstream outflow
+        # subbasins.
+        subbasins_of_interest = domain[
+            (~domain.index.isin(rivers[rivers["is_downstream_outflow"]].index))
         ].index.tolist()
 
         # The burned raster holds the ID of each subbasin in the domain. Only the
