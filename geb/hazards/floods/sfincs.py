@@ -695,9 +695,13 @@ class SFINCSRootModel:
                         "Custom rivers to burn must have a 'shape_exponent' column (power-law exponent of the channel cross-section, 0.5: parabolic) when using custom rivers"
                     )
             else:
-                active_rivers = self.active_rivers.copy()
-                # iteratively get all outflow rivers from self.rivers
-                to_search = set(active_rivers.index)
+                # Burn the active rivers and the rivers of the other subbasins in the
+                # domain (e.g., adjacent subbasins), so that water that spills into
+                # these subbasins drains through their channels. Then iteratively
+                # add all downstream rivers from self.rivers.
+                to_search = set(self.active_rivers.index) | set(
+                    self.adjacent_rivers.index
+                )
                 rivers_to_burn = to_search.copy()
                 while to_search:
                     current_river = to_search.pop()
@@ -854,7 +858,11 @@ class SFINCSRootModel:
 
         if not rivers_to_burn.empty:
             bed_elevation_grid: xr.DataArray = self.bed_elevation
-            adjacent_river_ids: pd.Index = self.adjacent_rivers.index
+            # Custom rivers are not indexed by the river IDs of the model, so in that
+            # case all rivers with a depth are assumed to be burned.
+            burned_river_ids: pd.Index | None = (
+                rivers_to_burn.index if custom_rivers_to_burn is None else None
+            )
             for river_idx, river in self.rivers[
                 self.rivers["is_outflow_boundary"]
                 & (self.rivers["downstream_ID"] != -1)
@@ -866,16 +874,20 @@ class SFINCSRootModel:
                 bed_elevation: float = bed_elevation_grid[
                     outflow_row, outflow_col
                 ].item()
-                if river_idx in adjacent_river_ids:
-                    # The rivers of adjacent subbasins are not burned and carry no
-                    # forced discharge, so the water level is set at the bed: water
-                    # that spills into these subbasins can leave, while the boundary
-                    # adds no water to the model.
-                    self.rivers.at[river_idx, "outflow_elevation"] = bed_elevation
-                else:
+                is_burned: bool = pd.notna(river["depth"]) and (
+                    burned_river_ids is None or river_idx in burned_river_ids
+                )
+                if is_burned:
+                    # water level at the river surface: the bed plus the river depth
                     self.rivers.at[river_idx, "outflow_elevation"] = (
                         bed_elevation + river["depth"]
                     )
+                else:
+                    # Rivers without a channel (e.g., rivers of adjacent subbasins
+                    # without a width and depth) are not burned, so the water level is
+                    # set at the bed: water can leave, while the boundary adds no
+                    # water to the model.
+                    self.rivers.at[river_idx, "outflow_elevation"] = bed_elevation
 
         sf.write()
 
