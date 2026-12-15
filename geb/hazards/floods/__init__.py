@@ -273,6 +273,7 @@ class Floods(Module):
         self,
         name: str,
         all_rivers: gpd.GeoDataFrame,
+        domain: gdp.GeoDataFrame,
         subbasins: gpd.GeoDataFrame,
         coastal: bool = False,
         low_elevation_coastal_zone_mask: gpd.GeoDataFrame | None = None,
@@ -303,6 +304,7 @@ class Floods(Module):
         )
 
         sfincs_model.build(
+            domain=domain,
             subbasins=subbasins,
             DEMs=self.DEM_config,
             rivers=all_rivers,
@@ -740,6 +742,7 @@ class Floods(Module):
         subbasins_of_interest: Literal["all"] | Literal["auto"] | list[int] = deepcopy(
             self.config["subbasins"]
         )
+        subbasins_in_model = subbasins.copy()
         if isinstance(subbasins_of_interest, list) and subbasins_of_interest != "auto":
             # filter subbasins to only those in the list
             subbasins = subbasins[subbasins.index.isin(subbasins_of_interest)].copy()
@@ -848,6 +851,8 @@ class Floods(Module):
 
         inland_model_names: list[str] = []
         for subbasin_id, subbasin in riverine_active_subbasin.iterrows():
+            # get upstream basin 
+            upstream_ids = rivers[rivers["downstream_ID"] == subbasin_id].index
             downstream_basin = rivers.loc[subbasin_id]["downstream_ID"]
             assert downstream_basin != None
             if not (downstream_basin in subbasins.index or downstream_basin == -1):
@@ -877,8 +882,17 @@ class Floods(Module):
             region_subbasins.at[downstream_basin, "is_downstream_outflow"] = True
             region_rivers.at[downstream_basin, "is_downstream_outflow"] = True
 
+            # get the subbasins adjecent to the subbasin of interest
+            idx = subbasins_in_model.sindex.query(subbasin.geometry, predicate="touches")
+            neighbors = subbasins_in_model.iloc[idx]
+            # filter out upstream IDs
+            neighbors = neighbors[~neighbors.index.isin(upstream_ids)]
+            # add the original subbasin to the domain
+            domain = pd.concat([neighbors, subbasins_in_model.loc[[subbasin_id]]])
+
             sfincs_inland_root_model: SFINCSRootModel = self.build(
                 name=f"inland_subbasin_{subbasin_id}",
+                domain = domain,
                 subbasins=region_subbasins,
                 all_rivers=region_rivers,
                 coastal=False,

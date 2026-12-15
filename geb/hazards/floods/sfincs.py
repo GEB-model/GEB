@@ -305,6 +305,7 @@ class SFINCSRootModel:
     def build(
         self,
         DEMs: list[dict[str, str | Path | xr.DataArray | xr.Dataset]],
+        domain: gpd.GeoDataFrame,
         subbasins: gpd.GeoDataFrame,
         rivers: gpd.GeoDataFrame,
         mannings: xr.DataArray,
@@ -424,7 +425,7 @@ class SFINCSRootModel:
 
         mask: xr.DataArray = self.create_mask(
             DEMs=DEMs,
-            subbasins=subbasins,
+            subbasins=domain,
             grid_size_multiplier=grid_size_multiplier,
         )
 
@@ -439,12 +440,12 @@ class SFINCSRootModel:
         self.sfincs_model = sf
 
         # we need this later to exclude these subbasins from the area of interest
-        subbasins_of_interest = subbasins[
-            (~subbasins.index.isin(rivers[rivers["is_downstream_outflow"]].index))
+        subbasins_of_interest = domain[
+            (~domain.index.isin(rivers[rivers["is_downstream_outflow"]].index))
         ].index.tolist()
 
         self.subbasins, subbasins_burned = self.burn_and_align_subbasins(
-            subbasins=subbasins, mask=mask
+            subbasins=domain, mask=mask
         )
         self.subbasins.to_parquet(self.path / "subbasins_processed.geoparquet")
 
