@@ -854,6 +854,7 @@ class SFINCSRootModel:
 
         if not rivers_to_burn.empty:
             bed_elevation_grid: xr.DataArray = self.bed_elevation
+            adjacent_river_ids: pd.Index = self.adjacent_rivers.index
             for river_idx, river in self.rivers[
                 self.rivers["is_outflow_boundary"]
                 & (self.rivers["downstream_ID"] != -1)
@@ -862,9 +863,19 @@ class SFINCSRootModel:
                     river["outflow_point_xy"],
                     self.mask.rio.transform().to_gdal(),
                 )
-                self.rivers.at[river_idx, "outflow_elevation"] = (
-                    bed_elevation_grid[outflow_row, outflow_col].item() + river["depth"]
-                )
+                bed_elevation: float = bed_elevation_grid[
+                    outflow_row, outflow_col
+                ].item()
+                if river_idx in adjacent_river_ids:
+                    # The rivers of adjacent subbasins are not burned and carry no
+                    # forced discharge, so the water level is set at the bed: water
+                    # that spills into these subbasins can leave, while the boundary
+                    # adds no water to the model.
+                    self.rivers.at[river_idx, "outflow_elevation"] = bed_elevation
+                else:
+                    self.rivers.at[river_idx, "outflow_elevation"] = (
+                        bed_elevation + river["depth"]
+                    )
 
         sf.write()
 
@@ -1051,6 +1062,11 @@ class SFINCSRootModel:
         for downstream-most rivers, or downstream endpoint for internal rivers)
         and retrieves the elevation at that point from the DEM.
 
+        Rivers of the adjacent subbasins in the domain also get an outflow point where
+        they leave the area, when their downstream river is outside the domain, so
+        that water that spills into these subbasins can leave the model. Adjacent
+        rivers that do not cross the area get no outflow point.
+
         Args:
             area: A GeoDataFrame defining the area to consider for outflow point calculation.
                 Typically the subbasins or model area boundary.
@@ -1059,6 +1075,11 @@ class SFINCSRootModel:
             ValueError: if the calculated outflow point is not a single point.
             ValueError: if the calculated outflow point is outside of the model grid.
         """
+        # reset the outflow points, which may have been set in an earlier call with
+        # another area
+        self.rivers["outflow_elevation"] = np.nan
+        self.rivers["outflow_point_xy"] = None
+        self.rivers["is_outflow_boundary"] = False
 
         def export_diagnostics(
             outflow_point: Point | MultiPoint | GeometryCollection,
@@ -1074,26 +1095,32 @@ class SFINCSRootModel:
             outflow_gdf = gpd.GeoDataFrame({"geometry": [outflow_point]}, crs=self.crs)
             write_geom(outflow_gdf, self.path / "debug_outflow_point.geoparquet")
 
-        boundary = area.union_all().boundary
         area_union = area.union_all()
         boundary = area_union.boundary
 
-        if not (
-            self.active_rivers["is_downstream_outflow"]
-            | (self.active_rivers["downstream_ID"] == -1)
-        ).any():
-            raise ValueError(
-                "No outflow rivers found in the model. Please check the river geometries and subbasins boundary."
-            )
-        for river_idx, river in self.active_rivers[
+        active_outflow_rivers: gpd.GeoDataFrame = self.active_rivers[
             self.active_rivers["is_downstream_outflow"]  # any outflow river
             | (
                 self.active_rivers["downstream_ID"] == -1
             )  # or river that flows into ocean
-        ].iterrows():
+        ]
+        if active_outflow_rivers.empty:
+            raise ValueError(
+                "No outflow rivers found in the model. Please check the river geometries and subbasins boundary."
+            )
+        # rivers of adjacent subbasins that flow out of the domain (or into the ocean)
+        adjacent_outflow_rivers: gpd.GeoDataFrame = self.adjacent_rivers[
+            ~self.adjacent_rivers["downstream_ID"].isin(self.domain.index)
+        ]
+
+        for river_idx, river in pd.concat(
+            [active_outflow_rivers, adjacent_outflow_rivers]
+        ).iterrows():
             downstream_river_idx = river["downstream_ID"]
-            if downstream_river_idx == -1:
-                # continue  # skip rivers that flow into ocean, as they don't have an outflow point on the grid
+            is_adjacent_river: bool = river_idx in adjacent_outflow_rivers.index
+            if downstream_river_idx == -1 or is_adjacent_river:
+                # For rivers that flow into the ocean, and rivers of adjacent subbasins,
+                # the outflow point is where the river itself leaves the area.
                 river = river.geometry
 
                 # Last point of river
@@ -1113,8 +1140,13 @@ class SFINCSRootModel:
                     # itself, so that moving "upstream" would go the wrong way
                     # (out of the region). Instead use the last point where the river
                     # crosses the boundary.
+                    crossing = river.intersection(boundary)
+                    if is_adjacent_river and crossing.is_empty:
+                        # the adjacent river is not in the area, so no water can
+                        # leave through it
+                        continue
                     nearest_boundary_point = select_most_downstream_point(
-                        river, river.intersection(boundary)
+                        river, crossing
                     )
 
                 outflow_point = nearest_boundary_point
@@ -1172,7 +1204,10 @@ class SFINCSRootModel:
                             "Calculated outflow point is outside of the model grid. Please check the river geometries and subbasins boundary."
                         )
 
-                self.rivers.at[river_idx, "outflow_elevation"] = 0
+                # sea level for rivers that flow into the ocean. For other rivers, the
+                # outflow elevation is set from the bed elevation once it is known.
+                if downstream_river_idx == -1:
+                    self.rivers.at[river_idx, "outflow_elevation"] = 0
                 self.rivers.at[river_idx, "outflow_point_xy"] = np.array(
                     [
                         outflow_point.x,
@@ -2141,6 +2176,21 @@ class SFINCSRootModel:
         """
         active_subbasin_ids = self.subbasins.index.tolist()
         return self.rivers[self.rivers.index.isin(active_subbasin_ids)]
+
+    @property
+    def adjacent_rivers(self) -> gpd.GeoDataFrame:
+        """Returns a GeoDataFrame of rivers of the other subbasins in the domain.
+
+        These rivers are in the model domain (e.g., adjacent subbasins), but are not
+        forced.
+
+        Returns:
+            A GeoDataFrame of adjacent rivers.
+        """
+        return self.rivers[
+            self.rivers.index.isin(self.domain.index)
+            & ~self.rivers.index.isin(self.subbasins.index)
+        ]
 
     @property
     def active_cells(self) -> xr.DataArray:
