@@ -37,6 +37,7 @@ from tqdm import tqdm
 
 from geb.geb_types import (
     ArrayInt64,
+    TwoDArray,
     TwoDArrayBool,
     TwoDArrayFloat32,
     TwoDArrayFloat64,
@@ -85,7 +86,7 @@ from geb.workflows.river_profiles import (
     river_bed_profiles,
 )
 
-from .workflows.outflow import create_outflow_in_mask
+from .workflows.outflow import create_outflow_in_mask, find_domain_edge_cells
 from .workflows.utils import (
     create_hourly_hydrograph,
     create_hydrograph_from_discharge_shape,
@@ -99,6 +100,27 @@ from .workflows.utils import (
 )
 
 SFINCS_WATER_LEVEL_BOUNDARY = 2
+SFINCS_OUTFLOW_BOUNDARY = 3
+
+
+def get_outflow_subbasin_mask(rivers: pd.DataFrame) -> pd.Series:
+    """Get which rivers are in an outflow subbasin, which holds the river outflow boundary.
+
+    Inland models mark the outflow subbasin, the subbasin on the main river where it
+    leaves the model domain, in the 'is_outflow_subbasin' column. Without this column
+    (e.g., in models built without an extended domain), the downstream outflow
+    subbasins are the outflow subbasins.
+
+    Args:
+        rivers: The rivers, with an 'is_downstream_outflow' column and optionally an
+            'is_outflow_subbasin' column.
+
+    Returns:
+        True for the rivers in an outflow subbasin.
+    """
+    if "is_outflow_subbasin" in rivers.columns:
+        return rivers["is_outflow_subbasin"].fillna(False).astype(bool)
+    return rivers["is_downstream_outflow"].astype(bool)
 
 
 def get_return_period_simulation_name(return_period: int, coastal: bool) -> str:
@@ -333,6 +355,7 @@ class SFINCSRootModel:
         initial_water_level: float | None = 0.0,
         river_surface_profiles: gpd.GeoDataFrame | None = None,
         custom_rivers_to_burn: gpd.GeoDataFrame | None = None,
+        coastline: gpd.GeoDataFrame | None = None,
         overwrite: bool | Literal["auto"] = True,
         write_figures: bool = False,
     ) -> SFINCSRootModel:
@@ -376,6 +399,13 @@ class SFINCSRootModel:
                 dataframe must contain 'width', 'depth', 'manning', 'downstream_ID' and
                 'uparea_m2' columns; their water-surface profile is estimated from the
                 SFINCS elevation.
+            coastline: Lines along the coast of the coastal subbasins in the domain
+                (the parts of their border that they do not share with other
+                subbasins). Only used for inland models. The active cells on the outer
+                edge of the domain along these lines become outflow boundary cells
+                (SFINCS mask 3), through which water that reaches the coast leaves the
+                model. Other edges of the domain stay closed. If None or empty, there
+                are no outflow boundary cells.
             overwrite: Whether to overwrite the existing model if it exists. If 'auto', the model is only rebuilt if the input parameters or code have changed.
             write_figures: Whether to generate and save diagnostic figures.
 
@@ -474,10 +504,10 @@ class SFINCSRootModel:
         self.sfincs_model = sf
 
         # The area of interest is the whole domain (so flooding that spills into the
-        # adjacent subbasins is part of the flood map), except the downstream outflow
-        # subbasins.
+        # adjacent subbasins is part of the flood map), except the outflow subbasins,
+        # whose flooding is affected by the river outflow boundary.
         subbasins_of_interest = domain[
-            (~domain.index.isin(rivers[rivers["is_downstream_outflow"]].index))
+            (~domain.index.isin(rivers.index[get_outflow_subbasin_mask(rivers)]))
         ].index.tolist()
 
         # The burned raster holds the ID of each subbasin in the domain. Only the
@@ -644,6 +674,11 @@ class SFINCSRootModel:
 
             # must be performed BEFORE burning rivers.
             self.setup_river_outflow_boundary()
+            if coastline is not None and not coastline.empty:
+                self.setup_coastline_outflow_boundary(
+                    subbasins_burned=subbasins_burned,
+                    coastline=coastline,
+                )
             # setup boundary observation lines for inland basins.
             self.setup_boundary_observation_lines()
 
@@ -1111,7 +1146,7 @@ class SFINCSRootModel:
         boundary = area_union.boundary
 
         active_outflow_rivers: gpd.GeoDataFrame = self.active_rivers[
-            self.active_rivers["is_downstream_outflow"]  # any outflow river
+            get_outflow_subbasin_mask(self.active_rivers)  # any outflow river
             | (
                 self.active_rivers["downstream_ID"] == -1
             )  # or river that flows into ocean
@@ -1357,14 +1392,69 @@ class SFINCSRootModel:
             assert self.sfincs_model.grid_type == "regular"
             self.mask.values[outflow_mask] = SFINCS_WATER_LEVEL_BOUNDARY
 
+    def setup_coastline_outflow_boundary(
+        self,
+        subbasins_burned: xr.DataArray,
+        coastline: gpd.GeoDataFrame,
+    ) -> None:
+        """Sets outflow boundary cells (SFINCS mask 3) on the coastline of the domain.
+
+        The active cells on the outer edge of the domain along the coastline become
+        outflow boundary cells, through which water that reaches the coast leaves the
+        model (into the sea) but cannot enter it. The coastline is widened by one
+        and a half cell, so that the cells on the edge of the domain are found
+        although the coastline does not follow the cell edges. The water level
+        boundary cells of the river outflow are not changed.
+
+        Must be called after the river outflow boundary is set up and before the
+        boundary observation lines are set up.
+
+        Args:
+            subbasins_burned: The ID of the subbasin of each grid cell, aligned with
+                the model mask, with -1 outside the domain.
+            coastline: Lines along the coast of the coastal subbasins in the domain.
+        """
+        assert self.sfincs_model.grid_type == "regular"
+        cell_size: float = abs(float(self.mask.rio.resolution()[0]))
+        coastline_area: gpd.GeoDataFrame = gpd.GeoDataFrame(
+            geometry=coastline.to_crs(self.mask.rio.crs).buffer(1.5 * cell_size),
+            crs=self.mask.rio.crs,
+        )
+        is_near_coastline: TwoDArrayBool = (
+            rasterize_like(
+                gdf=coastline_area,
+                raster=self.mask,
+                dtype=np.uint8,
+                nodata=0,
+                burn_value=1,
+                all_touched=True,
+            ).values
+            == 1
+        )
+        subbasin_ids: TwoDArray = np.asarray(subbasins_burned.values)
+        edge_cells: TwoDArrayBool = find_domain_edge_cells(
+            mask=self.mask.values,
+            in_domain=subbasin_ids != -1,
+            can_be_edge=is_near_coastline,
+        )
+        self.mask.values[edge_cells] = SFINCS_OUTFLOW_BOUNDARY
+        self.logger.info(
+            f"Set {int(edge_cells.sum())} outflow boundary cells on the coastline of "
+            "the model domain."
+        )
+
     def setup_boundary_observation_lines(self) -> None:
         """Sets up observation lines (cross-sections) along the boundary interface.
 
         Creates SFINCS cross-sections along the shared edges between active cells
-        and water-level boundary cells. Lines are oriented with active
-        cells on the right and boundary cells on the left so that outflow is
-        positive and inflow is negative.
+        and boundary cells (water level and outflow boundary cells). Lines are
+        oriented with active cells on the right and boundary cells on the left so
+        that outflow is positive and inflow is negative.
         """
+        is_boundary_cell: TwoDArrayBool = np.isin(
+            self.mask.values,
+            [SFINCS_WATER_LEVEL_BOUNDARY, SFINCS_OUTFLOW_BOUNDARY],
+        )
         transform = self.mask.rio.transform()
         gdal_transform: tuple[float, float, float, float, float, float] = (
             transform.to_gdal()
@@ -1387,8 +1477,8 @@ class SFINCSRootModel:
             [
                 shape(geom)
                 for geom, _ in rasterio.features.shapes(
-                    (self.mask.values == SFINCS_WATER_LEVEL_BOUNDARY).astype(np.uint8),
-                    mask=(self.mask.values == SFINCS_WATER_LEVEL_BOUNDARY),
+                    is_boundary_cell.astype(np.uint8),
+                    mask=is_boundary_cell,
                     transform=transform,
                     connectivity=4,
                 )

@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from geb.geb_types import TwoDArrayBool, TwoDArrayInt64
+from geb.geb_types import TwoDArray, TwoDArrayBool, TwoDArrayInt64
 
 
 def trace_border_4_connectivity(
@@ -163,3 +163,48 @@ def create_outflow_in_mask(
             outflows[contour_row, contour_col] = True
 
     return outflows
+
+
+def find_domain_edge_cells(
+    mask: TwoDArray,
+    in_domain: TwoDArrayBool,
+    can_be_edge: TwoDArrayBool,
+) -> TwoDArrayBool:
+    """Find the active cells on the outer edge of the model domain.
+
+    A cell is on the outer edge of the domain when it is an active cell (mask 1)
+    that shares a cell face (4-connectivity) with a cell outside the domain, or
+    with the edge of the grid. A cell outside the domain is an inactive cell
+    (mask 0) that is not part of the domain. Inactive cells inside the domain
+    (e.g., hills that are not part of the flood plain) do not make a cell an
+    edge cell, and neither do active cells outside the domain (e.g., the
+    outflow boundary that extends beyond the domain).
+
+    Args:
+        mask: SFINCS mask (0: inactive, 1: active, 2 and higher: boundary cells).
+        in_domain: True for cells inside the model domain.
+        can_be_edge: True for cells that may become edge cells, e.g., the cells of
+            the subbasins whose border with the outside world is open.
+
+    Returns:
+        True for the active cells inside the domain that are on its outer edge and
+            may be edge cells.
+
+    Raises:
+        ValueError: If the shapes of mask, in_domain and can_be_edge differ.
+    """
+    if mask.shape != in_domain.shape or mask.shape != can_be_edge.shape:
+        raise ValueError(
+            "mask, in_domain and can_be_edge must have the same shape, got "
+            f"{mask.shape}, {in_domain.shape} and {can_be_edge.shape}."
+        )
+    is_outside_domain: TwoDArrayBool = (mask == 0) & ~in_domain
+    # cells beyond the edge of the grid are outside the domain
+    padded: TwoDArrayBool = np.pad(is_outside_domain, 1, constant_values=True)
+    has_outside_neighbour: TwoDArrayBool = (
+        padded[:-2, 1:-1]  # north
+        | padded[2:, 1:-1]  # south
+        | padded[1:-1, :-2]  # west
+        | padded[1:-1, 2:]  # east
+    )
+    return (mask == 1) & in_domain & can_be_edge & has_outside_neighbour

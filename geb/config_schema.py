@@ -140,6 +140,16 @@ class FloodsConfig(BaseModel):
     coastal_only: bool = Field(
         ..., description="Whether to simulate coastal floods only."
     )
+    domain_maximum_height_above_river_m: float = Field(
+        ...,
+        ge=0.0,
+        description="Inland flood models: the domain grows from the simulated subbasin (and its downstream subbasin) with the surrounding subbasins into which water can spill, i.e., whose border with the domain has a low point (5th percentile of the elevation along the border) at most this height above the bankfull water level of the nearest point of the simulated rivers (m). This is repeated until no subbasin is added. Changing it rebuilds the inland SFINCS models (with overwrite 'auto').",
+    )
+    domain_maximum_distance_m: float | None = Field(
+        ...,
+        gt=0.0,
+        description="Inland flood models: the maximum distance between the simulated subbasins and the nearest point of a subbasin that is added to the domain (m). null: no limit. Limits the size of the domain on large, flat flood plains. Changing it rebuilds the inland SFINCS models (with overwrite 'auto').",
+    )
     write_figures: bool = Field(
         ..., description="Whether to generate and save diagnostic figures."
     )

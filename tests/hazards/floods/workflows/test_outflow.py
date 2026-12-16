@@ -4,7 +4,10 @@ import numpy as np
 import pytest
 
 from geb.geb_types import TwoDArrayBool
-from geb.hazards.floods.workflows.outflow import create_outflow_in_mask
+from geb.hazards.floods.workflows.outflow import (
+    create_outflow_in_mask,
+    find_domain_edge_cells,
+)
 
 
 @pytest.fixture
@@ -141,3 +144,69 @@ def test_create_outflow_in_mask_not_on_border() -> None:
 
     with pytest.raises(ValueError):
         create_outflow_in_mask(mask, row, col, width_cells)
+
+
+def test_find_domain_edge_cells() -> None:
+    """Test that only the active cells bordering the outside of the domain are edge cells.
+
+    The domain is the whole grid except the last column. Inactive cells inside the
+    domain (a hole) do not make their neighbours edge cells, active cells outside
+    the domain (an outflow bulge) are not edge cells and do not make their
+    neighbours edge cells, and boundary cells (mask 2) are left unchanged.
+    """
+    mask: np.ndarray = np.array(
+        [
+            [1, 1, 1, 1, 0],
+            [1, 0, 1, 1, 1],
+            [1, 1, 1, 2, 0],
+            [1, 1, 1, 1, 0],
+        ],
+        dtype=np.uint8,
+    )
+    in_domain: TwoDArrayBool = np.ones(mask.shape, dtype=bool)
+    in_domain[:, 4] = False
+    can_be_edge: TwoDArrayBool = np.ones(mask.shape, dtype=bool)
+
+    edge: TwoDArrayBool = find_domain_edge_cells(mask, in_domain, can_be_edge)
+
+    expected: TwoDArrayBool = np.array(
+        [
+            # the top row borders the edge of the grid, and (0, 3) also the outside
+            [True, True, True, True, False],
+            # (1, 0) borders the grid edge; (1, 2) borders only the hole; (1, 3)
+            # borders the active bulge outside the domain; the bulge is not an edge
+            [True, False, False, False, False],
+            # the boundary cell (2, 3) is not an edge cell
+            [True, False, False, False, False],
+            [True, True, True, True, False],
+        ]
+    )
+    assert np.array_equal(edge, expected)
+
+
+def test_find_domain_edge_cells_closed_subbasin() -> None:
+    """Test that cells that may not be edge cells (a closed subbasin) stay closed."""
+    mask: np.ndarray = np.ones((3, 3), dtype=np.uint8)
+    in_domain: TwoDArrayBool = np.ones(mask.shape, dtype=bool)
+    can_be_edge: TwoDArrayBool = np.ones(mask.shape, dtype=bool)
+    can_be_edge[:, 0] = False  # the left column is part of a closed subbasin
+
+    edge: TwoDArrayBool = find_domain_edge_cells(mask, in_domain, can_be_edge)
+
+    expected: TwoDArrayBool = np.array(
+        [
+            [False, True, True],
+            [False, False, True],
+            [False, True, True],
+        ]
+    )
+    assert np.array_equal(edge, expected)
+
+
+def test_find_domain_edge_cells_shape_mismatch() -> None:
+    """Test that arrays of different shapes raise a ValueError."""
+    mask: np.ndarray = np.ones((3, 3), dtype=np.uint8)
+    with pytest.raises(ValueError, match="same shape"):
+        find_domain_edge_cells(
+            mask, np.ones((3, 4), dtype=bool), np.ones((3, 3), dtype=bool)
+        )
