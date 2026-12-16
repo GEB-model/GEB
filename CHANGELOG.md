@@ -6,6 +6,9 @@
 - Add GDW reservoirs. All HydroLAKES controlled lakes are modelled as reservoirs, and natural lakes are converted to reservoirs when an intersecting GDW Dam or Lake Control Dam has a matching or missing HydroLAKES ID.
 - Activate reservoirs from their GDW construction year; before then, their cells route water as rivers.
 
+# v1.0.0
+We are very happy to release GEB v1.0.0
+
 # v1.0.0rc1
 - Land surface: Macropores hold the water that enters them; it soaks into the soil through their walls and drains down to the layers where they end. Run-on from upper hillslope zones can reinfiltrate lower down. Faster crusting, snow cover, snowfall fraction and interception.
 - Subsurface: New weathered-rock layer below the soil, from GLHYMPS (new build step `setup_weathered_rock`). Karst has an epikarst store, and conduit water reaches the streams after a travel time that depends on the distance to the spring. Groundwater drains over the hillslope length of the elevation model, which shortens as the water table rises.
