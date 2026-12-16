@@ -14,8 +14,7 @@ from geb.numba_config import NUMBA_CACHE
 
 from .geometry import FLOODPLAIN_PROFILE_DEPTHS
 
-# Smallest slope in the kinematic routing and for the placeholder channels of the first
-# spinup year (the slope of the river surface).
+# Smallest slope in the kinematic routing and of the river channels (get_river_slope).
 MINIMUM_KINEMATIC_SLOPE_M_PER_M: np.float32 = np.float32(1e-4)
 
 
@@ -86,11 +85,13 @@ MINIMUM_RESOLVED_CHANNEL_WIDTH_M: float = (
 VALLEY_TO_CHANNEL_WIDTH_RATIO: float = 2.0
 
 
-# The elevation model has steps in wide rivers. The river surface is smoothed over the
-# distance in which the river falls this much (m), at most the maximum distance (m).
+# The water surface of a river has steps (barrages, weirs, rapids). For the slope of the
+# river the surface is smoothed over the distance in which the river falls this much
+# (m), at most the maximum distance (m). The level of the river is not smoothed.
 RIVER_SURFACE_STEP_HEIGHT_M: float = 5.0
 RIVER_SURFACE_MAX_DISTANCE_M: float = 50_000.0
-# The river slope is taken over this fall (m), at most the maximum distance (m).
+# The first estimate of the slope is taken over this fall (m), at most the maximum
+# distance (m).
 RIVER_SURFACE_SLOPE_FALL_M: float = 50.0
 RIVER_SURFACE_SLOPE_MAX_DISTANCE_M: float = 100_000.0
 # Lowest water-surface slope of a river (m/m).
@@ -159,12 +160,11 @@ def get_smoothed_river_surface(
     reach_length_m: ArrayFloat32,
     upstream_area_m2: ArrayFloat32,
     is_river: ArrayBool,
-    is_waterbody: ArrayBool,
     step_height_m: np.float32,
     max_distance_m: np.float32,
     minimum_slope_m_per_m: np.float32,
 ) -> ArrayFloat32:
-    """Water surface along the rivers without the steps of the elevation model.
+    """Water surface along the rivers with its steps spread out, for the river slope.
 
     Each river cell is predicted from its neighbour (its slope times its length) and
     pulled towards the elevation model with a weight: its length over the distance
@@ -173,26 +173,32 @@ def get_smoothed_river_surface(
     once downstream from the headwaters (along the main stems); the result is the
     average of the two, which cancels the lag of each pass.
 
-    The surface falls at least the minimum slope in every cell, keeps the level of the
-    elevation model where a river ends (outlet, lake), starts at most at the level of
-    a lake it leaves, and never rises downstream. Other cells keep the elevation model.
+    The surface falls at least the minimum slope in every cell and keeps the level of
+    the elevation model where a river ends (outlet, lake). Other cells keep the
+    elevation model.
+
+    Notes:
+        The result is not a water level: spreading a step (a barrage) puts the surface
+        metres too high below it and too low above it. Only its slope is used
+        (get_river_slope).
 
     Args:
         compressed_seq: Cells ordered from downstream (outlets) to upstream.
         compressed_ds: Downstream cell of each cell (-1 or itself at an outlet).
         water_surface_m: Water surface of the elevation model per cell (m); it does
             not rise downstream.
-        slope_m_per_m: Water-surface slope per cell (m/m).
+        slope_m_per_m: First estimate of the water-surface slope per cell (m/m).
         reach_length_m: Length of the river in each cell (m).
         upstream_area_m2: Upstream area per cell (m2), for the main stem.
         is_river: River cells (not in lakes or reservoirs).
-        is_waterbody: Cells of lakes and reservoirs.
-        step_height_m: Height of the steps of the elevation model (m).
+        step_height_m: Height of the steps of the water surface that are spread out
+            (barrages, weirs, the terraces of the elevation model) (m).
         max_distance_m: Longest relaxation distance (m).
         minimum_slope_m_per_m: Lowest slope between a cell and its downstream cell (m/m).
 
     Returns:
-        Smoothed water surface per cell (m).
+        Smoothed water surface per cell (m); between river cells it does not rise
+        downstream.
     """
     n_cells: int = water_surface_m.size
 
@@ -259,20 +265,6 @@ def get_smoothed_river_surface(
             np.float32(0.5) * (upward[cell] + downward[cell]),
             surface[downstream] + minimum_slope_m_per_m * reach_length_m[cell],
         )
-
-    # a river leaving a lake starts at most at the lake level, and does not rise
-    # downstream from there
-    for cell in compressed_seq[::-1]:
-        downstream = compressed_ds[cell]
-        if downstream < 0 or downstream == cell or not is_river[downstream]:
-            continue
-        if is_waterbody[cell]:
-            surface[downstream] = min(surface[downstream], water_surface_m[cell])
-        elif is_river[cell]:
-            surface[downstream] = min(
-                surface[downstream],
-                surface[cell] - minimum_slope_m_per_m * reach_length_m[cell],
-            )
     return surface
 
 
@@ -345,8 +337,7 @@ def shift_floodplain_profile(
             surface of the elevation model (m).
         side_slope_m_per_m: Valley side slope above the highest level per cell (m/m).
         shift_m: Height of the bank top above the water surface of the elevation
-            model per cell (m); negative where the bank top lies below it (the
-            smoothed river surface below the steps of the elevation model).
+            model per cell (m).
 
     Returns:
         Profile widths per cell (cells, levels) above the bank top (m).
@@ -408,7 +399,7 @@ def shift_floodplain_dead_storage(
         profile_widths_m: Profile widths per cell (cells, levels) above the water
             surface of the elevation model (m).
         shift_m: Height of the bank top above the water surface of the elevation
-            model per cell (m); negative where the bank top lies below it.
+            model per cell (m).
 
     Returns:
         Cumulative dead storage per cell and level above the bank top (m2 per m of
@@ -438,42 +429,94 @@ def shift_floodplain_dead_storage(
     return np.maximum.accumulate(np.maximum(shifted, 0.0), axis=1).astype(np.float32)
 
 
-def get_river_surface_slope_m_per_m(
-    river_surface_m: ArrayFloat32,
-    downstream_index: ArrayInt32,
+def get_river_slope(
+    compressed_seq: ArrayInt32,
+    compressed_ds: ArrayInt32,
+    water_surface_m: ArrayFloat32,
     river_length_m: ArrayFloat32,
+    upstream_area_m2: ArrayFloat32,
     is_river_cell: ArrayBool,
 ) -> ArrayFloat32:
-    """Slope of the river surface from each cell to the next cell downstream.
+    """Slope of the rivers, without the steps of their water surface.
 
-    The fall of the (smoothed) river surface divided by the river length in the cell,
-    at least MINIMUM_KINEMATIC_SLOPE_M_PER_M. Cells outside the rivers, outlets, pits
-    and cells without a river length get the minimum slope.
+    The water surface of a river is not a uniform slope: it is flat in the pool above
+    a barrage or weir and drops at it, and the elevation model stores it in steps. The
+    channels are sized for uniform flow, which needs the slope of the river over a
+    longer stretch. That is the fall per cell of the water surface with its steps
+    spread out (get_smoothed_river_surface), at least
+    MINIMUM_KINEMATIC_SLOPE_M_PER_M. The level of the river is not changed.
 
     Args:
-        river_surface_m: Water surface of the rivers per cell (m).
-        downstream_index: Index of the downstream cell per cell; negative or the cell
-            itself for outlets and pits.
-        river_length_m: River length per cell (m).
+        compressed_seq: Cells ordered from downstream (outlets) to upstream.
+        compressed_ds: Downstream cell of each cell (-1 or itself at an outlet).
+        water_surface_m: Water surface of the elevation model per cell (m); it does
+            not rise downstream.
+        river_length_m: Length of the river in each cell (m).
+        upstream_area_m2: Upstream area per cell (m2), for the main stem.
         is_river_cell: Cells with a river channel (not in a lake or reservoir).
 
+    Notes:
+        The last river cell above a lake, or above a stream that is not a river,
+        takes the fall to the level of the elevation model in that cell, so a step
+        of the water surface just there is not spread out.
+
     Returns:
-        Slope of the river surface per cell (m/m).
+        River slope per cell (m/m); NaN outside the river cells. Outlets, pits and
+        cells without a river length get the minimum slope.
+
+    Raises:
+        ValueError: If the water surface of a river cell is not finite or rises
+            towards the cell downstream.
     """
     has_downstream: ArrayBool = (
         is_river_cell
-        & (downstream_index >= 0)
-        & (downstream_index != np.arange(downstream_index.size))
-        & (river_length_m > 0)
+        & (compressed_ds >= 0)
+        & (compressed_ds != np.arange(compressed_ds.size))
     )
+    if not np.isfinite(water_surface_m[is_river_cell]).all():
+        raise ValueError("The water surface of some river cells is not finite.")
+    # not (a >= b) also finds a downstream cell without a level
+    if not (
+        water_surface_m[has_downstream]
+        >= water_surface_m[compressed_ds[has_downstream]]
+    ).all():
+        raise ValueError(
+            "The water surface of a river rises towards its downstream cell, or "
+            "that cell has no level."
+        )
+
+    first_slope_m_per_m: ArrayFloat32 = get_water_surface_slope_over_fall(
+        compressed_ds=compressed_ds,
+        water_surface_m=water_surface_m,
+        reach_length_m=river_length_m,
+        fall_m=np.float32(RIVER_SURFACE_SLOPE_FALL_M),
+        max_distance_m=np.float32(RIVER_SURFACE_SLOPE_MAX_DISTANCE_M),
+        minimum_slope_m_per_m=np.float32(MINIMUM_WATER_SURFACE_SLOPE_M_PER_M),
+    )
+    smoothed_surface_m: ArrayFloat32 = get_smoothed_river_surface(
+        compressed_seq=compressed_seq,
+        compressed_ds=compressed_ds,
+        water_surface_m=water_surface_m,
+        slope_m_per_m=first_slope_m_per_m,
+        reach_length_m=river_length_m,
+        upstream_area_m2=upstream_area_m2,
+        is_river=is_river_cell,
+        step_height_m=np.float32(RIVER_SURFACE_STEP_HEIGHT_M),
+        max_distance_m=np.float32(RIVER_SURFACE_MAX_DISTANCE_M),
+        minimum_slope_m_per_m=np.float32(MINIMUM_WATER_SURFACE_SLOPE_M_PER_M),
+    )
+    has_downstream &= river_length_m > 0
     slope_m_per_m: ArrayFloat32 = np.full(
-        river_surface_m.shape, MINIMUM_KINEMATIC_SLOPE_M_PER_M, dtype=np.float32
+        water_surface_m.shape, MINIMUM_KINEMATIC_SLOPE_M_PER_M, dtype=np.float32
     )
+    # towards a lake or a stream that is not a river, the downstream cell has the
+    # level of the elevation model
     slope_m_per_m[has_downstream] = (
-        river_surface_m[has_downstream]
-        - river_surface_m[downstream_index[has_downstream]]
+        smoothed_surface_m[has_downstream]
+        - smoothed_surface_m[compressed_ds[has_downstream]]
     ) / river_length_m[has_downstream]
-    return np.maximum(slope_m_per_m, MINIMUM_KINEMATIC_SLOPE_M_PER_M).astype(np.float32)
+    slope_m_per_m = np.maximum(slope_m_per_m, MINIMUM_KINEMATIC_SLOPE_M_PER_M)
+    return np.where(is_river_cell, slope_m_per_m, np.float32(np.nan)).astype(np.float32)
 
 
 def place_channels_below_bank_top(
@@ -482,39 +525,34 @@ def place_channels_below_bank_top(
     side_slope_m_per_m: ArrayFloat32,
     channel_width_m: ArrayFloat32,
     is_resolved_channel: ArrayBool,
-    river_surface_above_dem_m: ArrayFloat32,
 ) -> tuple[ArrayBool, ArrayFloat32, TwoDArrayFloat32, TwoDArrayFloat32]:
     """Bank top of the resolved channels and the floodplain above it.
 
-    The banks of a river resolved by the elevation model lie above the water surface
-    of the elevation model: the bank top is where the floodplain profile widens from
-    the channel onto the valley floor (get_bank_height_m). The channel lies below the
-    bank top and the floodplain starts there, so the part of the channel above the
-    water surface is not counted twice (once as channel, once as floodplain). Other
-    cells have their bank top at the river surface.
+    The banks of a river resolved by the elevation model lie above its water surface:
+    the bank top is where the floodplain profile widens from the channel onto the
+    valley floor (get_bank_height_m). The channel lies below the bank top and the
+    floodplain starts there, so the part of the channel above the water surface is not
+    counted twice (once as channel, once as floodplain). Other cells have their bank
+    top at the river surface.
 
-    The profiles are measured from the water surface of the elevation model; the bank
-    height is returned above the smoothed river surface (zero where the smoothed
-    surface lies above the bank top). The floodplain widths and dead storage are
-    shifted up to the bank top, or to the smoothed river surface where that is higher.
+    The profiles and the river surface are both the water surface of the elevation
+    model, so the bank top of the profile is the bank top of the river. The floodplain
+    widths and dead storage are shifted up to the bank top.
 
     Args:
         profile_widths_m: Floodplain widths per cell (cells, levels) at
-            FLOODPLAIN_PROFILE_DEPTHS above the water surface of the elevation
-            model (m).
+            FLOODPLAIN_PROFILE_DEPTHS above the river surface (m).
         storage_areas_m2_per_m: Floodplain storage per cell (cells, levels) at the
             same levels, dead storage included (m2 per m of river).
         side_slope_m_per_m: Valley side slope above the highest level per cell (m/m).
         channel_width_m: Bankfull top width of the channel per cell (m).
         is_resolved_channel: Cells whose channel the elevation model resolves.
-        river_surface_above_dem_m: Height of the smoothed river surface above the
-            water surface of the elevation model per cell (m); zero outside rivers.
 
     Returns:
         The resolved channels with a bank top at this channel width (a river in a
         narrow valley has none and is sized like a narrow stream), the bank height
-        above the smoothed river surface per cell (m), and the floodplain widths (m)
-        and dead storage (m2 per m of river) per cell and level above the bank top.
+        above the river surface per cell (m), and the floodplain widths (m) and dead
+        storage (m2 per m of river) per cell and level above the bank top.
     """
     profile_bank_height_m: ArrayFloat32 = get_bank_height_m(
         profile_widths_m=profile_widths_m,
@@ -523,26 +561,17 @@ def place_channels_below_bank_top(
     )
     is_resolved_channel = is_resolved_channel & np.isfinite(profile_bank_height_m)
     bank_height_m: ArrayFloat32 = np.where(
-        is_resolved_channel,
-        np.maximum(
-            np.nan_to_num(profile_bank_height_m) - river_surface_above_dem_m,
-            np.float32(0.0),
-        ),
-        np.float32(0.0),
+        is_resolved_channel, np.nan_to_num(profile_bank_height_m), np.float32(0.0)
     ).astype(np.float32)
-    # height of the bank top above the water surface of the elevation model
-    shift_m: ArrayFloat32 = (river_surface_above_dem_m + bank_height_m).astype(
-        np.float32
-    )
     # the dead storage uses the profile widths before they are shifted
     dead_storage_areas_m2: TwoDArrayFloat32 = shift_floodplain_dead_storage(
         storage_areas_m2_per_m=storage_areas_m2_per_m,
         profile_widths_m=profile_widths_m,
-        shift_m=shift_m,
+        shift_m=bank_height_m,
     )
     shifted_widths_m: TwoDArrayFloat32 = shift_floodplain_profile(
         profile_widths_m=profile_widths_m,
         side_slope_m_per_m=side_slope_m_per_m,
-        shift_m=shift_m,
+        shift_m=bank_height_m,
     )
     return is_resolved_channel, bank_height_m, shifted_widths_m, dead_storage_areas_m2

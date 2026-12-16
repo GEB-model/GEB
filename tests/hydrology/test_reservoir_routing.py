@@ -42,7 +42,7 @@ def _make_reservoir_routing(existing_lake: bool) -> tuple[Routing, WaterBodies, 
             "routing/floodplain_side_slope_m_per_m": "slope",
             "routing/floodplain_profile_widths_m": "profile",
             "routing/floodplain_storage_areas_m2_per_m": "storage",
-            "routing/dem_water_surface_elevation_m": "bed",
+            "routing/river_slope_m_per_m": "river_slope",
             "routing/river_surface_elevation_m": "bed",
         }
     }
@@ -67,6 +67,8 @@ def _make_reservoir_routing(existing_lake: bool) -> tuple[Routing, WaterBodies, 
     grid.load2d.side_effect = lambda path: (
         np.array([30, 20, 10, 0], dtype=np.float32)
         if path == "bed"
+        else grid.var.river_slope_m_per_m.copy()
+        if path == "river_slope"
         else np.full(4, 2.0, dtype=np.float32)
     )
     grid.load3d.return_value = np.zeros((10, 4), dtype=np.float32)
@@ -75,6 +77,8 @@ def _make_reservoir_routing(existing_lake: bool) -> tuple[Routing, WaterBodies, 
         hydraulic_conductivity_m_per_day=np.zeros((1, 4), dtype=np.float32),
         drain_conductance_m2_per_hour=np.zeros(4, dtype=np.float64),
         drain_storage_coefficient_m2=np.ones(4, dtype=np.float64),
+        aquifer_top_m=np.zeros(4, dtype=np.float64),
+        drain_confined_storage_coefficient_m2=np.ones(4, dtype=np.float64),
     )
     groundwater.get_river_seepage_conductance.return_value = np.zeros(
         4, dtype=np.float64
@@ -148,14 +152,16 @@ def _make_reservoir_routing(existing_lake: bool) -> tuple[Routing, WaterBodies, 
         "_potential_river_evaporation_buffer_m3",
         "_side_flow_buffer_m3",
         "_potential_transmission_loss_buffer_m3",
-        "_groundwater_head_top_layer_m",
         "_wetted_channel_area_buffer_m2",
         "_riverbed_hydraulic_conductivity_m_per_s",
         "_over_abstraction_daily",
         "_evaporation_in_rivers_m3",
-        "_river_seepage_conductance_m2_per_hour",
     ]:
         setattr(routing, name, np.zeros(4, dtype=np.float32))
+    routing._groundwater_head_top_layer_m = np.zeros(4, dtype=np.float64)
+    routing._river_seepage_conductance_m2_per_hour = np.zeros(4, dtype=np.float64)
+    routing._seepage_conductance_buffer_m2_per_hour = np.zeros(4, dtype=np.float64)
+    routing._maximum_seepage_buffer_m3_per_hour = np.zeros(4, dtype=np.float64)
     routing.groundwater_drainage_m3 = np.zeros(4, dtype=np.float64)
     routing.groundwater_drainage_m3_per_hour = np.zeros((24, 4), dtype=np.float64)
     routing._groundwater_drainage_buffer_m3 = np.zeros(4, dtype=np.float64)

@@ -56,7 +56,6 @@ def test_build_routing_topology_kinematic_and_inertial_split() -> None:
     """Tests build_routing_topology constructs kinematic and inertial topologies correctly."""
     n_kinematic: int = 1
     n_inertial: int = 1
-    n_kin_headwater: int = 1
     upstream_matrix: np.ndarray = np.full((10, 2), -1, dtype=np.int32)
     upstream_matrix[0, 1] = 0
     ds_node: np.ndarray = np.array([1, -1], dtype=np.int32)
@@ -76,7 +75,7 @@ def test_build_routing_topology_kinematic_and_inertial_split() -> None:
     topo = build_routing_topology(
         n_kinematic=n_kinematic,
         n_inertial=n_inertial,
-        n_kin_headwater=n_kin_headwater,
+        kin_part_offsets=np.array([0, 1], dtype=np.int32),
         upstream_matrix=upstream_matrix,
         ds_node=ds_node,
         bed_elevation_perm=bed_elevation_perm,
@@ -99,7 +98,8 @@ def test_build_routing_topology_kinematic_and_inertial_split() -> None:
 
     assert topo.kinematic_topology.n_kinematic == 1
     assert len(topo.topology.inertial_up_offsets) == 2
-    assert topo.kinematic_topology.n_kin_headwater == 1
+    assert topo.kinematic_topology.part_offsets.tolist() == [0, 1]
+    assert topo.kinematic_topology.reaches_to_waterbody.size == 0
     assert isinstance(topo.retention_links.inertial_retention_k, np.ndarray)
     assert isinstance(topo.waterbody_links.inertial_wb_ds_k, np.ndarray)
     assert topo.topology.ds_boundary_type[0] == BOUNDARY_PIT
@@ -131,7 +131,7 @@ def test_build_routing_topology_validation_and_boundaries() -> None:
         build_routing_topology(
             1,
             4,
-            1,
+            np.array([0, 1], dtype=np.int32),
             upstream_matrix,
             ds_node,
             bed_elev,
@@ -161,7 +161,7 @@ def test_build_routing_topology_validation_and_boundaries() -> None:
         build_routing_topology(
             1,
             4,
-            1,
+            np.array([0, 1], dtype=np.int32),
             upstream_matrix,
             ds_node,
             bed_elev,
@@ -186,7 +186,7 @@ def test_build_routing_topology_validation_and_boundaries() -> None:
     topo = build_routing_topology(
         1,
         4,
-        1,
+        np.array([0, 1], dtype=np.int32),
         upstream_matrix,
         ds_node,
         bed_elev,

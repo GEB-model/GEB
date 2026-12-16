@@ -60,16 +60,11 @@ from geb.hydrology.routing.geometry import (
     NUM_FLOODPLAIN_LEVELS,
 )
 from geb.hydrology.routing.river_surface import (
-    MINIMUM_WATER_SURFACE_SLOPE_M_PER_M,
-    RIVER_SURFACE_MAX_DISTANCE_M,
-    RIVER_SURFACE_SLOPE_FALL_M,
-    RIVER_SURFACE_SLOPE_MAX_DISTANCE_M,
-    RIVER_SURFACE_STEP_HEIGHT_M,
-    get_smoothed_river_surface,
-    get_water_surface_slope_over_fall,
+    MINIMUM_KINEMATIC_SLOPE_M_PER_M,
+    get_river_slope,
     width_profile_areas_m2,
 )
-from geb.hydrology.waterbodies import LAKE, RESERVOIR
+from geb.hydrology.waterbodies import LAKE, OFF, RESERVOIR
 from geb.numba_config import NUMBA_CACHE
 from geb.workflows.raster import (
     calculate_cell_area_m2,
@@ -97,6 +92,31 @@ D8_SOUTHWEST = 8
 D8_WEST = 16
 D8_RIVER_MOUTH = 0
 D8_PIT = 255
+
+
+def _permanent_waterbody_ids(waterbodies: pd.DataFrame) -> pd.Series:
+    """Identify waterbodies that always interrupt river channels.
+
+    Args:
+        waterbodies: Waterbody IDs, types and optional GDW construction years.
+
+    Returns:
+        IDs of enabled lakes and reservoirs without a known construction year.
+
+    Raises:
+        KeyError: If the waterbody ID or type column is missing.
+    """
+    if not {"waterbody_id", "waterbody_type"}.issubset(waterbodies.columns):
+        raise KeyError("River slopes require waterbody_id and waterbody_type")
+    construction_years: pd.Series = waterbodies.get(
+        "gdw_construction_year", pd.Series(0, index=waterbodies.index)
+    ).fillna(0)
+    dated_reservoirs: pd.Series = waterbodies["waterbody_type"].eq(
+        RESERVOIR
+    ) & construction_years.gt(0)
+    return waterbodies.loc[
+        waterbodies["waterbody_type"].ne(OFF) & ~dated_reservoirs, "waterbody_id"
+    ]
 
 
 def calculate_stream_length(
@@ -2395,14 +2415,17 @@ class Hydrography(BuildModelBase):
         sampling_distance_m: float = 30.0,
         window_radius_pixels: int = 1,
     ) -> None:
-        """Sets up river water-surface profiles and the riverbed of the routing grid.
+        """Sets up the river water-surface profiles and the river surface and slope of the routing grid.
 
         The water surface along every river is the lowest pixel of a high-resolution DEM
         (default FathomDEM) next to the river line, made non-increasing downstream; lakes
         stay flat. The profiles are saved as points for the flood model, and their level
-        at the outflow of each river cell as the riverbed of the routing grid
-        (``routing/dem_water_surface_elevation_m``). Cells without a river take their
-        lowest subgrid elevation. Rerun after the waterbodies.
+        at the outflow of each river cell as the river surface of the routing grid
+        (``routing/river_surface_elevation_m``): the stream level of the routing, the
+        groundwater and the lakes. Cells without a river take their lowest subgrid
+        elevation. The level keeps the steps of the rivers (barrages, weirs); the river
+        slope for sizing the channels (``routing/river_slope_m_per_m``) is taken from
+        the surface with these steps spread out. Rerun after the waterbodies.
 
         Args:
             dem_name: Name of the DEM in the model 'other' store.
@@ -2466,92 +2489,50 @@ class Hydrography(BuildModelBase):
             f"{int((raised[~is_river.ravel()] > 0).sum())} other cells "
             f"(max {float(np.nanmax(raised[~is_river.ravel()], initial=0.0)):.2f} m)"
         )
-        bankfull_river_elevation_m = self.full_like(
+        river_surface_elevation_m = self.full_like(
             self.grid["landsurface/elevation_min_m"],
             fill_value=np.nan,
             nodata=np.nan,
             dtype=np.float32,
         )
-        bankfull_river_elevation_m.data = flat_bed.reshape(bed.shape)
+        river_surface_elevation_m.data = flat_bed.reshape(bed.shape)
         self.set_grid(
-            bankfull_river_elevation_m, name="routing/dem_water_surface_elevation_m"
+            river_surface_elevation_m, name="routing/river_surface_elevation_m"
         )
 
-    @build_method(
-        depends_on=["setup_river_surface_profiles", "setup_waterbodies"],
-        required=True,
-    )
-    def setup_river_surface(self) -> None:
-        """Sets up one smooth water surface of the rivers for the whole model.
-
-        The DEM water surface (``routing/dem_water_surface_elevation_m``) has steps of a
-        few metres on wide rivers. This smooths it along the rivers and saves it as
-        ``routing/river_surface_elevation_m``, used by the routing, groundwater and lakes.
-        """
-        river_ids: npt.NDArray[np.int64] = self.grid["routing/river_ids"].values.ravel()
-        is_river_cell: npt.NDArray[np.bool_] = (river_ids != -1) & (
-            self.grid["waterbodies/waterbody_id"].values.ravel() == -1
+        # A build can serve runs starting before a dam was built. Those cells
+        # need a channel slope until routing activates the reservoir.
+        waterbodies: gpd.GeoDataFrame = self.geom["waterbodies/waterbody_data"]
+        is_river_cell: npt.NDArray[np.bool_] = is_river.ravel() & ~np.isin(
+            self.grid["waterbodies/waterbody_id"].values.ravel(),
+            _permanent_waterbody_ids(waterbodies).to_numpy(),
         )
-
-        flow_raster = self._grid_flow_raster()
-        idxs_ds: npt.NDArray[np.int32] = flow_raster.idxs_ds.astype(np.int32)
-        idxs_seq: npt.NDArray[np.int32] = flow_raster.idxs_seq.astype(np.int32)
-        dem_surface_m: npt.NDArray[np.float32] = (
-            self.grid["routing/dem_water_surface_elevation_m"]
-            .values.ravel()
-            .astype(np.float32)
-        )
-        river_length_m: npt.NDArray[np.float32] = np.nan_to_num(
-            self.grid["routing/river_length_m"].values.ravel()
-        ).astype(np.float32)
-        slope_m_per_m: npt.NDArray[np.float32] = get_water_surface_slope_over_fall(
-            compressed_ds=idxs_ds,
-            water_surface_m=dem_surface_m,
-            reach_length_m=river_length_m,
-            fall_m=np.float32(RIVER_SURFACE_SLOPE_FALL_M),
-            max_distance_m=np.float32(RIVER_SURFACE_SLOPE_MAX_DISTANCE_M),
-            minimum_slope_m_per_m=np.float32(MINIMUM_WATER_SURFACE_SLOPE_M_PER_M),
-        )
-        river_surface_m: npt.NDArray[np.float32] = get_smoothed_river_surface(
-            compressed_seq=idxs_seq,
-            compressed_ds=idxs_ds,
-            water_surface_m=dem_surface_m,
-            slope_m_per_m=slope_m_per_m,
-            reach_length_m=river_length_m,
+        river_slope: npt.NDArray[np.float32] = get_river_slope(
+            compressed_seq=flow_raster.idxs_seq.astype(np.int32),
+            compressed_ds=flow_raster.idxs_ds.astype(np.int32),
+            water_surface_m=flat_bed,
+            river_length_m=np.nan_to_num(
+                self.grid["routing/river_length_m"].values.ravel()
+            ).astype(np.float32),
             upstream_area_m2=np.nan_to_num(
                 self.grid["routing/upstream_area_m2"].values.ravel()
             ).astype(np.float32),
-            is_river=is_river_cell,
-            is_waterbody=self.grid["waterbodies/waterbody_id"].values.ravel() != -1,
-            step_height_m=np.float32(RIVER_SURFACE_STEP_HEIGHT_M),
-            max_distance_m=np.float32(RIVER_SURFACE_MAX_DISTANCE_M),
-            minimum_slope_m_per_m=np.float32(MINIMUM_WATER_SURFACE_SLOPE_M_PER_M),
+            is_river_cell=is_river_cell,
         )
-        # Streams that are not routed rivers keep the surface of the elevation model;
-        # where the smoothing raised the river they join above it, they are raised to
-        # it, so the surface is non-increasing downstream everywhere.
-        surface_before: npt.NDArray[np.float32] = river_surface_m.copy()
-        river_surface_m = raise_to_downstream(
-            river_surface_m,
-            idxs_ds=flow_raster.idxs_ds.astype(np.int64),
-            idxs_seq=flow_raster.idxs_seq.astype(np.int64),
-        )
-        raised_m = river_surface_m - surface_before
-        difference_m = (river_surface_m - dem_surface_m)[is_river_cell]
+        fall_m: npt.NDArray[np.float32] = (
+            flat_bed - flat_bed[flow_raster.idxs_ds.astype(np.int64)]
+        )[is_river_cell]
         self.logger.info(
-            f"River surface: {int((raised_m > 0).sum())} cells raised to their "
-            f"downstream cell (max {float(np.nanmax(raised_m, initial=0.0)):.2f} m)"
+            f"River slope: median {float(np.median(river_slope[is_river_cell])):.2e} "
+            f"m/m, at the minimum in "
+            f"{float(np.mean(river_slope[is_river_cell] <= MINIMUM_KINEMATIC_SLOPE_M_PER_M)):.2f} "
+            f"of the river cells; the river surface falls more than 2 m to the next "
+            f"cell in {int((fall_m > 2.0).sum())} river cells"
         )
-        self.logger.info(
-            f"River surface: smoothed minus elevation-model surface 1-99 % "
-            f"{np.percentile(difference_m, 1):.2f} to "
-            f"{np.percentile(difference_m, 99):.2f} m"
+        river_slope_m_per_m = river_surface_elevation_m.copy(
+            data=river_slope.reshape(bed.shape)
         )
-        template: xr.DataArray = self.grid["routing/dem_water_surface_elevation_m"]
-        surface: xr.DataArray = template.copy(
-            data=river_surface_m.reshape(template.shape)
-        )
-        self.set_grid(surface, name="routing/river_surface_elevation_m")
+        self.set_grid(river_slope_m_per_m, name="routing/river_slope_m_per_m")
 
     @build_method(depends_on=["setup_hydrography"], required=True)
     def setup_bankfull_return_period(self) -> None:
@@ -2709,9 +2690,7 @@ class Hydrography(BuildModelBase):
             upstream_area_high_res_m2=original_d8_upstream_area_m2,
             idxs_outflow_low_res=self.grid["idxs_outflow"],
             river_raster_low_res=self.grid["routing/river_ids"].values,
-            river_water_surface_low_res=self.grid[
-                "routing/dem_water_surface_elevation_m"
-            ],
+            river_water_surface_low_res=self.grid["routing/river_surface_elevation_m"],
             cell_area_low_res=self.grid["cell_area"],
             river_length_low_res=self.grid["routing/river_length_m"],
             ldd_scale_factor=self.ldd_scale_factor,

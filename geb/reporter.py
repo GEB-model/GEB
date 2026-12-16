@@ -6,6 +6,7 @@ import json
 import re
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from operator import attrgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -892,6 +893,77 @@ def prepare_agent_group(
 RE_SQUARE_BRACKETS = re.compile(r"\[.*?\]")
 
 
+# Functions that sample one cell (grid) or one land unit (HRU) of an array.
+POINT_SAMPLE_FUNCTIONS: tuple[str, ...] = (
+    "sample_xy",
+    "sample_lonlat",
+    "sample_lonlat_landcover",
+)
+
+
+@dataclass
+class PointSampleBatch:
+    """Report entries that sample single cells of the same variable at the same times.
+
+    All entries are read with one indexing operation and written with one assignment
+    into a shared table with a column per entry; the data array of every entry is a
+    view of its column.
+
+    Attributes:
+        varname: Name of the variable as in the report configuration.
+        type_: ``"grid"`` or ``"HRU"``.
+        names: Names of the entries.
+        configs: Report configurations of the entries.
+        indices: Index of the sampled cell or land unit per entry (set on the first
+            report).
+        data: Reported values, time by entry (set on the first report).
+        substeps: Number of substeps per timestep, None for one value per timestep.
+        n_reported: Number of rows of data filled so far.
+    """
+
+    varname: str
+    type_: str
+    names: list[str]
+    configs: list[dict[str, Any]]
+    indices: ArrayInt64 | None = None
+    data: np.ndarray | None = None
+    substeps: int | None = None
+    n_reported: int = 0
+
+
+@dataclass
+class ReportGroup:
+    """Report entries of a module with the same reporting frequency.
+
+    Attributes:
+        has_frequency: Whether the entries have a frequency (if not: every timestep).
+        frequency: The frequency of the entries.
+        entries: Names and configurations of the entries that are reported one by one.
+        batches: Entries that are reported together.
+    """
+
+    has_frequency: bool
+    frequency: Any
+    entries: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    batches: list[PointSampleBatch] = field(default_factory=list)
+
+
+@dataclass
+class ReportPlan:
+    """What a module reports, worked out once from its report configuration.
+
+    Attributes:
+        variables_to_report: The report configuration of the module that the plan was
+            made from.
+        n_entries: Number of entries of the configuration when the plan was made.
+        groups: The entries by reporting frequency.
+    """
+
+    variables_to_report: dict[str, Any]
+    n_entries: int
+    groups: list[ReportGroup]
+
+
 class Reporter:
     """This class is used to report data to disk."""
 
@@ -928,6 +1000,8 @@ class Reporter:
         """
         self.model = model
         self.config: dict[str, int] = self.model.config["report"]["_config"].copy()
+        # per module: which entries to report when (see report)
+        self._report_plans: dict[str, ReportPlan] = {}
 
         self.variables_to_report = copy.deepcopy(self.model.config["report"])
         del self.variables_to_report["_config"]
@@ -1324,60 +1398,68 @@ class Reporter:
         else:
             self.is_activated = False
 
-    def maybe_report_value(
-        self,
-        module_name: str,
-        name: str,
-        module: Any,
-        local_variables: dict,
-        config: dict,
-    ) -> None:
-        """This method is used to save and/or export model values.
+    def _is_due(self, frequency: Any) -> bool:
+        """Whether values with a reporting frequency are reported on the current timestep.
 
         Args:
-            module_name: Name of the module to which the value belongs.
-            name: Name of the value to be exported.
-            module: The module to report data from.
-            local_variables: A dictionary of local variables from the function
-                that calls this one.
-            config: Configuration for saving the file. Contains options such a file format, and whether to export the data or save the data in the model.
+            frequency: The frequency of a report configuration: ``"initial"``,
+                ``"final"`` or a dictionary with ``"every"`` (``"year"`` with month and
+                day, ``"month"`` with day, or ``"day"``).
+
+        Returns:
+            True if the values are reported on this timestep.
 
         Raises:
             ValueError: If the frequency is not recognized.
-            KeyError: If the variable is not found in the local variables or module attributes.
+        """
+        if frequency == "initial":
+            return self.model.current_timestep == 0
+        elif frequency == "final":
+            return self.model.current_timestep == self.model.n_timesteps - 1
+        elif "every" in frequency:
+            every = frequency["every"]
+            if every == "year":
+                current_time = self.model.current_time
+                return (
+                    current_time.month == frequency["month"]
+                    and current_time.day == frequency["day"]
+                )
+            elif every == "month":
+                return self.model.current_time.day == frequency["day"]
+            elif every == "day":
+                return True
+            else:
+                raise ValueError(
+                    f"Frequency every {every} not recognized (must be 'year', 'month' or 'day')."
+                )
+        else:
+            raise ValueError(f"Frequency {frequency} not recognized.")
+
+    def _get_value(
+        self,
+        module_name: str,
+        module: Any,
+        local_variables: dict,
+        varname: str,
+    ) -> Any:
+        """Get the value of a variable of a report configuration.
+
+        Args:
+            module_name: Name of the module to which the value belongs.
+            module: The module to report data from.
+            local_variables: A dictionary of local variables from the function
+                that calls the reporter.
+            varname: Name of the variable: an attribute of the module, or a local
+                variable when it starts with a dot; optionally followed by an index in
+                square brackets.
+
+        Returns:
+            The value of the variable.
+
+        Raises:
+            KeyError: If the variable is not found in the local variables.
             AttributeError: If the attribute is not found in the module.
         """
-        if "frequency" in config:
-            current_time = self.model.current_time
-            current_timestep = self.model.current_timestep
-            # here we return None if the value is not to be reported on this timestep
-            if config["frequency"] == "initial":
-                if current_timestep != 0:
-                    return None
-            elif config["frequency"] == "final":
-                if current_timestep != self.model.n_timesteps - 1:
-                    return None
-            elif "every" in config["frequency"]:
-                every = config["frequency"]["every"]
-                if every == "year":
-                    month = config["frequency"]["month"]
-                    day = config["frequency"]["day"]
-                    if current_time.month != month or current_time.day != day:
-                        return None
-                elif every == "month":
-                    day = config["frequency"]["day"]
-                    if current_time.day != day:
-                        return None
-                elif every == "day":
-                    pass
-                else:
-                    raise ValueError(
-                        f"Frequency every {config['every']} not recognized (must be 'yearly', or 'monthly')."
-                    )
-            else:
-                raise ValueError(f"Frequency {config['frequency']} not recognized.")
-
-        varname = config["varname"]
         fancy_index: re.Match[str] | None = RE_SQUARE_BRACKETS.search(varname)
         if fancy_index:
             fancy_index: str = fancy_index.group(0)
@@ -1406,7 +1488,32 @@ class Reporter:
         if np.isscalar(value):
             assert isinstance(value, np.generic)
             assert not np.isnan(value) and not np.isinf(value)
+        return value
 
+    def maybe_report_value(
+        self,
+        module_name: str,
+        name: str,
+        module: Any,
+        local_variables: dict,
+        config: dict,
+    ) -> None:
+        """This method is used to save and/or export model values.
+
+        The value is reported if the frequency of the configuration says so for the
+        current timestep (without a frequency: every timestep).
+
+        Args:
+            module_name: Name of the module to which the value belongs.
+            name: Name of the value to be exported.
+            module: The module to report data from.
+            local_variables: A dictionary of local variables from the function
+                that calls this one.
+            config: Configuration for saving the file. Contains options such a file format, and whether to export the data or save the data in the model.
+        """
+        if "frequency" in config and not self._is_due(config["frequency"]):
+            return None
+        value = self._get_value(module_name, module, local_variables, config["varname"])
         self.process_value(module_name, name, value, config)
 
     def _write_grid_hru_to_zarr(
@@ -1619,7 +1726,6 @@ class Reporter:
 
         Raises:
             ValueError: If the function name is not recognised.
-            IndexError: If a sampled coordinate lies outside the model domain.
         """
         # in the first timestep, we create the array that will hold the actual data
         if value.ndim == 2:
@@ -1635,53 +1741,9 @@ class Reporter:
             return np.sum(value, axis=-1)
         elif function == "nansum":
             return np.nansum(value, axis=-1)
-        elif function in ("sample_xy", "sample_lonlat"):
-            # for sample_xy, args are pixel coordinates, which we
-            # first need to convert to their pixel index in x and y
-            if function == "sample_lonlat":
-                if type_ == "grid":
-                    gt: tuple[float, float, float, float, float, float] = (
-                        self.model.hydrology.grid.gt
-                    )
-                elif type_ == "HRU":
-                    gt = self.hydrology.HRU.gt
-                else:
-                    raise ValueError(f"Unknown varname type {config['varname']}")
-                px, py = coord_to_pixel((float(args[0]), float(args[1])), gt)
-            else:
-                # for sample_xy, args are pixel indices
-                px: int = int(args[0])
-                py: int = int(args[1])
-
-            # both for the grid and HRU, the data is stored efficiently, so that
-            # all data is in a 1D array, and we need to map the pixel coordinates
-            # to the index in that 1D array
-            # therefore, we first get the linear mapping and use that to get the index
-            # then we extract the value at that index
-            if type_ == "grid":
-                linear_mapping: TwoDArrayInt32 = self.hydrology.grid.linear_mapping
-            elif type_ == "HRU":
-                linear_mapping = self.hydrology.HRU.linear_mapping
-            else:
-                raise ValueError(f"Unknown varname type {config['varname']}")
-
-            try:
-                idx: int = linear_mapping[py, px]
-            except IndexError:
-                raise IndexError(
-                    f"Coordinate ({px}, {py}) is outside the model domain, which has shape {linear_mapping.shape}."
-                )
-            if idx == -1:
-                raise IndexError(f"Coordinate ({px}, {py}) is not a valid cell.")
-
-            # extract the value at that index
-            return value[..., idx]
-        elif function == "sample_lonlat_landcover":
-            if "_hru_index" not in config:
-                config["_hru_index"] = self._hru_index_by_landcover(
-                    float(args[0]), float(args[1]), args[2]
-                )
-            return value[..., config["_hru_index"]]
+        elif function in POINT_SAMPLE_FUNCTIONS:
+            # extract the value at the index of the cell or land unit
+            return value[..., self._point_sample_index(config, type_)]
         elif function in (
             "weightedmean",
             "weightednanmean",
@@ -1769,6 +1831,108 @@ class Reporter:
             self._flush_chunk_data(root_group, name, buffer, chunk_index, axis=0)
 
         config["_index"] += 1
+
+    def _point_sample_index(self, config: dict, type_: str) -> int:
+        """Index of the cell or land unit that a point-sample function reads.
+
+        Args:
+            config: Reporter configuration dict with a function in
+                POINT_SAMPLE_FUNCTIONS (for sample_lonlat_landcover the index is kept
+                in the configuration).
+            type_: Either ``"grid"`` or ``"HRU"``.
+
+        Returns:
+            Index in the compressed (1D) grid or HRU array.
+
+        Raises:
+            ValueError: If the type or the function is not recognised.
+            IndexError: If a sampled coordinate lies outside the model domain.
+        """
+        function, *args = config["function"].split(",")
+        if function == "sample_lonlat_landcover":
+            if "_hru_index" not in config:
+                config["_hru_index"] = self._hru_index_by_landcover(
+                    float(args[0]), float(args[1]), args[2]
+                )
+            return config["_hru_index"]
+        elif function not in ("sample_xy", "sample_lonlat"):
+            raise ValueError(f"Function {function} does not sample a point.")
+
+        # for sample_xy, args are pixel coordinates, which we
+        # first need to convert to their pixel index in x and y
+        if function == "sample_lonlat":
+            if type_ == "grid":
+                gt: tuple[float, float, float, float, float, float] = (
+                    self.model.hydrology.grid.gt
+                )
+            elif type_ == "HRU":
+                gt = self.hydrology.HRU.gt
+            else:
+                raise ValueError(f"Unknown varname type {config['varname']}")
+            px, py = coord_to_pixel((float(args[0]), float(args[1])), gt)
+        else:
+            # for sample_xy, args are pixel indices
+            px: int = int(args[0])
+            py: int = int(args[1])
+
+        # both for the grid and HRU, the data is stored efficiently, so that
+        # all data is in a 1D array, and we need to map the pixel coordinates
+        # to the index in that 1D array
+        # therefore, we first get the linear mapping and use that to get the index
+        if type_ == "grid":
+            linear_mapping: TwoDArrayInt32 = self.hydrology.grid.linear_mapping
+        elif type_ == "HRU":
+            linear_mapping = self.hydrology.HRU.linear_mapping
+        else:
+            raise ValueError(f"Unknown varname type {config['varname']}")
+
+        try:
+            idx: int = linear_mapping[py, px]
+        except IndexError:
+            raise IndexError(
+                f"Coordinate ({px}, {py}) is outside the model domain, which has shape {linear_mapping.shape}."
+            )
+        if idx == -1:
+            raise IndexError(f"Coordinate ({px}, {py}) is not a valid cell.")
+        return idx
+
+    def _check_grid_hru_value(
+        self, module_name: str, name: str, value: Any, type_: str
+    ) -> np.ndarray:
+        """Check that a value is an array over the grid cells or the land units.
+
+        Args:
+            module_name: Name of the module to which the value belongs.
+            name: Name of the variable.
+            value: The value to check.
+            type_: Either ``"grid"`` or ``"HRU"``.
+
+        Returns:
+            The value, which is a numpy array.
+
+        Raises:
+            ValueError: If the value is not a numpy array or its last dimension does
+                not have the size of the grid (or of the HRUs).
+        """
+        if not isinstance(value, np.ndarray):
+            raise ValueError(
+                f"Value for {module_name}.{name} must be a numpy ndarray, but is {type(value)}."
+            )
+
+        grid_size = self.hydrology.grid.compressed_size
+        HRU_size = self.hydrology.HRU.compressed_size
+        if type_ == "grid" and value.shape[-1] != grid_size:
+            error = f"Value for {module_name}.{name} has size {value.shape[-1]}, but grid size is {grid_size}."
+            if value.shape[-1] == HRU_size:
+                error += f" HRU is size {HRU_size}. Did you mean to set type to 'HRU' instead of 'grid'?"
+            raise ValueError(error)
+
+        if type_ == "HRU" and value.shape[-1] != HRU_size:
+            error = f"Value for {module_name}.{name} has size {value.shape[-1]}, but HRU size is {HRU_size}."
+            if value.shape[-1] == grid_size:
+                error += f" grid id size {grid_size}. Did you mean to set type to 'grid' instead of 'HRU'?"
+            raise ValueError(error)
+        return value
 
     def _apply_agent_function(
         self,
@@ -1893,24 +2057,7 @@ class Reporter:
             config["_index"] = 0
 
         if type_ in ("grid", "HRU"):
-            if not isinstance(value, np.ndarray):
-                raise ValueError(
-                    f"Value for {module_name}.{name} must be a numpy ndarray, but is {type(value)}."
-                )
-
-            grid_size = self.hydrology.grid.compressed_size
-            HRU_size = self.hydrology.HRU.compressed_size
-            if type_ == "grid" and value.shape[-1] != grid_size:
-                error = f"Value for {module_name}.{name} has size {value.shape[-1]}, but grid size is {grid_size}."
-                if value.shape[-1] == HRU_size:
-                    error += f" HRU is size {HRU_size}. Did you mean to set type to 'HRU' instead of 'grid'?"
-                raise ValueError(error)
-
-            if type_ == "HRU" and value.shape[-1] != HRU_size:
-                error = f"Value for {module_name}.{name} has size {value.shape[-1]}, but HRU size is {HRU_size}."
-                if value.shape[-1] == grid_size:
-                    error += f" grid id size {grid_size}. Did you mean to set type to 'grid' instead of 'HRU'?"
-                raise ValueError(error)
+            value = self._check_grid_hru_value(module_name, name, value, type_)
 
             if config["function"] is None:
                 self._write_grid_hru_to_zarr(module_name, name, value, config, type_)
@@ -2191,6 +2338,147 @@ class Reporter:
                 # re-raise any exception from the worker thread
                 future.result()
 
+    def _make_report_plan(self, variables_to_report: dict[str, Any]) -> ReportPlan:
+        """Work out once how the entries of a module are reported.
+
+        The entries are grouped by reporting frequency, so that on a timestep only the
+        groups that are due are looked at (a model can have tens of thousands of
+        yearly entries). Within a group, the entries that sample single cells of the
+        same variable form a batch (e.g. the discharge at all stations).
+
+        Args:
+            variables_to_report: Report configurations of a module by name.
+
+        Returns:
+            The plan.
+        """
+        groups: dict[str | None, ReportGroup] = {}
+        batches: dict[tuple[str | None, str, str], PointSampleBatch] = {}
+        for name, config in variables_to_report.items():
+            has_frequency: bool = "frequency" in config
+            frequency_key: str | None = (
+                json.dumps(config["frequency"], sort_keys=True, default=str)
+                if has_frequency
+                else None
+            )
+            if frequency_key not in groups:
+                groups[frequency_key] = ReportGroup(
+                    has_frequency=has_frequency, frequency=config.get("frequency")
+                )
+            group: ReportGroup = groups[frequency_key]
+            function: Any = config.get("function")
+            if (
+                config.get("type") in ("grid", "HRU")
+                and isinstance(function, str)
+                and function.split(",")[0] in POINT_SAMPLE_FUNCTIONS
+                # entries that already hold data keep their own arrays
+                and "_data_array" not in config
+                and "_time_array" not in config
+            ):
+                batch_key = (frequency_key, config["varname"], config["type"])
+                if batch_key not in batches:
+                    batches[batch_key] = PointSampleBatch(
+                        varname=config["varname"],
+                        type_=config["type"],
+                        names=[],
+                        configs=[],
+                    )
+                    group.batches.append(batches[batch_key])
+                batches[batch_key].names.append(name)
+                batches[batch_key].configs.append(config)
+            else:
+                group.entries.append((name, config))
+        return ReportPlan(
+            variables_to_report=variables_to_report,
+            n_entries=len(variables_to_report),
+            groups=list(groups.values()),
+        )
+
+    def _report_point_samples(
+        self,
+        module_name: str,
+        module: Module,
+        local_variables: dict[str, Any],
+        batch: PointSampleBatch,
+    ) -> None:
+        """Report all entries of a batch of point samples for the current timestep.
+
+        Gives every entry the values that maybe_report_value gives it one by one.
+
+        Args:
+            module_name: The name of the module.
+            module: The module to report data from.
+            local_variables: A dictionary of local variables from the step function of
+                the module.
+            batch: The entries to report.
+
+        Raises:
+            ValueError: If the value is not a grid or HRU array with one value, or one
+                value per substep, per cell, or if the number of substeps differs from
+                the first report.
+        """
+        name: str = batch.names[0]
+        value: np.ndarray = self._check_grid_hru_value(
+            module_name,
+            name,
+            self._get_value(module_name, module, local_variables, batch.varname),
+            batch.type_,
+        )
+        if value.ndim > 2:
+            raise ValueError(
+                f"Value for {module_name}.{name} has {value.ndim} dimensions; point samples need one value (or one value per substep) per cell."
+            )
+        substeps: int | None = value.shape[0] if value.ndim == 2 else None
+
+        if batch.indices is None:
+            batch.indices = np.array(
+                [
+                    self._point_sample_index(config, batch.type_)
+                    for config in batch.configs
+                ],
+                dtype=np.int64,
+            )
+
+        if batch.data is None:
+            # on the first report: the arrays that hold the data
+            for entry_name, config in zip(batch.names, batch.configs, strict=True):
+                if substeps is not None:
+                    config["substeps"] = substeps
+                elif "substeps" in config:
+                    raise ValueError(
+                        f"Value for {module_name}.{entry_name} has no substeps, but {config['substeps']} substeps are expected."
+                    )
+            time_array: ArrayInt64 = create_time_array(
+                start=self.model.current_time,
+                end=self.model.simulation_end,
+                timestep=self.model.timestep_length,
+                conf=batch.configs[0],
+                substeps=substeps,
+            )
+            batch.data = np.empty(
+                (len(time_array), len(batch.configs)), dtype=value.dtype
+            )
+            batch.substeps = substeps
+            for column, config in enumerate(batch.configs):
+                config["_time_array"] = time_array
+                config["_data_array"] = batch.data[:, column]
+
+        if substeps != batch.substeps:
+            raise ValueError(
+                f"Value for {module_name}.{name} has {substeps} substeps, but {batch.substeps} substeps are expected."
+            )
+        n_rows: int = 1 if substeps is None else substeps
+        start: int = batch.n_reported
+        if start + n_rows > batch.data.shape[0]:
+            raise ValueError(
+                f"Value for {module_name}.{name} is reported more often than its frequency allows for."
+            )
+        # one read of all sampled cells and one write of all entries
+        batch.data[start : start + n_rows] = value[..., batch.indices]
+        batch.n_reported = start + n_rows
+        for config in batch.configs:
+            config["_var_index"] = batch.n_reported
+
     def report(
         self,
         module: Module,
@@ -2199,6 +2487,10 @@ class Reporter:
         variables_to_report: dict[str, Any],
     ) -> None:
         """This method is in every step function to report data to disk.
+
+        Which entries are reported when is worked out once per module
+        (_make_report_plan), so that a timestep costs little for entries that are not
+        due and for the many entries that sample cells of one variable.
 
         Args:
             module: The module to report data from.
@@ -2209,15 +2501,26 @@ class Reporter:
         """
         if not self.is_activated:
             return None
-        if variables_to_report is not None:
-            for name, config in variables_to_report.items():
-                self.maybe_report_value(
-                    module_name=module_name,
-                    name=name,
-                    module=module,
-                    local_variables=local_variables,
-                    config=config,
+        if not variables_to_report:
+            return None
+        plan: ReportPlan | None = self._report_plans.get(module_name)
+        if (
+            plan is None
+            or plan.variables_to_report is not variables_to_report
+            or plan.n_entries != len(variables_to_report)
+        ):
+            plan = self._make_report_plan(variables_to_report)
+            self._report_plans[module_name] = plan
+        for group in plan.groups:
+            if group.has_frequency and not self._is_due(group.frequency):
+                continue
+            for name, config in group.entries:
+                value = self._get_value(
+                    module_name, module, local_variables, config["varname"]
                 )
+                self.process_value(module_name, name, value, config)
+            for batch in group.batches:
+                self._report_point_samples(module_name, module, local_variables, batch)
 
     @property
     def is_activated(self) -> bool:

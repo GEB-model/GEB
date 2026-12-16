@@ -1,7 +1,7 @@
 """Soil structure, regolith, rock and karst parameters of the land surface."""
 
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
@@ -94,6 +94,15 @@ def get_field_drain_spacing_m(
 if TYPE_CHECKING:
     from geb.hydrology.HRUs import Grid, HRUs
     from geb.model import GEBModel, Hydrology
+
+
+class StaticTopsoilProperties(NamedTuple):
+    """Properties of the top 30 cm of the soil (three layers) that do not change, per HRU."""
+
+    clay_percentage: ArrayFloat32  # thickness-weighted mean (%)
+    bulk_density_kg_per_dm3: ArrayFloat32  # thickness-weighted mean (kg/dm3)
+    water_content_field_capacity_m: ArrayFloat32  # sum of the layers (m)
+    water_content_wilting_point_m: ArrayFloat32  # sum of the layers (m)
 
 
 class LandSurfaceSubsurface:
@@ -213,6 +222,64 @@ class LandSurfaceSubsurface:
             np.float32(0.0),
         ).astype(np.float32)
 
+    def _get_static_topsoil_properties(self) -> StaticTopsoilProperties:
+        """Properties of the top 30 cm that do not change in time, per HRU.
+
+        Computed when first asked for and kept. The soil properties they derive from
+        are set in setup_soil_properties (spinup) or loaded from the spinup (run),
+        as new arrays in both cases; the values are computed again whenever one of
+        these arrays has been replaced by another. Code that changes one of them in
+        place must call reset_static_topsoil_properties.
+
+        Returns:
+            The thickness-weighted mean clay content and bulk density, and the water
+            content at field capacity and at wilting point, of the top three layers.
+        """
+        sources: tuple[TwoDArrayFloat32, ...] = (
+            self.HRU.var.soil_layer_height_m,
+            self.HRU.var.clay_percentage,
+            self.HRU.var.bulk_density_kg_per_dm3,
+            self.HRU.var.water_content_field_capacity_m,
+            self.HRU.var.water_content_wilting_point_m,
+        )
+        cached: tuple[tuple[TwoDArrayFloat32, ...], StaticTopsoilProperties] | None = (
+            getattr(self, "_static_topsoil_properties", None)
+        )
+        if cached is not None and all(
+            current is used for current, used in zip(sources, cached[0], strict=True)
+        ):
+            return cached[1]
+        (
+            soil_layer_height_m,
+            clay_percentage,
+            bulk_density_kg_per_dm3,
+            water_content_field_capacity_m,
+            water_content_wilting_point_m,
+        ) = sources
+        topsoil_thickness_m = soil_layer_height_m[:, :3]
+        topsoil_properties = StaticTopsoilProperties(
+            clay_percentage=(clay_percentage[:, :3] * topsoil_thickness_m).sum(axis=1)
+            / topsoil_thickness_m.sum(axis=1),
+            bulk_density_kg_per_dm3=(
+                bulk_density_kg_per_dm3[:, :3] * topsoil_thickness_m
+            ).sum(axis=1)
+            / topsoil_thickness_m.sum(axis=1),
+            water_content_field_capacity_m=water_content_field_capacity_m[:, :3].sum(
+                axis=1
+            ),
+            water_content_wilting_point_m=water_content_wilting_point_m[:, :3].sum(
+                axis=1
+            ),
+        )
+        self._static_topsoil_properties: (
+            tuple[tuple[TwoDArrayFloat32, ...], StaticTopsoilProperties] | None
+        ) = (sources, topsoil_properties)
+        return topsoil_properties
+
+    def reset_static_topsoil_properties(self) -> None:
+        """Forget the kept topsoil properties, so that they are computed again."""
+        self._static_topsoil_properties = None
+
     def get_macropore_infiltration_capacity_m_per_s(self) -> ArrayFloat32:
         """Macropore infiltration capacity per HRU (m/s).
 
@@ -231,29 +298,23 @@ class LandSurfaceSubsurface:
         """
         land_use_type = self.HRU.var.land_use_type
         is_cropland = self.HRU.var.land_owners != -1
-        topsoil_thickness_m = self.HRU.var.soil_layer_height_m[:, :3]
-        topsoil_clay_percentage = (
-            self.HRU.var.clay_percentage[:, :3] * topsoil_thickness_m
-        ).sum(axis=1) / topsoil_thickness_m.sum(axis=1)
-        topsoil_bulk_density_kg_per_dm3 = (
-            self.HRU.var.bulk_density_kg_per_dm3[:, :3] * topsoil_thickness_m
-        ).sum(axis=1) / topsoil_thickness_m.sum(axis=1)
+        topsoil: StaticTopsoilProperties = self._get_static_topsoil_properties()
         # Every farmer-owned land unit counts as arable (LUT2 in Jarvis et al., 2013).
         # Perennial crops (orchards, vineyards) are LUT1 there, without the tillage
         # reduction; this may need to change once perennial crops are distinguished.
         # Shrinkage cracks open as the topsoil dries (start of the day).
+        water_content_m: TwoDArrayFloat32 = self.HRU.var.water_content_m
         crack_open_fraction = get_crack_open_fraction(
-            water_content_m=self.HRU.var.water_content_m[:, :3].sum(axis=1),
-            water_content_field_capacity_m=self.HRU.var.water_content_field_capacity_m[
-                :, :3
-            ].sum(axis=1),
-            water_content_wilting_point_m=self.HRU.var.water_content_wilting_point_m[
-                :, :3
-            ].sum(axis=1),
+            # the sum of the three topsoil layers, in the order of .sum(axis=1)
+            water_content_m=water_content_m[:, 0]
+            + water_content_m[:, 1]
+            + water_content_m[:, 2],
+            water_content_field_capacity_m=topsoil.water_content_field_capacity_m,
+            water_content_wilting_point_m=topsoil.water_content_wilting_point_m,
         )
         capacity = get_macropore_conductivity_jarvis(
-            clay_percentage=topsoil_clay_percentage,
-            bulk_density_kg_per_dm3=topsoil_bulk_density_kg_per_dm3,
+            clay_percentage=topsoil.clay_percentage,
+            bulk_density_kg_per_dm3=topsoil.bulk_density_kg_per_dm3,
             is_arable=is_cropland,
             crack_open_fraction=crack_open_fraction,
         )

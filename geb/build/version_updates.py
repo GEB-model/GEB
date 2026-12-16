@@ -13,11 +13,16 @@ if TYPE_CHECKING:
     from geb.build import GEBModel as GEBModelBuild
 
 VERSION_UPDATES: dict[str, list[str]] = {
+    "1.0.1": [
+        "[manual] The build method setup_river_surface no longer exists (setup_river_surface_profiles now also makes the river surface and the river slope of the routing grid): remove it from custom build.yml files unless inherited from reasonable_default_build.yml, and delete the line setup_river_surface from input/progress.txt (otherwise `geb build --continue` stops at it). The file grid/routing/dem_water_surface_elevation_m.zarr is no longer used and can be deleted.",
+        "[update-method;setup_river_surface_profiles]",
+        "[update-method;setup_floodplains]",
+        "[manual] Rerun spinup and simulation.",
+    ],
     "1.0.0rc2": [
         "[update-method;setup_waterbodies]",
         "[update-method;setup_river_surface_profiles]",
         "[update-method;setup_floodplains]",
-        "[update-method;setup_river_surface]",
         "[update-method;setup_discharge_observations]",
         "[manual] Rerun spinup and simulation to use GDW reservoirs and their construction years.",
     ],
@@ -26,7 +31,6 @@ VERSION_UPDATES: dict[str, list[str]] = {
         "[update-method;setup_river_surface_profiles]",
         "[update-method;setup_elevation_zones]",
         "[update-method;setup_floodplains]",
-        "[update-method;setup_river_surface]",
         "[update-method;setup_bankfull_return_period]",
         "[update-method;setup_poorly_drained_soil]",
         "[update-method;setup_weathered_rock]",

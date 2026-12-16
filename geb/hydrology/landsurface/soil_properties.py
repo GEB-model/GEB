@@ -577,6 +577,8 @@ class LandSurfaceSoilProperties(LandSurfaceSubsurface):
         ).all()
 
         self.HRU.var.packed_soil_properties = packed_soil_properties
+        # derived from the soil properties set above
+        self.reset_static_topsoil_properties()
 
         # Point existing HRU variable attributes to slices of the packed array
         # to avoid holding duplicate arrays in memory while preserving downstream access.

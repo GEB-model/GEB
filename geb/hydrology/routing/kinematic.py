@@ -7,6 +7,7 @@ from geb.geb_types import (
     ArrayBool,
     ArrayFloat32,
     ArrayFloat64,
+    ArrayInt32,
 )
 from geb.numba_config import NUMBA_CACHE
 
@@ -18,21 +19,16 @@ from .topology import (
 )
 
 __all__: list[str] = [
-    "KINEMATIC_PARALLEL_THRESHOLD",
     "MAX_ITERS_KINEMATIC",
     "update_node_kinematic",
     "_run_kinematic_step",
-    "_run_kinematic_step_parallel",
-    "_run_kinematic_step_serial",
     "_solve_kinematic_reach",
+    "_time_centre_kinematic_outflow",
     "_transfer_waterbody_outflows",
     "_waterbody_release_over_timestep",
 ]
 
 MAX_ITERS_KINEMATIC: int = 10
-
-# Threshold of headwater reach count above which parallel multi-threading outperforms serial execution
-KINEMATIC_PARALLEL_THRESHOLD: int = 5000
 
 
 @njit(cache=NUMBA_CACHE)
@@ -512,6 +508,7 @@ def _solve_kinematic_reach(
     return kinematic_discharge
 
 
+@njit(parallel=True, cache=NUMBA_CACHE)
 def _run_kinematic_step(
     dt_f32: np.float32,
     inv_dt_f32: np.float32,
@@ -527,11 +524,15 @@ def _run_kinematic_step(
     kin: KinematicTopology,
     wb: WaterbodyCoupling,
     ret: RetentionCoupling,
-) -> None:
-    """Executes kinematic wave routing across headwater and connected reaches with in-place updates.
+) -> int:
+    """Kinematic wave routing of all kinematic reaches, the trees of reaches in parallel.
 
-    Phase 1 solves all independent headwater reaches (in-degree 0) in parallel using prange.
-    Phase 2 solves all downstream connected reaches in topological order with O(1) push-based inflow accumulation.
+    The reaches are stored tree by tree (order_kinematic_trees). Every thread routes
+    parts of whole trees (kin.part_offsets), each tree from its headwaters to its
+    outlet, and passes the outflow of a reach on to the reach downstream. A reach gets
+    the outflow of its upstream reaches in ascending order of their index and the
+    waterbodies get their inflow in ascending order of the reaches, so the results do
+    not depend on the number of threads.
 
     Args:
         dt_f32: Routing time step duration (seconds).
@@ -541,7 +542,8 @@ def _run_kinematic_step(
         sideflow_m3: Lateral inflow volume per reach (m³).
         evaporation_m3: Potential evaporation volume per reach (m³).
         transmission_loss_m3: Potential river transmission loss volume per reach (m³).
-        over_abstraction_m3: Cumulative volume of over-abstraction (m³).
+        over_abstraction_m3: Output volume of over-abstraction per reach (m³); set for
+            every kinematic reach.
         actual_evaporation_m3: Output actual evaporation volume array to populate (m³).
         actual_transmission_loss_m3: Output actual transmission loss volume array to populate (m³).
         updated_discharge_m3_s: Output discharge array to populate (m³/s).
@@ -549,13 +551,19 @@ def _run_kinematic_step(
         wb: Waterbody coupling parameters, links, and storage state tables.
         ret: Flood retention basin state tables and control parameters.
 
-    Raises:
-        ValueError: If non-finite discharge is computed in any kinematic wave reach.
+    Returns:
+        Number of reaches with a non-finite discharge (counted in debug mode only;
+        the caller raises the error, because a raise in this function would keep
+        numba from running the loop in parallel).
     """
-    kin.kin_inflow_m3_s.fill(np.float32(0.0))
     # Arrays written inside the prange loop are taken out of the NamedTuples first:
     # numba loses prange writes through NamedTuple attributes (see _solve_kinematic_reach).
+    kin_inflow_m3_s: ArrayFloat32 = kin.kin_inflow_m3_s
+    kin_inflow_m3_s.fill(np.float32(0.0))
     kin_wb_inflow_m3: ArrayFloat32 = kin.kin_wb_inflow_m3
+    kin_ds_reach: ArrayInt32 = kin.kin_ds_reach
+    part_offsets: ArrayInt32 = kin.part_offsets
+    reaches_to_waterbody: ArrayInt32 = kin.reaches_to_waterbody
     ret_storage_m3: ArrayFloat32 = ret.storage_m3
     ret_inflow_m3: ArrayFloat32 = ret.inflow_m3
     ret_outflow_m3: ArrayFloat32 = ret.outflow_m3
@@ -563,130 +571,105 @@ def _run_kinematic_step(
     ret_controlled: ArrayBool = ret.controlled_retention
     ret_activation_threshold_m3_s: ArrayFloat32 = ret.activation_threshold_m3_s
     has_wb_to_kin: bool = len(kin.wb_to_kin_target_reach) > 0
-    n_headwater: int = kin.n_kin_headwater
+    n_parts: int = part_offsets.size - 1
+    n_not_finite: int = 0
 
-    # Route headwater reaches in parallel across threads.
-    # Headwaters have no upstream river reaches feeding them, making them mutually
-    # independent. They can be computed concurrently without race conditions.
-    for i in prange(n_headwater):
-        # Collect local lateral runoff and waterbody releases (upstream river inflow is 0).
-        node_sideflow: np.float32 = sideflow_m3[i]
-        if has_wb_to_kin:
-            node_sideflow += kin_wb_inflow_m3[i]
-            kin_wb_inflow_m3[i] = np.float32(0.0)
+    for part in prange(n_parts):
+        # Within a part the reaches are in topological order: all upstream reaches of
+        # reach i have added their outflow to kin_inflow_m3_s[i] before i is solved.
+        for i in range(part_offsets[part], part_offsets[part + 1]):
+            over_abstraction_m3[i] = np.float32(0.0)
+            # Local lateral runoff and waterbody releases.
+            node_sideflow: np.float32 = sideflow_m3[i]
+            if has_wb_to_kin:
+                node_sideflow += kin_wb_inflow_m3[i]
+                kin_wb_inflow_m3[i] = np.float32(0.0)
 
-        _solve_kinematic_reach(
-            reach_idx=i,
-            upstream_inflow_m3_s=np.float32(0.0),
-            node_sideflow=node_sideflow,
-            dt_f32=dt_f32,
-            inv_dt_f32=inv_dt_f32,
-            previous_discharge=previous_discharge_m3_s[i],
-            evaporation_vol_m3=evaporation_m3[i],
-            transmission_loss_vol_m3=transmission_loss_m3[i],
-            river_storage_alpha=kin.river_storage_alpha[i],
-            river_storage_beta=kin.river_storage_beta[i],
-            river_length=kin.river_length[i],
-            stream_width_m=kin.stream_width[i],
-            bankfull_depth_m=kin.bankfull_depth[i],
-            floodplain_width_m=kin.floodplain_width[i],
-            floodplain_conveyance=kin.floodplain_conveyance[i],
-            river_storage_m3=river_storage_m3,
-            updated_discharge_m3_s=updated_discharge_m3_s,
-            actual_evaporation_m3=actual_evaporation_m3,
-            actual_transmission_loss_m3=actual_transmission_loss_m3,
-            over_abstraction_m3=over_abstraction_m3,
-            ret_id=int(kin.retention_node_id[i]),
-            ret_storage_m3=ret_storage_m3,
-            ret_inflow_m3=ret_inflow_m3,
-            ret_outflow_m3=ret_outflow_m3,
-            ret_max_storage_m3=ret_max_storage_m3,
-            ret_controlled=ret_controlled,
-            ret_activation_threshold_m3_s=ret_activation_threshold_m3_s,
-            ret_release_threshold_factor=ret.release_threshold_factor,
+            kinematic_discharge: np.float32 = _solve_kinematic_reach(
+                reach_idx=i,
+                upstream_inflow_m3_s=kin_inflow_m3_s[i],
+                node_sideflow=node_sideflow,
+                dt_f32=dt_f32,
+                inv_dt_f32=inv_dt_f32,
+                previous_discharge=previous_discharge_m3_s[i],
+                evaporation_vol_m3=evaporation_m3[i],
+                transmission_loss_vol_m3=transmission_loss_m3[i],
+                river_storage_alpha=kin.river_storage_alpha[i],
+                river_storage_beta=kin.river_storage_beta[i],
+                river_length=kin.river_length[i],
+                stream_width_m=kin.stream_width[i],
+                bankfull_depth_m=kin.bankfull_depth[i],
+                floodplain_width_m=kin.floodplain_width[i],
+                floodplain_conveyance=kin.floodplain_conveyance[i],
+                river_storage_m3=river_storage_m3,
+                updated_discharge_m3_s=updated_discharge_m3_s,
+                actual_evaporation_m3=actual_evaporation_m3,
+                actual_transmission_loss_m3=actual_transmission_loss_m3,
+                over_abstraction_m3=over_abstraction_m3,
+                ret_id=int(kin.retention_node_id[i]),
+                ret_storage_m3=ret_storage_m3,
+                ret_inflow_m3=ret_inflow_m3,
+                ret_outflow_m3=ret_outflow_m3,
+                ret_max_storage_m3=ret_max_storage_m3,
+                ret_controlled=ret_controlled,
+                ret_activation_threshold_m3_s=ret_activation_threshold_m3_s,
+                ret_release_threshold_factor=ret.release_threshold_factor,
+            )
+            if __debug__:
+                if not np.isfinite(kinematic_discharge):
+                    n_not_finite += 1
+            ds_reach: int = kin_ds_reach[i]
+            if ds_reach != -1:
+                kin_inflow_m3_s[ds_reach] += kinematic_discharge
+
+    # Outflow into waterbodies, in ascending order of the reaches. Several trees can
+    # drain into one waterbody, so this is not done in the parallel loop.
+    for j in range(reaches_to_waterbody.size):
+        reach: int = reaches_to_waterbody[j]
+        wb_ds_id: int = kin.kin_ds_waterbody_id[reach]
+        outflow_volume_m3: np.float32 = updated_discharge_m3_s[reach] * dt_f32
+        wb.storage_m3[wb_ds_id] += np.float64(outflow_volume_m3)
+        if outflow_volume_m3 > np.float32(0.0):
+            wb.inflow_m3[wb_ds_id] += outflow_volume_m3
+
+    return n_not_finite
+
+
+@njit(cache=NUMBA_CACHE)
+def _time_centre_kinematic_outflow(
+    reaches: ArrayInt32,
+    dt: float,
+    previous_discharge_m3_s: ArrayFloat32,
+    updated_discharge_m3_s: ArrayFloat32,
+    river_storage_m3: ArrayFloat64,
+    end_of_timestep_discharge_m3_s: ArrayFloat32,
+) -> None:
+    """Time-centres the outflow of kinematic reaches that drain into inertial reaches.
+
+    See LocalInertial._time_centre_kinematic_inflow_to_inertial.
+
+    Args:
+        reaches: Kinematic reaches that drain into an inertial reach (each once).
+        dt: Routing timestep duration (seconds).
+        previous_discharge_m3_s: Discharge at the start of the timestep (m³/s).
+        updated_discharge_m3_s: Discharge at the end of the timestep (m³/s); replaced by
+            the time-centred outflow for the given reaches.
+        river_storage_m3: Reach storage (m³), corrected for the change in outflow.
+        end_of_timestep_discharge_m3_s: Output: discharge at the end of the timestep
+            of the given reaches (m³/s).
+    """
+    for j in range(reaches.size):
+        i: int = reaches[j]
+        q_new: np.float32 = updated_discharge_m3_s[i]
+        end_of_timestep_discharge_m3_s[j] = q_new
+        q_new_vol: float = np.float64(q_new) * dt
+        centred_vol: float = (
+            0.5 * (np.float64(previous_discharge_m3_s[i]) + np.float64(q_new)) * dt
         )
-
-    # Pass headwater outflows to downstream reaches and waterbodies.
-    # This must be done in serial to avoid race conditions.
-    for i in range(kin.n_kin_headwater):
-        q_head: np.float32 = updated_discharge_m3_s[i]
-        if __debug__:
-            if not np.isfinite(q_head):
-                raise ValueError(
-                    "Non-finite discharge computed in kinematic wave reach."
-                )
-        ds_reach: int = kin.kin_ds_reach[i]
-        if ds_reach != -1:
-            kin.kin_inflow_m3_s[ds_reach] += q_head
-
-        wb_ds_id: int = kin.kin_ds_waterbody_id[i]
-        if wb_ds_id != -1:
-            outflow_vol_hw: np.float32 = q_head * dt_f32
-            wb.storage_m3[wb_ds_id] += np.float64(outflow_vol_hw)
-            if outflow_vol_hw > np.float32(0.0):
-                wb.inflow_m3[wb_ds_id] += outflow_vol_hw
-
-    # Route connected reaches in downstream topological order.
-    # Because reaches are sorted topologically, all upstream reaches feeding reach `i`
-    # have already finished and deposited their outflow into kin_inflow_m3_s[i].
-    for i in range(n_headwater, kin.n_kinematic):
-        node_sideflow: np.float32 = sideflow_m3[i]
-        if has_wb_to_kin:
-            node_sideflow += kin_wb_inflow_m3[i]
-            kin_wb_inflow_m3[i] = np.float32(0.0)
-
-        kinematic_discharge: np.float32 = _solve_kinematic_reach(
-            reach_idx=i,
-            upstream_inflow_m3_s=kin.kin_inflow_m3_s[i],
-            node_sideflow=node_sideflow,
-            dt_f32=dt_f32,
-            inv_dt_f32=inv_dt_f32,
-            previous_discharge=previous_discharge_m3_s[i],
-            evaporation_vol_m3=evaporation_m3[i],
-            transmission_loss_vol_m3=transmission_loss_m3[i],
-            river_storage_alpha=kin.river_storage_alpha[i],
-            river_storage_beta=kin.river_storage_beta[i],
-            river_length=kin.river_length[i],
-            stream_width_m=kin.stream_width[i],
-            bankfull_depth_m=kin.bankfull_depth[i],
-            floodplain_width_m=kin.floodplain_width[i],
-            floodplain_conveyance=kin.floodplain_conveyance[i],
-            river_storage_m3=river_storage_m3,
-            updated_discharge_m3_s=updated_discharge_m3_s,
-            actual_evaporation_m3=actual_evaporation_m3,
-            actual_transmission_loss_m3=actual_transmission_loss_m3,
-            over_abstraction_m3=over_abstraction_m3,
-            ret_id=int(kin.retention_node_id[i]),
-            ret_storage_m3=ret_storage_m3,
-            ret_inflow_m3=ret_inflow_m3,
-            ret_outflow_m3=ret_outflow_m3,
-            ret_max_storage_m3=ret_max_storage_m3,
-            ret_controlled=ret_controlled,
-            ret_activation_threshold_m3_s=ret_activation_threshold_m3_s,
-            ret_release_threshold_factor=ret.release_threshold_factor,
-        )
-
-        wb_ds_id: int = kin.kin_ds_waterbody_id[i]
-        if wb_ds_id != -1:
-            outflow_volume_m3: np.float32 = kinematic_discharge * dt_f32
-            wb.storage_m3[wb_ds_id] += np.float64(outflow_volume_m3)
-            if outflow_volume_m3 > np.float32(0.0):
-                wb.inflow_m3[wb_ds_id] += outflow_volume_m3
-
-        if __debug__:
-            if not np.isfinite(kinematic_discharge):
-                raise ValueError(
-                    "Non-finite discharge computed in kinematic wave reach."
-                )
-
-        ds_reach: int = kin.kin_ds_reach[i]
-        if ds_reach != -1:
-            kin.kin_inflow_m3_s[ds_reach] += kinematic_discharge
-
-
-_run_kinematic_step_serial = njit(parallel=False, cache=NUMBA_CACHE)(
-    _run_kinematic_step
-)
-_run_kinematic_step_parallel = njit(parallel=True, cache=NUMBA_CACHE)(
-    _run_kinematic_step
-)
+        # as np.minimum(centred volume, limit): the limit for missing values and for
+        # ties (zeros of opposite sign), so that results are bit for bit the same
+        limit_vol: float = q_new_vol + river_storage_m3[i]
+        if not (centred_vol < limit_vol or np.isnan(centred_vol)):
+            centred_vol = limit_vol
+        river_storage_m3[i] += q_new_vol - centred_vol
+        updated_discharge_m3_s[i] = np.float32(centred_vol / dt)

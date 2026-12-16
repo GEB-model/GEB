@@ -32,27 +32,31 @@ from .inertial_kernel import (
     _compute_inertial_substeps_cfl_serial,
     _compute_stage_from_storage_inertial,
     _gather_inputs,
-    _run_inertial_substeps_parallel,
-    _run_inertial_substeps_serial,
     _scatter_outputs,
+    run_inertial_substeps,
 )
 from .kinematic import (
-    KINEMATIC_PARALLEL_THRESHOLD,
-    _run_kinematic_step_parallel,
-    _run_kinematic_step_serial,
+    _run_kinematic_step,
+    _time_centre_kinematic_outflow,
     _transfer_waterbody_outflows,
 )
 from .topology import (
     BOUNDARY_INTERNAL,
+    KINEMATIC_TREE_PARTS,
     InertialTopology,
     KinematicTopology,
     RetentionCoupling,
     RetentionLinks,
     RoutingTopology,
+    TeamRanges,
+    TeamSchedule,
     WaterbodyCoupling,
     WaterbodyLinks,
     build_routing_topology,
+    build_team_schedule,
     get_downstream_bed_elevation,
+    new_team_ranges,
+    order_kinematic_trees,
 )
 
 __all__: list[str] = [
@@ -174,8 +178,8 @@ def determine_optimal_inertial_threads(
 ) -> int:
     """Determines the optimal number of OpenMP worker threads for local inertial routing.
 
-    Balances parallel scaling efficiency against OpenMP fork-join dispatch overhead and
-    cross-core cache invalidation. In high-performance computing environments (e.g., Slurm),
+    Balances parallel scaling efficiency against the synchronisation cost of the thread
+    team. In high-performance computing environments (e.g., Slurm),
     respects allocated CPU quotas (via SLURM_CPUS_PER_TASK and CPU affinity masks)
     while capping at physical core boundaries to prevent simultaneous multithreading (SMT)
     hyperthread L1 cache thrashing.
@@ -238,10 +242,11 @@ def determine_optimal_inertial_threads(
         available_cpus = allocated_cpus
     available_cpus = max(1, available_cpus)
 
-    # Grain size heuristic: allocate at least ~1,000 reaches per thread to outweigh OpenMP overhead
+    # Grain size heuristic: at least ~1,000 reaches per thread to outweigh the barrier cost
+    # of the thread team (the Rhine-Meuse network, 42,674 reaches, still speeds up from 16
+    # to 32 threads)
     grain_threads: int = max(1, n_inertial // 1000)
-    # Benchmark results show parallel speedup peaks around 16 cores before cross-CCX memory bus saturates
-    optimal_threads: int = min(grain_threads, 16, available_cpus)
+    optimal_threads: int = min(grain_threads, available_cpus)
     return max(1, optimal_threads)
 
 
@@ -475,10 +480,27 @@ class LocalInertial:
             else:
                 inertial_nodes_orig.append(node)
 
-        n_kin_headwater: int = len(kin_headwaters)
-        n_kinematic: int = n_kin_headwater + len(kin_connected)
-        sorted_idxs[:n_kin_headwater] = kin_headwaters
-        sorted_idxs[n_kin_headwater:n_kinematic] = kin_connected
+        # The kinematic reaches are stored tree by tree, so that parts of whole trees
+        # are contiguous ranges that are routed in parallel (see order_kinematic_trees).
+        # Within a tree the headwaters come first, then the other reaches in topological
+        # order: a reach lies before the reach it drains into. This order fixes the
+        # order in which inflows are added up at confluences and in waterbodies.
+        kinematic_nodes: ArrayInt32 = np.array(
+            kin_headwaters + kin_connected, dtype=np.int32
+        )
+        n_kinematic: int = kinematic_nodes.size
+        kinematic_position: ArrayInt32 = np.full(n_up_nodes, -1, dtype=np.int32)
+        kinematic_position[kinematic_nodes] = np.arange(n_kinematic, dtype=np.int32)
+        ds_of_kinematic: ArrayInt32 = ds_node_orig[kinematic_nodes]
+        kinematic_tree_order, kin_part_offsets = order_kinematic_trees(
+            ds_reach=np.where(
+                ds_of_kinematic != -1,
+                kinematic_position[np.maximum(ds_of_kinematic, 0)],
+                -1,
+            ).astype(np.int32),
+            n_parts=KINEMATIC_TREE_PARTS,
+        )
+        sorted_idxs[:n_kinematic] = kinematic_nodes[kinematic_tree_order]
 
         # Order inertial reaches along continuous downstream paths for sequential memory access
         inertial_set: set[int] = set(inertial_nodes_orig)
@@ -521,7 +543,6 @@ class LocalInertial:
 
         self.sorted_idxs: ArrayInt32 = sorted_idxs
         self.inv_idxs: ArrayInt32 = inv_idxs
-        self.n_kin_headwater: int = n_kin_headwater
         self.n_kinematic: int = n_kinematic
         self.n_inertial: int = n_inertial
         self.max_threads: int | None = max_threads
@@ -619,7 +640,7 @@ class LocalInertial:
         routing_topo: RoutingTopology = build_routing_topology(
             n_kinematic=self.n_kinematic,
             n_inertial=self.n_inertial,
-            n_kin_headwater=self.n_kin_headwater,
+            kin_part_offsets=kin_part_offsets,
             upstream_matrix=upstream_matrix,
             ds_node=ds_node,
             bed_elevation_perm=bed_elevation_perm,
@@ -660,6 +681,21 @@ class LocalInertial:
         )
         self._wb_links: WaterbodyLinks = routing_topo.waterbody_links
         self._ret_links: RetentionLinks = routing_topo.retention_links
+        self._team_schedule: TeamSchedule = build_team_schedule(
+            topology=self._topology,
+            waterbody_links=self._wb_links,
+            retention_links=self._ret_links,
+            n_waterbodies=n_wb,
+            n_retention_basins=n_ret,
+        )
+        # Small domains run on a team of one thread.
+        self._team_ranges: TeamRanges = new_team_ranges(
+            topology=self._topology,
+            schedule=self._team_schedule,
+            n_threads=(
+                self._n_threads if n_inertial >= INERTIAL_PARALLEL_THRESHOLD else 1
+            ),
+        )
         # Kinematic reaches draining into an inertial reach.
         self._kin_to_inertial: ArrayInt32 = np.unique(
             self._kinematic_topology.inertial_up_kin_indices
@@ -730,7 +766,8 @@ class LocalInertial:
         self._substep_buffers: SubstepBuffers = SubstepBuffers(
             stage_buf=self._stage_buf,
             min_dt_buf=np.empty(n_inertial, dtype=np.float32),
-            rev_demand_buf=np.empty(n_inertial, dtype=np.float32),
+            flow_magnitude_buf=np.empty(n_inertial, dtype=np.float32),
+            hydraulic_depth_buf=np.empty(n_inertial, dtype=np.float32),
             wb_release_volume_substep=np.empty(n_inertial, dtype=np.float32),
             total_flow_rate_buf=np.empty(n_inertial, dtype=np.float32),
             discharge_vol_sum_inertial=np.empty(n_inertial, dtype=np.float32),
@@ -741,7 +778,6 @@ class LocalInertial:
             terminal_wb_outflow_accum_m3=np.zeros(1, dtype=np.float32),
             substep_discharge_inertial=np.empty(n_inertial, dtype=np.float32),
             kinematic_inflow_rate_inertial=np.empty(n_inertial, dtype=np.float32),
-            block_min_buf=np.empty(2048, dtype=np.float32),
         )
 
         self._waterbody_inflow_perm: ArrayFloat32 = np.empty(n_wb, dtype=np.float32)
@@ -1032,21 +1068,14 @@ class LocalInertial:
         k: ArrayInt32 = self._kin_to_inertial
         if k.size == 0:
             return
-        q_new: ArrayFloat32 = self._updated_discharge_perm[k]
-        self._kin_to_inertial_state[:] = q_new
-        dt: float = float(dt_f32)
-        q_new_vol: ArrayFloat64 = q_new.astype(np.float64) * dt
-        centred_vol: ArrayFloat64 = np.minimum(
-            0.5
-            * (
-                self._discharge_prev_perm[k].astype(np.float64)
-                + q_new.astype(np.float64)
-            )
-            * dt,
-            q_new_vol + self._river_storage_perm[k],
+        _time_centre_kinematic_outflow(
+            reaches=k,
+            dt=float(dt_f32),
+            previous_discharge_m3_s=self._discharge_prev_perm,
+            updated_discharge_m3_s=self._updated_discharge_perm,
+            river_storage_m3=self._river_storage_perm,
+            end_of_timestep_discharge_m3_s=self._kin_to_inertial_state,
         )
-        self._river_storage_perm[k] += q_new_vol - centred_vol
-        self._updated_discharge_perm[k] = (centred_vol / dt).astype(np.float32)
 
     def step(
         self,
@@ -1188,14 +1217,16 @@ class LocalInertial:
         dt_f32: np.float32 = np.float32(self.dt)
         inv_dt_f32: np.float32 = np.float32(1.0 / dt_f32)
 
-        self._over_abstraction_perm.fill(0.0)
-        self._actual_evaporation_perm.fill(0.0)
-        self._actual_trans_loss_perm.fill(0.0)
+        # The kinematic step sets these outputs for every kinematic reach; the
+        # inertial substeps add to them.
+        self._over_abstraction_perm[self.n_kinematic :].fill(0.0)
+        self._actual_evaporation_perm[self.n_kinematic :].fill(0.0)
+        self._actual_trans_loss_perm[self.n_kinematic :].fill(0.0)
         self._waterbody_inflow_perm.fill(0.0)
         self._waterbody_outflow_m3.fill(0.0)
         self._retention_inflow_perm.fill(0.0)
         self._retention_outflow_perm.fill(0.0)
-        self._updated_discharge_perm.fill(0.0)
+        self._updated_discharge_perm[self.n_kinematic :].fill(0.0)
         self._substep_buffers.kinematic_inflow_rate_inertial.fill(0.0)
 
         n_other_start: int = self.n_kinematic + self.n_inertial
@@ -1209,12 +1240,7 @@ class LocalInertial:
         )
 
         if self.n_kinematic > 0:
-            run_kinematic = (
-                _run_kinematic_step_parallel
-                if self.n_kinematic >= KINEMATIC_PARALLEL_THRESHOLD
-                else _run_kinematic_step_serial
-            )
-            run_kinematic(
+            n_not_finite: int = _run_kinematic_step(
                 dt_f32=dt_f32,
                 inv_dt_f32=inv_dt_f32,
                 previous_discharge_m3_s=self._discharge_prev_perm,
@@ -1230,6 +1256,10 @@ class LocalInertial:
                 wb=wb_coupling,
                 ret=ret_coupling,
             )
+            if n_not_finite > 0:
+                raise ValueError(
+                    f"Non-finite discharge computed in {n_not_finite} kinematic wave reaches."
+                )
             self._time_centre_kinematic_inflow_to_inertial(dt_f32)
 
         if self.n_inertial > 0:
@@ -1265,12 +1295,6 @@ class LocalInertial:
                 if is_parallel_inertial
                 else _compute_inertial_substeps_cfl_serial
             )
-            run_inertial = (
-                _run_inertial_substeps_parallel
-                if is_parallel_inertial
-                else _run_inertial_substeps_serial
-            )
-
             try:
                 diagnostics: RoutingStepDiagnostics = compute_cfl(
                     dt_f32=dt_f32,
@@ -1291,7 +1315,7 @@ class LocalInertial:
                 num_inertial_substeps: int = diagnostics.num_inertial_substeps
                 substep_discharge_inertial[:] = previous_discharge_m3_s_inertial[:]
 
-                run_inertial(
+                run_inertial_substeps(
                     num_inertial_substeps=num_inertial_substeps,
                     dt_f32=dt_f32,
                     n_inertial=self.n_inertial,
@@ -1311,21 +1335,13 @@ class LocalInertial:
                     wb=wb_coupling,
                     ret=ret_coupling,
                     buffers=self._substep_buffers,
+                    schedule=self._team_schedule,
+                    ranges=self._team_ranges,
                     initialize_stages=False,
                 )
             finally:
                 if need_restore:
                     numba.set_num_threads(orig_threads)
-
-        # The momentum state is the end-of-timestep discharge: for inertial reaches
-        # the discharge after the last substep, for kinematic reaches the discharge
-        # at the end of the timestep.
-        self._discharge_state_perm[:] = self._updated_discharge_perm
-        if self.n_inertial > 0:
-            self._discharge_state_perm[inertial_start:inertial_end] = (
-                self._substep_buffers.substep_discharge_inertial
-            )
-        self._discharge_state_perm[self._kin_to_inertial] = self._kin_to_inertial_state
 
         terminal_wb_outflow_m3: np.float32 = (
             self._substep_buffers.terminal_wb_outflow_accum_m3[0]
@@ -1398,20 +1414,36 @@ class LocalInertial:
                 self._actual_trans_loss_perm,
                 self._over_abstraction_perm,
                 self._river_storage_perm,
+                self._substep_buffers.substep_discharge_inertial,
+                self._kin_to_inertial,
+                self._kin_to_inertial_state,
+                self.n_kinematic,
+                self.n_inertial,
                 self._discharge_out,
                 self._actual_evap_out,
                 self._actual_trans_loss_out,
                 self._over_abs_out,
                 river_storage_m3,
+                self._discharge_state_out,
             )
             out_discharge = self._discharge_out
-            self._discharge_state_out[self.sorted_idxs] = self._discharge_state_perm
             out_discharge_state = self._discharge_state_out
             out_storage = river_storage_m3
             out_actual_evap = self._actual_evap_out
             out_actual_trans_loss = self._actual_trans_loss_out
             out_over_abs = self._over_abs_out
         else:
+            # The momentum state is the end-of-timestep discharge: for inertial reaches
+            # the discharge after the last substep, for kinematic reaches the discharge
+            # at the end of the timestep (as in _scatter_outputs).
+            self._discharge_state_perm[:] = self._updated_discharge_perm
+            if self.n_inertial > 0:
+                self._discharge_state_perm[inertial_start:inertial_end] = (
+                    self._substep_buffers.substep_discharge_inertial
+                )
+            self._discharge_state_perm[self._kin_to_inertial] = (
+                self._kin_to_inertial_state
+            )
             out_discharge = self._updated_discharge_perm
             out_discharge_state = self._discharge_state_perm
             out_storage = self._river_storage_perm
