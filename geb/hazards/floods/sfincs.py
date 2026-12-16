@@ -86,7 +86,11 @@ from geb.workflows.river_profiles import (
     river_bed_profiles,
 )
 
-from .workflows.outflow import create_outflow_in_mask, find_domain_edge_cells
+from .workflows.outflow import (
+    create_outflow_in_mask,
+    find_domain_edge_cells,
+    get_river_surface_elevation,
+)
 from .workflows.utils import (
     create_hourly_hydrograph,
     create_hydrograph_from_discharge_shape,
@@ -399,12 +403,13 @@ class SFINCSRootModel:
                 dataframe must contain 'width', 'depth', 'manning', 'downstream_ID' and
                 'uparea_m2' columns; their water-surface profile is estimated from the
                 SFINCS elevation.
-            coastline: Lines along the coast of the coastal subbasins in the domain
-                (the parts of their border that they do not share with other
-                subbasins). Only used for inland models. The active cells on the outer
-                edge of the domain along these lines become outflow boundary cells
-                (SFINCS mask 3), through which water that reaches the coast leaves the
-                model. Other edges of the domain stay closed. If None or empty, there
+            coastline: Lines along the coast of the subbasins in the domain that are
+                adjacent to the sea, indexed by subbasin ID (the parts of their border
+                without other subbasins between them and the sea). Only used for
+                inland models. The active cells on the outer edge of the domain along
+                these lines become outflow boundary cells (SFINCS mask 3), through
+                which water that reaches the coast leaves the model. Other edges,
+                including those at dunes before the coast, stay closed. If None or empty, there
                 are no outflow boundary cells.
             overwrite: Whether to overwrite the existing model if it exists. If 'auto', the model is only rebuilt if the input parameters or code have changed.
             write_figures: Whether to generate and save diagnostic figures.
@@ -912,8 +917,31 @@ class SFINCSRootModel:
                 is_burned: bool = pd.notna(river["depth"]) and (
                     burned_river_ids is None or river_idx in burned_river_ids
                 )
-                if is_burned:
-                    # water level at the river surface: the bed plus the river depth
+                # The water level is set at the river surface. It is not derived from
+                # the bed of the outflow cell, as the channel is not always burned into
+                # that cell (the river can end before the outflow point, or a deeper
+                # river can be burned there). A level that is too high lets water
+                # flow into the model.
+                river_surface_elevation: float | None = (
+                    get_river_surface_elevation(
+                        profiles=profiles.to_crs(self.utm_zone),
+                        river_id=river_idx,
+                        location=gpd.GeoSeries(
+                            [Point(river["outflow_point_xy"])], crs=self.crs
+                        )
+                        .to_crs(self.utm_zone)
+                        .iloc[0],
+                    )
+                    if is_burned and custom_rivers_to_burn is None
+                    else None
+                )
+                if river_surface_elevation is not None:
+                    self.rivers.at[river_idx, "outflow_elevation"] = (
+                        river_surface_elevation
+                    )
+                elif is_burned:
+                    # no river surface known (e.g., custom rivers): the bed plus the
+                    # river depth
                     self.rivers.at[river_idx, "outflow_elevation"] = (
                         bed_elevation + river["depth"]
                     )
@@ -1401,10 +1429,12 @@ class SFINCSRootModel:
 
         The active cells on the outer edge of the domain along the coastline become
         outflow boundary cells, through which water that reaches the coast leaves the
-        model (into the sea) but cannot enter it. The coastline is widened by one
-        and a half cell, so that the cells on the edge of the domain are found
-        although the coastline does not follow the cell edges. The water level
-        boundary cells of the river outflow are not changed.
+        model (into the sea) but cannot enter it. Where the active area ends before
+        the coastline (e.g., at dunes that are not part of the flood plain), its edge
+        stays closed: water must not leave the model through higher ground. The
+        coastline is widened by one and a half cell, so that the cells on the edge of
+        the domain are found although the coastline does not follow the cell edges.
+        The water level boundary cells of the river outflow are not changed.
 
         Must be called after the river outflow boundary is set up and before the
         boundary observation lines are set up.
@@ -1412,7 +1442,8 @@ class SFINCSRootModel:
         Args:
             subbasins_burned: The ID of the subbasin of each grid cell, aligned with
                 the model mask, with -1 outside the domain.
-            coastline: Lines along the coast of the coastal subbasins in the domain.
+            coastline: Lines along the coast of the subbasins in the domain that are
+                adjacent to the sea, indexed by subbasin ID.
         """
         assert self.sfincs_model.grid_type == "regular"
         cell_size: float = abs(float(self.mask.rio.resolution()[0]))

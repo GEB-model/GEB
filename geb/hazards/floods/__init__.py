@@ -299,9 +299,9 @@ class Floods(Module):
                 but are only used to get the river geometries and attributes for the rivers that are included in the model domain based on the subbasins variable.
             domain: The subbasins that span the model domain, e.g., the subbasins and their adjacent subbasins.
                 The subbasins are always part of the domain. If None, the model domain is the subbasins.
-            coastline: The coastline of the coastal subbasins in the domain, as lines. The
-                active cells on the edge of the domain along the coastline are outflow
-                boundary cells. If None, the domain has no outflow boundary cells.
+            coastline: The coastline of the subbasins in the domain that are adjacent to
+                the sea, as lines indexed by subbasin ID. The active cells on the outer
+                edge of the domain along the coastline are outflow boundary cells. If None, the domain has no outflow boundary cells.
             coastal: Whether to only include coastal areas in the model.
             low_elevation_coastal_zone_mask: A GeoDataFrame defining the low elevation coastal zone to set as active cells.
             coastal_boundary_exclude_mask: GeoDataFrame defining the areas to exclude from the coastal model boundary cells.
@@ -884,6 +884,11 @@ class Floods(Module):
             0.3 / 111_320.0 if domain_subbasins.crs.is_geographic else 0.3
         )
 
+        # the coastline of the sea (empty for models without coastal subbasins)
+        sea_coastline: gpd.GeoDataFrame = read_geom(
+            self.model.files["geom"]["coastal/coastlines"]
+        )
+
         inland_model_names: list[str] = []
         for subbasin_id, subbasin in riverine_active_subbasin.iterrows():
             downstream_basin = rivers.at[subbasin_id, "downstream_ID"]
@@ -956,17 +961,19 @@ class Floods(Module):
             )
 
             domain: gpd.GeoDataFrame = all_subbasins.loc[domain_subbasin_ids]
-            # Water that reaches the coast of a coastal subbasin in the domain flows
-            # into the sea: these coastlines are outflow boundaries.
+            # Water that reaches the coast of a subbasin in the domain flows into the
+            # sea: the coastlines of all subbasins without another subbasin between
+            # them and the sea are outflow boundaries.
             coastline: gpd.GeoDataFrame = get_coastline(
                 domain_subbasins=domain_subbasins.loc[domain_subbasin_ids],
                 subbasins=domain_subbasins,
                 tolerance=border_tolerance,
+                sea_coastline=sea_coastline,
             )
             self.model.logger.info(
                 f"Domain of the inland model of subbasin {subbasin_id}: "
-                f"{len(domain_subbasin_ids)} subbasins ({len(coastline)} coastal with "
-                f"a coastline), main river {main_river_ids}, outflow subbasin "
+                f"{len(domain_subbasin_ids)} subbasins ({len(coastline)} with a "
+                f"coastline: {coastline.index.tolist()}), main river {main_river_ids}, outflow subbasin "
                 f"{outflow_subbasin_id if outflow_subbasin_id is not None else 'none (river mouth in the domain)'}."
             )
 

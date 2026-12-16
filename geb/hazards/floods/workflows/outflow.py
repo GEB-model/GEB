@@ -1,6 +1,8 @@
 """Workflow to detect outflow points in flood masks."""
 
+import geopandas as gpd
 import numpy as np
+import shapely
 
 from geb.geb_types import TwoDArray, TwoDArrayBool, TwoDArrayInt64
 
@@ -208,3 +210,28 @@ def find_domain_edge_cells(
         | padded[1:-1, 2:]  # east
     )
     return (mask == 1) & in_domain & can_be_edge & has_outside_neighbour
+
+
+def get_river_surface_elevation(
+    profiles: gpd.GeoDataFrame, river_id: int, location: shapely.Point
+) -> float | None:
+    """Get the water surface elevation of a river at the profile point nearest to a location.
+
+    Args:
+        profiles: Points along the rivers with columns 'river_id' and
+            'water_surface_elevation_m' (meters), in a projected CRS.
+        river_id: ID of the river.
+        location: The location, in the CRS of the profiles.
+
+    Returns:
+        The water surface elevation (meters), or None if the river has no profile
+            points with a valid water surface elevation.
+    """
+    points: gpd.GeoDataFrame = profiles[
+        (profiles["river_id"] == river_id)
+        & profiles["water_surface_elevation_m"].notna()
+    ]
+    if points.empty:
+        return None
+    nearest: int = int(np.argmin(points.distance(location).to_numpy()))
+    return float(points["water_surface_elevation_m"].iloc[nearest])

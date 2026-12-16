@@ -207,6 +207,63 @@ def test_get_coastline_without_coastal_subbasins() -> None:
     assert coastline.empty
 
 
+def test_get_coastline_of_subbasins_adjacent_to_the_sea() -> None:
+    """Test that subbasins that are not coastal get a coastline where they face the sea.
+
+    The sea is 500 m south of the subbasins, with a strip without subbasins in
+    between. Subbasins 7 and 9 are not coastal, but there are no subbasins between
+    them and the sea. Subbasins 4 and 5 have subbasins between them and the sea.
+    """
+    subbasins: gpd.GeoDataFrame = make_subbasins()
+    sea_coastline: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        geometry=[shapely.LineString([(-5000, -500), (8000, -500)])], crs=CRS
+    )
+    coastline: gpd.GeoDataFrame = get_coastline(
+        domain_subbasins=subbasins.loc[[4, 5, 7, 8, 9]],
+        subbasins=subbasins,
+        tolerance=0.01,
+        sea_coastline=sea_coastline,
+    )
+    assert coastline.index.tolist() == [7, 8, 9]
+    # the southern border faces the sea; the outer western border of subbasin 7
+    # is also unshared and can reach the sea without crossing a subbasin
+    southern_border: shapely.LineString = shapely.LineString([(0, 0), (1000, 0)])
+    assert (
+        coastline.geometry.loc[7]
+        .buffer(1)
+        .covers(shapely.LineString([(1, 0), (999, 0)]))
+    )
+    assert coastline.geometry.loc[7].distance(southern_border) == pytest.approx(0)
+
+    # the sea is too far away
+    far_coastline: gpd.GeoDataFrame = get_coastline(
+        domain_subbasins=subbasins.loc[[4, 5, 7, 8, 9]],
+        subbasins=subbasins,
+        tolerance=0.01,
+        sea_coastline=sea_coastline,
+        maximum_distance_to_sea_m=400.0,
+    )
+    assert far_coastline.index.tolist() == [8]
+
+
+def test_get_coastline_border_behind_missing_subbasin() -> None:
+    """Test that a border is closed when another subbasin is between it and the sea.
+
+    Without subbasin 5 there is a gap in the land: the borders of the subbasins around
+    the gap are not shared, but subbasin 8 is between the gap and the sea.
+    """
+    subbasins: gpd.GeoDataFrame = make_subbasins().drop(index=5)
+    coastline: gpd.GeoDataFrame = get_coastline(
+        domain_subbasins=subbasins.loc[[2]],
+        subbasins=subbasins,
+        tolerance=0.01,
+        sea_coastline=gpd.GeoDataFrame(
+            geometry=[shapely.LineString([(-5000, -500), (8000, -500)])], crs=CRS
+        ),
+    )
+    assert coastline.empty
+
+
 def test_select_domain_subbasin_ids_maximum_distance() -> None:
     """Test that subbasins further than the maximum distance are not added.
 

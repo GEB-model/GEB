@@ -1,12 +1,15 @@
 """Tests to for outflow workflow."""
 
+import geopandas as gpd
 import numpy as np
 import pytest
+import shapely
 
 from geb.geb_types import TwoDArrayBool
 from geb.hazards.floods.workflows.outflow import (
     create_outflow_in_mask,
     find_domain_edge_cells,
+    get_river_surface_elevation,
 )
 
 
@@ -210,3 +213,19 @@ def test_find_domain_edge_cells_shape_mismatch() -> None:
         find_domain_edge_cells(
             mask, np.ones((3, 4), dtype=bool), np.ones((3, 3), dtype=bool)
         )
+
+
+def test_get_river_surface_elevation() -> None:
+    """Test that the surface of the river itself nearest to the location is used."""
+    profiles: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        {
+            "river_id": [1, 1, 1, 2],
+            "water_surface_elevation_m": [2.0, 0.5, np.nan, 9.0],
+        },
+        geometry=gpd.points_from_xy([0, 100, 200, 250], [0, 0, 0, 0]),
+        crs="EPSG:32615",
+    )
+    # river 2 is nearer, and the nearest point of river 1 has no valid elevation
+    location: shapely.Point = shapely.Point(240, 0)
+    assert get_river_surface_elevation(profiles, 1, location) == 0.5
+    assert get_river_surface_elevation(profiles, 3, location) is None

@@ -6,6 +6,7 @@ import pandas as pd
 import shapely
 import xarray as xr
 from shapely.geometry.base import BaseGeometry
+from shapely.ops import substring
 
 METERS_PER_DEGREE: float = 111_320.0
 
@@ -266,48 +267,151 @@ def select_domain_subbasin_ids(
         )
 
 
+def select_sea_facing_border(
+    border: BaseGeometry,
+    subbasin_id: int,
+    subbasins: gpd.GeoDataFrame,
+    sea_coastline: BaseGeometry,
+    maximum_distance_m: float,
+    segment_length_m: float = 100.0,
+    maximum_own_crossing_m: float = 200.0,
+) -> BaseGeometry:
+    """Select the parts of the border of a subbasin without a subbasin between it and the sea.
+
+    The border is split into short segments. A segment faces the sea when the shortest
+    line from its midpoint to the coastline is at most `maximum_distance_m` long and
+    does not cross another subbasin or the subbasin itself.
+
+    Args:
+        border: The part of the border of the subbasin that it does not share with
+            other subbasins, as (multi)line.
+        subbasin_id: ID of the subbasin.
+        subbasins: All subbasins, indexed by ID. All geometries must be in the same
+            projected CRS (meters).
+        sea_coastline: The coastline of the sea.
+        maximum_distance_m: The maximum distance between the border and the
+            coastline (meters).
+        segment_length_m: The maximum length of the segments (meters).
+        maximum_own_crossing_m: The length over which the line to the coastline may
+            cross the subbasin itself (meters), as borders follow the cells of the
+            elevation model, so that the line can cut off their corners.
+
+    Returns:
+        The parts of the border that face the sea, as multiline. Empty if there are none.
+    """
+    facing: list[shapely.LineString] = []
+    for line in getattr(border, "geoms", [border]):
+        if line.geom_type not in ("LineString", "LinearRing") or line.length == 0:
+            continue
+        distances: np.ndarray = np.linspace(
+            0.0, line.length, int(np.ceil(line.length / segment_length_m)) + 1
+        )
+        for start, end in zip(distances[:-1], distances[1:]):
+            line_to_sea: BaseGeometry = shapely.shortest_line(
+                line.interpolate((start + end) / 2), sea_coastline
+            )
+            if line_to_sea.length > maximum_distance_m:
+                continue
+            crossed: gpd.GeoSeries = subbasins.geometry.iloc[
+                subbasins.sindex.query(line_to_sea, predicate="intersects")
+            ]
+            crossing_m: pd.Series = crossed.intersection(line_to_sea).length
+            is_own: np.ndarray = crossed.index.to_numpy() == subbasin_id
+            if (crossing_m[~is_own] > 1.0).any() or (
+                crossing_m[is_own] > maximum_own_crossing_m
+            ).any():
+                continue
+            facing.append(substring(line, start, end))
+    return shapely.MultiLineString(facing)
+
+
 def get_coastline(
     domain_subbasins: gpd.GeoDataFrame,
     subbasins: gpd.GeoDataFrame,
     tolerance: float,
+    sea_coastline: gpd.GeoDataFrame | None = None,
+    maximum_distance_to_sea_m: float = 3000.0,
 ) -> gpd.GeoDataFrame:
-    """Get the coastline of the coastal subbasins in the domain.
+    """Get the coastline of the subbasins in the domain that are adjacent to the sea.
 
-    The coastline of a coastal subbasin is the part of its border that it does not
-    share with any other subbasin.
+    These are:
+
+    - the coastal subbasins (whose river flows into the sea): their coastline is the
+      part of their border that they do not share with any other subbasin.
+    - the other subbasins without a subbasin between them and the sea: their
+      coastline is the part of their unshared border that faces the sea. Their river
+      does not flow into the sea at this coast, so they are not marked as coastal, and
+      a strip of land without subbasins can separate them from the sea.
 
     Args:
         domain_subbasins: The subbasins in the domain, with an 'is_coastal' column.
         subbasins: All subbasins (the land), in the CRS of the domain subbasins.
         tolerance: Distance within which borders are considered shared, in the units
             of the CRS of the subbasins.
+        sea_coastline: The coastline of the sea, as lines. If None or empty, only the
+            coastal subbasins have a coastline.
+        maximum_distance_to_sea_m: The maximum distance between the border of a
+            subbasin that is not coastal and the sea (meters).
 
     Returns:
-        The coastline as lines, one row per coastal subbasin with a coastline,
-            indexed by subbasin ID. Empty if there are no coastal subbasins.
+        The coastline as lines, one row per subbasin with a coastline, indexed by
+            subbasin ID. Empty if no subbasins are adjacent to the sea.
     """
-    coastal_subbasins: gpd.GeoDataFrame = domain_subbasins[
-        domain_subbasins["is_coastal"].astype(bool)
-    ]
+    projected_crs = (
+        subbasins.estimate_utm_crs() if subbasins.crs.is_geographic else subbasins.crs
+    )
+    sea: BaseGeometry | None = None
+    if sea_coastline is not None and not sea_coastline.empty:
+        sea = sea_coastline.to_crs(projected_crs).union_all()
+        if sea.is_empty:
+            sea = None
+    projected_subbasins: gpd.GeoDataFrame | None = (
+        subbasins.to_crs(projected_crs) if sea is not None else None
+    )
+
     coastlines: dict[int, BaseGeometry] = {}
-    coastal_id: int
-    coastal_geometry: BaseGeometry
-    for coastal_id, coastal_geometry in zip(
-        coastal_subbasins.index.astype(int).tolist(),
-        coastal_subbasins.geometry.values,
+    subbasin_id: int
+    geometry: BaseGeometry
+    is_coastal: bool
+    for subbasin_id, geometry, is_coastal in zip(
+        domain_subbasins.index.astype(int).tolist(),
+        domain_subbasins.geometry.values,
+        domain_subbasins["is_coastal"].astype(bool).tolist(),
     ):
+        if not is_coastal and sea is None:
+            continue
         neighbour_positions: np.ndarray = subbasins.sindex.query(
-            coastal_geometry, predicate="intersects"
+            geometry, predicate="intersects"
         )
         neighbours: gpd.GeoSeries = subbasins.geometry.iloc[neighbour_positions]
-        neighbours = neighbours[neighbours.index != coastal_id]
-        coastline: BaseGeometry = coastal_geometry.boundary
+        neighbours = neighbours[neighbours.index != subbasin_id]
+        coastline: BaseGeometry = geometry.boundary
         if not neighbours.empty:
             coastline = coastline.difference(
                 shapely.union_all(neighbours.values).buffer(tolerance)
             )
+        if not is_coastal and not coastline.is_empty:
+            assert sea is not None and projected_subbasins is not None
+            coastline = (
+                gpd.GeoSeries(
+                    [
+                        select_sea_facing_border(
+                            border=gpd.GeoSeries([coastline], crs=subbasins.crs)
+                            .to_crs(projected_crs)
+                            .iloc[0],
+                            subbasin_id=subbasin_id,
+                            subbasins=projected_subbasins,
+                            sea_coastline=sea,
+                            maximum_distance_m=maximum_distance_to_sea_m,
+                        )
+                    ],
+                    crs=projected_crs,
+                )
+                .to_crs(subbasins.crs)
+                .iloc[0]
+            )
         if not coastline.is_empty and coastline.length > 0:
-            coastlines[coastal_id] = coastline
+            coastlines[subbasin_id] = coastline
 
     return gpd.GeoDataFrame(
         geometry=list(coastlines.values()),
