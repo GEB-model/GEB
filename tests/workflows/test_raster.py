@@ -1,5 +1,8 @@
 """Tests for raster workflow functions."""
 
+import tempfile
+from pathlib import Path
+
 import geopandas as gpd
 import numpy as np
 import pytest
@@ -9,6 +12,7 @@ from rasterio.transform import from_bounds
 from scipy.interpolate import RegularGridInterpolator
 from shapely.geometry import Polygon
 
+from geb.workflows.io import read_zarr, write_zarr
 from geb.workflows.raster import (
     bounds_are_within,
     clip_with_geometry,
@@ -17,6 +21,7 @@ from geb.workflows.raster import (
     convert_nodata,
     coord_to_pixel,
     coords_to_pixels,
+    create_temp_zarr,
     full_like,
     interpolate_na_2d,
     interpolate_na_along_dim,
@@ -26,6 +31,7 @@ from geb.workflows.raster import (
     pixel_to_coord,
     pixels_to_coords,
     rasterize_like,
+    rechunk_zarr_file,
     reclassify,
     repeat_grid,
     resample_chunked,
@@ -1212,3 +1218,86 @@ def test_clip_with_geometry(dask: bool) -> None:
     gdf_wrong_crs = gpd.GeoDataFrame(geometry=[full_poly], crs="EPSG:3857")
     with pytest.raises(ValueError, match="Geometry must be in the same CRS"):
         clip_with_geometry(da_test, gdf_wrong_crs)
+
+
+def _chunked_test_array() -> xr.DataArray:
+    """Create a small chunked (time, y, x) DataArray with a CRS and fill value.
+
+    Returns:
+        A float32 DataArray with several chunks along every dimension.
+    """
+    da: xr.DataArray = xr.DataArray(
+        np.arange(3 * 40 * 40, dtype=np.float32).reshape(3, 40, 40),
+        dims=("time", "y", "x"),
+        coords={
+            "time": np.array(
+                ["2000-01-01", "2000-01-02", "2000-01-03"], dtype="datetime64[ns]"
+            ),
+            "y": np.linspace(10.0, 0.0, 40),
+            "x": np.linspace(0.0, 10.0, 40),
+        },
+    ).rio.write_crs(4326)
+    da.attrs["_FillValue"] = np.nan
+    return da.chunk({"time": 1, "y": 10, "x": 10})
+
+
+def test_create_temp_zarr_removes_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The temporary zarr is readable inside the context and fully removed after it."""
+    # isolate the system temporary folder so that leftover files can be counted
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    da: xr.DataArray = _chunked_test_array()
+
+    with create_temp_zarr(da, name="test") as temp_da:
+        np.testing.assert_array_equal(temp_da.values, da.values)
+        # the chunked file consists of many files while the context is open
+        assert len(list(tmp_path.rglob("*"))) > 1
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_create_temp_zarr_removes_files_on_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The temporary zarr is also removed when the context exits with an error.
+
+    Raises:
+        RuntimeError: Raised on purpose inside the context to test the cleanup.
+    """
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    da: xr.DataArray = _chunked_test_array()
+
+    with pytest.raises(RuntimeError, match="inside context"):
+        with create_temp_zarr(da, name="test"):
+            raise RuntimeError("inside context")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_create_temp_zarr_requires_crs() -> None:
+    """A DataArray without a CRS is rejected before anything is written."""
+    da: xr.DataArray = _chunked_test_array()
+    da = da.drop_vars("spatial_ref")
+    with pytest.raises(ValueError, match="CRS"):
+        with create_temp_zarr(da):
+            pass
+
+
+def test_rechunk_zarr_file_leaves_no_temporary_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rechunking via the intermediate zarr keeps the data and leaves no temporary files."""
+    system_temp: Path = tmp_path / "system_temp"
+    system_temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system_temp))
+
+    da: xr.DataArray = _chunked_test_array()
+    input_path: Path = tmp_path / "input.zarr"
+    output_path: Path = tmp_path / "output.zarr"
+    write_zarr(da, input_path, crs=4326, progress=False)
+
+    rechunk_zarr_file(input_path, output_path, how="balanced", intermediate=True)
+
+    np.testing.assert_array_equal(read_zarr(output_path).values, da.values)
+    assert list(system_temp.iterdir()) == []
