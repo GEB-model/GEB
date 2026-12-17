@@ -2532,14 +2532,9 @@ class GEBModel(
         All datasets with a time dimension should cover at least from this date.
 
         Returns:
-            The start date of the model.
+            The start date of the model, at midnight (00:00).
         """
-        start_date = self.params["model_time_range"]["start_date"]
-
-        # TODO: This can be removed in 2026
-        if isinstance(start_date, str):
-            start_date = datetime.fromisoformat(start_date)
-        return start_date
+        return self._as_datetime(self.params["model_time_range"]["start_date"])
 
     @property
     def end_date(self) -> datetime:
@@ -2548,14 +2543,37 @@ class GEBModel(
         All datasets with a time dimension should cover at least until this date.
 
         Returns:
-            The end date of the model.
+            The end date of the model, at midnight (00:00).
         """
-        end_date = self.params["model_time_range"]["end_date"]
+        return self._as_datetime(self.params["model_time_range"]["end_date"])
 
-        # TODO: This can be removed in 2026
-        if isinstance(end_date, str):
-            end_date = datetime.fromisoformat(end_date)
-        return end_date
+    @staticmethod
+    def _as_datetime(value: date | datetime) -> datetime:
+        """Convert a stored model time range value to a datetime.
+
+        Notes:
+            YAML parses unquoted dates (e.g. 2000-01-01) as ``datetime.date``. Those
+            must be converted, because pandas deprecated slicing a datetime index
+            with ``datetime.date`` objects, and adding a sub-daily ``timedelta`` to a
+            ``date`` silently drops the hours.
+
+        Args:
+            value: The date as stored in the model parameters.
+
+        Returns:
+            The value as a datetime. Dates without a time are set to midnight (00:00).
+
+        Raises:
+            TypeError: If the value is not a date or datetime.
+        """
+        # datetime is a subclass of date, so it must be checked first
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, date):
+            return datetime.combine(value, datetime.min.time())
+        raise TypeError(
+            f"Model time range value must be a date or datetime, got {type(value)}."
+        )
 
     @build_method(required=True)
     def set_ssp(self, ssp: str) -> None:
