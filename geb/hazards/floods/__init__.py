@@ -25,6 +25,7 @@ from geb.hazards.event import Event
 from geb.hazards.floods.workflows.domain import (
     follow_main_river,
     get_coastline,
+    get_shared_borders,
     select_domain_subbasin_ids,
 )
 from geb.hazards.floods.workflows.utils import (
@@ -281,6 +282,7 @@ class Floods(Module):
         subbasins: gpd.GeoDataFrame,
         domain: gpd.GeoDataFrame | None = None,
         coastline: gpd.GeoDataFrame | None = None,
+        open_borders: gpd.GeoDataFrame | None = None,
         coastal: bool = False,
         low_elevation_coastal_zone_mask: gpd.GeoDataFrame | None = None,
         coastal_boundary_exclude_mask: gpd.GeoDataFrame | None = None,
@@ -302,6 +304,10 @@ class Floods(Module):
             coastline: The coastline of the subbasins in the domain that are adjacent to
                 the sea, as lines indexed by subbasin ID. The active cells on the outer
                 edge of the domain along the coastline are outflow boundary cells. If None, the domain has no outflow boundary cells.
+            open_borders: The borders of the subbasins in the domain with low subbasins
+                that are left out because they are too far away, as lines indexed by
+                subbasin ID. The active cells on the outer edge of the domain along these
+                borders are outflow boundary cells. If None, these borders are closed.
             coastal: Whether to only include coastal areas in the model.
             low_elevation_coastal_zone_mask: A GeoDataFrame defining the low elevation coastal zone to set as active cells.
             coastal_boundary_exclude_mask: GeoDataFrame defining the areas to exclude from the coastal model boundary cells.
@@ -318,6 +324,7 @@ class Floods(Module):
             subbasins=subbasins,
             domain=domain,
             coastline=coastline,
+            open_borders=open_borders,
             DEMs=self.DEM_config,
             rivers=all_rivers,
             mannings=self.mannings,
@@ -913,11 +920,18 @@ class Floods(Module):
             # the subbasin and its downstream basin, within domain_maximum_distance_m
             # of them, repeated until no subbasin is added. This way, the flood plain
             # is not cut off at the subbasin border on flat land, while the domain
-            # stops at higher ground. The whole upstream catchment of the subbasin is
-            # excluded, as its discharge enters through the inflow of the subbasin. The rivers of the
-            # added subbasins are not forced, but flooding that spills into them is
-            # part of the flood map.
-            domain_subbasin_ids: list[int] = select_domain_subbasin_ids(
+            # stops at higher ground. Subbasins in the upstream catchment of the
+            # subbasin are added too (on flat land the river floods them), but like
+            # all added subbasins their rivers are not forced: they only store the
+            # water that spills into them, and that flooding is part of the flood map.
+            # The borders with low subbasins beyond the distance limit (outside the
+            # upstream catchment) are opened, so that water does not pile up there.
+            domain_subbasin_ids: list[int]
+            distance_cut_subbasin_ids: list[int]
+            (
+                domain_subbasin_ids,
+                distance_cut_subbasin_ids,
+            ) = select_domain_subbasin_ids(
                 subbasin_id=int(subbasin_id),  # ty:ignore[invalid-argument-type]
                 simulated_subbasin_ids=[int(subbasin_id), int(downstream_basin)],  # ty:ignore[invalid-argument-type]
                 subbasins=domain_subbasins,
@@ -975,10 +989,24 @@ class Floods(Module):
                 tolerance=border_tolerance,
                 sea_coastline=sea_coastline,
             )
+            # the outflow subbasin on the main river may be beyond the distance limit,
+            # but it is part of the domain, so its border is not opened
+            distance_cut_subbasin_ids = [
+                cut_id
+                for cut_id in distance_cut_subbasin_ids
+                if cut_id not in domain_subbasin_ids
+            ]
+            open_borders: gpd.GeoDataFrame = get_shared_borders(
+                domain_subbasins=domain_subbasins.loc[domain_subbasin_ids],
+                neighbours=domain_subbasins.loc[distance_cut_subbasin_ids],
+                tolerance=border_tolerance,
+            )
             self.model.logger.info(
                 f"Domain of the inland model of subbasin {subbasin_id}: "
                 f"{len(domain_subbasin_ids)} subbasins ({len(coastline)} with a "
-                f"coastline: {coastline.index.tolist()}), main river {main_river_ids}, outflow subbasin "
+                f"coastline: {coastline.index.tolist()}), open borders with the "
+                f"subbasins beyond the distance limit {distance_cut_subbasin_ids}, "
+                f"main river {main_river_ids}, outflow subbasin "
                 f"{outflow_subbasin_id if outflow_subbasin_id is not None else 'none (river mouth in the domain)'}."
             )
 
@@ -987,10 +1015,11 @@ class Floods(Module):
                 subbasins=region_subbasins,
                 domain=domain,
                 coastline=coastline,
+                open_borders=open_borders,
                 all_rivers=region_rivers,
                 coastal=False,
             )
-            del region_rivers, region_subbasins, domain, coastline
+            del region_rivers, region_subbasins, domain, coastline, open_borders
 
             any_model_rebuilt |= sfincs_inland_root_model.is_build_from_scratch
             model_hashes[sfincs_inland_root_model.name] = (

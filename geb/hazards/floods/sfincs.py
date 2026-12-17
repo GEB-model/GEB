@@ -364,6 +364,7 @@ class SFINCSRootModel:
         river_surface_profiles: gpd.GeoDataFrame | None = None,
         custom_rivers_to_burn: gpd.GeoDataFrame | None = None,
         coastline: gpd.GeoDataFrame | None = None,
+        open_borders: gpd.GeoDataFrame | None = None,
         overwrite: bool | Literal["auto"] = True,
         write_figures: bool = False,
     ) -> SFINCSRootModel:
@@ -425,6 +426,13 @@ class SFINCSRootModel:
                 which water that reaches the coast leaves the model. Other edges,
                 including those at dunes before the coast, stay closed. If None or empty, there
                 are no outflow boundary cells.
+            open_borders: Lines along the borders of the subbasins in the domain with
+                low subbasins that are left out of the domain because they are too far
+                from the simulated subbasins, indexed by subbasin ID. Only used for
+                inland models. The active cells on the outer edge of the domain along
+                these lines become outflow boundary cells (SFINCS mask 3), so that
+                water that spills over these borders leaves the model instead of
+                piling up against them. If None or empty, these borders are closed.
             overwrite: Whether to overwrite the existing model if it exists. If 'auto', the model is only rebuilt if the input parameters or code have changed.
             write_figures: Whether to generate and save diagnostic figures.
 
@@ -704,9 +712,16 @@ class SFINCSRootModel:
             # must be performed BEFORE burning rivers.
             self.setup_river_outflow_boundary()
             if coastline is not None and not coastline.empty:
-                self.setup_coastline_outflow_boundary(
+                self.setup_border_outflow_boundary(
                     subbasins_burned=subbasins_burned,
-                    coastline=coastline,
+                    borders=coastline,
+                    description="the coastline",
+                )
+            if open_borders is not None and not open_borders.empty:
+                self.setup_border_outflow_boundary(
+                    subbasins_burned=subbasins_burned,
+                    borders=open_borders,
+                    description="the borders with low subbasins beyond the distance limit",
                 )
             # setup boundary observation lines for inland basins.
             self.setup_boundary_observation_lines()
@@ -1498,20 +1513,21 @@ class SFINCSRootModel:
             assert self.sfincs_model.grid_type == "regular"
             self.mask.values[outflow_mask] = SFINCS_WATER_LEVEL_BOUNDARY
 
-    def setup_coastline_outflow_boundary(
+    def setup_border_outflow_boundary(
         self,
         subbasins_burned: xr.DataArray,
-        coastline: gpd.GeoDataFrame,
+        borders: gpd.GeoDataFrame,
+        description: str,
     ) -> None:
-        """Sets outflow boundary cells (SFINCS mask 3) on the coastline of the domain.
+        """Sets outflow boundary cells (SFINCS mask 3) along borders of the domain.
 
-        The active cells on the outer edge of the domain along the coastline become
-        outflow boundary cells, through which water that reaches the coast leaves the
-        model (into the sea) but cannot enter it. Where the active area ends before
-        the coastline (e.g., at dunes that are not part of the flood plain), its edge
-        stays closed: water must not leave the model through higher ground. The
-        coastline is widened by one and a half cell, so that the cells on the edge of
-        the domain are found although the coastline does not follow the cell edges.
+        The active cells on the outer edge of the domain along the borders (e.g., the
+        coastline) become outflow boundary cells, through which water leaves the
+        model (e.g., into the sea) but cannot enter it. Where the active area ends
+        before the border (e.g., at dunes that are not part of the flood plain), its
+        edge stays closed: water must not leave the model through higher ground. The
+        borders are widened by one and a half cell, so that the cells on the edge of
+        the domain are found although the borders do not follow the cell edges.
         The water level boundary cells of the river outflow are not changed.
 
         Must be called after the river outflow boundary is set up and before the
@@ -1520,18 +1536,19 @@ class SFINCSRootModel:
         Args:
             subbasins_burned: The ID of the subbasin of each grid cell, aligned with
                 the model mask, with -1 outside the domain.
-            coastline: Lines along the coast of the subbasins in the domain that are
-                adjacent to the sea, indexed by subbasin ID.
+            borders: Lines along the borders of the subbasins in the domain, indexed by
+                subbasin ID.
+            description: What the borders are, for the log message.
         """
         assert self.sfincs_model.grid_type == "regular"
         cell_size: float = abs(float(self.mask.rio.resolution()[0]))
-        coastline_area: gpd.GeoDataFrame = gpd.GeoDataFrame(
-            geometry=coastline.to_crs(self.mask.rio.crs).buffer(1.5 * cell_size),
+        border_area: gpd.GeoDataFrame = gpd.GeoDataFrame(
+            geometry=borders.to_crs(self.mask.rio.crs).buffer(1.5 * cell_size),
             crs=self.mask.rio.crs,
         )
-        is_near_coastline: TwoDArrayBool = (
+        is_near_border: TwoDArrayBool = (
             rasterize_like(
-                gdf=coastline_area,
+                gdf=border_area,
                 raster=self.mask,
                 dtype=np.uint8,
                 nodata=0,
@@ -1544,11 +1561,11 @@ class SFINCSRootModel:
         edge_cells: TwoDArrayBool = find_domain_edge_cells(
             mask=self.mask.values,
             in_domain=subbasin_ids != -1,
-            can_be_edge=is_near_coastline,
+            can_be_edge=is_near_border,
         )
         self.mask.values[edge_cells] = SFINCS_OUTFLOW_BOUNDARY
         self.logger.info(
-            f"Set {int(edge_cells.sum())} outflow boundary cells on the coastline of "
+            f"Set {int(edge_cells.sum())} outflow boundary cells on {description} of "
             "the model domain."
         )
 

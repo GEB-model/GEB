@@ -11,6 +11,7 @@ import xarray as xr
 from geb.hazards.floods.workflows.domain import (
     follow_main_river,
     get_coastline,
+    get_shared_borders,
     get_upstream_subbasin_ids,
     sample_border_low_point,
     select_domain_subbasin_ids,
@@ -107,12 +108,12 @@ def test_select_domain_subbasin_ids() -> None:
     """Test that the domain grows over low borders and stops at high ones.
 
     Subbasins 1, 2 and 3 are behind a ridge of 20 m and stay out. Subbasin 4 is
-    upstream and stays out. Subbasins 8 (coastal) and 9 border the domain over
-    flat land and are added. Subbasin 7 only borders the domain through the
-    coastal subbasin 8 (the domain does not grow from coastal subbasins) and the
-    upstream subbasin 4, so it stays out.
+    upstream, but borders the domain over flat land, so it is added (as storage).
+    Subbasins 8 (coastal) and 9 border the domain over flat land and are added.
+    Subbasin 7 is reached through 4 (the domain does not grow from the coastal
+    subbasin 8, but it does from 4).
     """
-    domain_ids: list[int] = select_domain_subbasin_ids(
+    domain_ids, distance_cut_ids = select_domain_subbasin_ids(
         subbasin_id=5,
         simulated_subbasin_ids=[5, 6],
         subbasins=make_subbasins(),
@@ -122,12 +123,13 @@ def test_select_domain_subbasin_ids() -> None:
         maximum_height_above_river_m=10.0,
     )
     assert domain_ids[:2] == [5, 6]
-    assert set(domain_ids) == {5, 6, 8, 9}
+    assert set(domain_ids) == {4, 5, 6, 7, 8, 9}
+    assert distance_cut_ids == []
 
 
 def test_select_domain_subbasin_ids_low_ridge() -> None:
     """Test that a ridge lower than the maximum height does not stop the domain."""
-    domain_ids: list[int] = select_domain_subbasin_ids(
+    domain_ids, _ = select_domain_subbasin_ids(
         subbasin_id=5,
         simulated_subbasin_ids=[5, 6],
         subbasins=make_subbasins(),
@@ -136,8 +138,8 @@ def test_select_domain_subbasin_ids_low_ridge() -> None:
         river_water_levels=make_river_water_levels(),
         maximum_height_above_river_m=10.0,
     )
-    # 2 and 3 border the domain directly, 1 is reached through 2; 4 and 7 stay out
-    assert set(domain_ids) == {1, 2, 3, 5, 6, 8, 9}
+    # 2 and 3 border the domain directly, 1 is reached through 2 (or 4)
+    assert set(domain_ids) == {1, 2, 3, 4, 5, 6, 7, 8, 9}
 
 
 def test_select_domain_subbasin_ids_missing_simulated_subbasin() -> None:
@@ -268,7 +270,9 @@ def test_select_domain_subbasin_ids_maximum_distance() -> None:
     """Test that subbasins further than the maximum distance are not added.
 
     Four subbasins of 1 km in a row on flat land: 1 flows into 2 (both simulated),
-    3 touches the domain, 4 is 1 km away from it.
+    3 touches the domain, 4 is 1 km away from it. Subbasin 4 is returned as a
+    subbasin beyond the distance limit, whose border is opened, unless it is in the
+    upstream catchment.
     """
     subbasins: gpd.GeoDataFrame = gpd.GeoDataFrame(
         {"is_coastal": [False] * 4},
@@ -294,30 +298,37 @@ def test_select_domain_subbasin_ids_maximum_distance() -> None:
         crs=CRS,
     )
 
-    def select(maximum_distance_m: float | None) -> set[int]:
+    def select(
+        maximum_distance_m: float | None, downstream_ids: pd.Series
+    ) -> tuple[set[int], list[int]]:
         """Select the domain with a maximum distance.
 
         Args:
             maximum_distance_m: The maximum distance (meters), None for no limit.
+            downstream_ids: The downstream subbasin of each subbasin.
 
         Returns:
-            The IDs of the subbasins in the domain.
+            The IDs of the subbasins in the domain, and of the subbasins beyond the
+                distance limit whose border is opened.
         """
-        return set(
-            select_domain_subbasin_ids(
-                subbasin_id=1,
-                simulated_subbasin_ids=[1, 2],
-                subbasins=subbasins,
-                downstream_id_by_subbasin=downstream_ids,
-                elevation=elevation,
-                river_water_levels=river_water_levels,
-                maximum_height_above_river_m=3.0,
-                maximum_distance_m=maximum_distance_m,
-            )
+        domain_ids, distance_cut_ids = select_domain_subbasin_ids(
+            subbasin_id=1,
+            simulated_subbasin_ids=[1, 2],
+            subbasins=subbasins,
+            downstream_id_by_subbasin=downstream_ids,
+            elevation=elevation,
+            river_water_levels=river_water_levels,
+            maximum_height_above_river_m=3.0,
+            maximum_distance_m=maximum_distance_m,
         )
+        return set(domain_ids), distance_cut_ids
 
-    assert select(None) == {1, 2, 3, 4}
-    assert select(500.0) == {1, 2, 3}
+    assert select(None, downstream_ids) == ({1, 2, 3, 4}, [])
+    assert select(500.0, downstream_ids) == ({1, 2, 3}, [4])
+    # when 4 drains into the subbasin, water that spills into it flows back into
+    # the model, so its border stays closed
+    upstream_ids: pd.Series = pd.Series({1: 2, 2: 3, 3: -1, 4: 1})
+    assert select(500.0, upstream_ids) == ({1, 2, 3}, [])
 
 
 def test_follow_main_river_outflow_downstream_of_domain() -> None:
@@ -379,15 +390,16 @@ def test_get_upstream_subbasin_ids() -> None:
     assert get_upstream_subbasin_ids(1, downstream_ids) == set()
 
 
-def test_select_domain_subbasin_ids_excludes_upstream_catchment() -> None:
-    """Test that subbasins further upstream than the direct upstream subbasins stay out.
+def test_select_domain_subbasin_ids_includes_upstream_catchment() -> None:
+    """Test that subbasins further upstream than the direct upstream subbasins are added.
 
-    With a low ridge, subbasin 1 would be reached through 2. Making 1 drain into 4,
-    which drains into the subbasin of interest 5, puts 1 in the upstream catchment.
+    Making 1 drain into 4, which drains into the subbasin of interest 5, puts 1 in
+    the upstream catchment. With a low ridge it is reached through 2 or 4 and is
+    added, as water can spill into it.
     """
     downstream_ids: pd.Series = make_downstream_ids()
     downstream_ids[1] = 4
-    domain_ids: list[int] = select_domain_subbasin_ids(
+    domain_ids, _ = select_domain_subbasin_ids(
         subbasin_id=5,
         simulated_subbasin_ids=[5, 6],
         subbasins=make_subbasins(),
@@ -396,4 +408,31 @@ def test_select_domain_subbasin_ids_excludes_upstream_catchment() -> None:
         river_water_levels=make_river_water_levels(),
         maximum_height_above_river_m=10.0,
     )
-    assert set(domain_ids) == {2, 3, 5, 6, 8, 9}
+    assert set(domain_ids) == {1, 2, 3, 4, 5, 6, 7, 8, 9}
+
+
+def test_get_shared_borders() -> None:
+    """Test that the borders with the neighbours are found, without corners."""
+    subbasins: gpd.GeoDataFrame = make_subbasins()
+    # domain: 5 and 6; neighbours: 3 (shares a border with 6, a corner with 5) and 8
+    borders: gpd.GeoDataFrame = get_shared_borders(
+        domain_subbasins=subbasins.loc[[5, 6]],
+        neighbours=subbasins.loc[[3, 8]],
+        tolerance=0.3,
+    )
+    assert set(borders.index) == {5, 6}
+    # 5 shares its southern border with 8; 6 shares its northern border with 3 and
+    # touches 8 only at a corner
+    assert borders.at[5, "geometry"].length == pytest.approx(SUBBASIN_SIZE_M, rel=0.01)
+    assert borders.at[6, "geometry"].length == pytest.approx(SUBBASIN_SIZE_M, rel=0.01)
+
+
+def test_get_shared_borders_no_neighbours() -> None:
+    """Test that there are no borders without neighbours."""
+    subbasins: gpd.GeoDataFrame = make_subbasins()
+    borders: gpd.GeoDataFrame = get_shared_borders(
+        domain_subbasins=subbasins.loc[[5, 6]],
+        neighbours=subbasins.loc[[]],
+        tolerance=0.3,
+    )
+    assert borders.empty

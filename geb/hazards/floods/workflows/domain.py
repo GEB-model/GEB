@@ -123,7 +123,7 @@ def select_domain_subbasin_ids(
     maximum_distance_m: float | None = None,
     border_percentile: float = 5.0,
     sample_spacing_m: float = 30.0,
-) -> list[int]:
+) -> tuple[list[int], list[int]]:
     """Select the subbasins that span the domain of the flood model of a subbasin.
 
     The domain starts with the simulated subbasins (the subbasin and its downstream
@@ -134,11 +134,20 @@ def select_domain_subbasin_ids(
     Optionally, only subbasins within `maximum_distance_m` of the simulated
     subbasins are added.
 
-    The subbasins upstream of the subbasin (its whole upstream catchment) are never
-    added, as their discharge enters the model through the inflow of the subbasin.
-    Coastal subbasins
+    Subbasins upstream of the subbasin (in its upstream catchment) are added like any
+    other subbasin: on flat land (e.g., in deltas) the river floods them too. They
+    are not forced (their discharge enters the model through the inflow of the
+    subbasin), so they only store the water that spills into them. Coastal subbasins
     are added, but the domain does not grow further from them: water that reaches
     them flows into the sea.
+
+    Subbasins into which water can spill but that are further than
+    `maximum_distance_m` from the simulated subbasins are returned separately when
+    they are not in the upstream catchment, so that the border of the domain with
+    them can be opened: water that spills over it leaves the model, as it would
+    spread over a large area. Water that spills into the upstream catchment flows
+    back into the model through the inflow, and the border with these subbasins
+    often crosses the rivers that flow into the model, so it stays closed.
 
     Args:
         subbasin_id: ID of the subbasin of interest.
@@ -163,7 +172,9 @@ def select_domain_subbasin_ids(
 
     Returns:
         IDs of the subbasins in the domain: the simulated subbasins first, then the
-            added subbasins in the order in which they were added.
+            added subbasins in the order in which they were added; and IDs of the
+            subbasins that are left out only because they are further than
+            `maximum_distance_m`, without those in the upstream catchment.
 
     Raises:
         ValueError: If a simulated subbasin is not in the subbasins.
@@ -180,7 +191,7 @@ def select_domain_subbasin_ids(
         int(simulated_id) for simulated_id in simulated_subbasin_ids
     ]
     if river_water_levels.empty:
-        return domain_ids
+        return domain_ids, []
 
     upstream_ids: set[int] = get_upstream_subbasin_ids(
         subbasin_id, downstream_id_by_subbasin
@@ -210,6 +221,9 @@ def select_domain_subbasin_ids(
         dtype=np.float64
     )
 
+    # subbasins into which water can spill, but that are too far away
+    distance_cut_ids: list[int] = []
+
     # the domain grows from the simulated subbasins and the added inland subbasins
     growing_ids: list[int] = list(domain_ids)
     while True:
@@ -225,16 +239,19 @@ def select_domain_subbasin_ids(
             int(candidate_id)
             for candidate_id in subbasins.index[candidate_positions]
             if candidate_id not in domain_ids
-            and candidate_id not in upstream_ids
+            and candidate_id not in distance_cut_ids
             and candidate_id != subbasin_id
-            and (
-                maximum_distance_m is None
-                or distance_to_simulated_m.loc[candidate_id] <= maximum_distance_m
-            )
         ]
 
         added_ids: list[int] = []
         for candidate_id in candidate_ids:
+            is_too_far: bool = (
+                maximum_distance_m is not None
+                and distance_to_simulated_m.loc[candidate_id] > maximum_distance_m
+            )
+            if is_too_far and candidate_id in upstream_ids:
+                # its border stays closed, so there is no need to test it
+                continue
             border: BaseGeometry = subbasins.at[
                 candidate_id, "geometry"
             ].boundary.intersection(growing_border)
@@ -257,14 +274,56 @@ def select_domain_subbasin_ids(
                 low_elevation_m - water_level_m[nearest_river_point]
             )
             if height_above_river_m <= maximum_height_above_river_m:
-                added_ids.append(candidate_id)
+                if is_too_far:
+                    distance_cut_ids.append(candidate_id)
+                else:
+                    added_ids.append(candidate_id)
 
         if not added_ids:
-            return domain_ids
+            return domain_ids, distance_cut_ids
         domain_ids.extend(added_ids)
         growing_ids.extend(
             added_id for added_id in added_ids if not is_coastal.loc[added_id]
         )
+
+
+def get_shared_borders(
+    domain_subbasins: gpd.GeoDataFrame,
+    neighbours: gpd.GeoDataFrame,
+    tolerance: float,
+) -> gpd.GeoDataFrame:
+    """Get the borders of the subbasins in the domain with neighbouring subbasins.
+
+    Args:
+        domain_subbasins: The subbasins in the domain.
+        neighbours: The neighbouring subbasins outside the domain, in the CRS of the
+            domain subbasins.
+        tolerance: Distance within which borders are considered shared, in the units
+            of the CRS of the subbasins.
+
+    Returns:
+        The shared borders as lines, one row per subbasin in the domain that shares
+            a border with the neighbours, indexed by the ID of that subbasin. Empty if
+            there are no neighbours or no shared borders.
+    """
+    borders: dict[int, BaseGeometry] = {}
+    if not neighbours.empty:
+        neighbour_borders: BaseGeometry = shapely.union_all(
+            neighbours.boundary.values
+        ).buffer(tolerance)
+        for subbasin_id, geometry in zip(
+            domain_subbasins.index.astype(int).tolist(),
+            domain_subbasins.geometry.values,
+        ):
+            border: BaseGeometry = geometry.boundary.intersection(neighbour_borders)
+            # a border of about the tolerance is a corner, not a shared border
+            if border.length > 2 * tolerance:
+                borders[subbasin_id] = border
+    return gpd.GeoDataFrame(
+        geometry=list(borders.values()),
+        index=pd.Index(list(borders.keys()), name=domain_subbasins.index.name),
+        crs=domain_subbasins.crs,
+    )
 
 
 def select_sea_facing_border(
