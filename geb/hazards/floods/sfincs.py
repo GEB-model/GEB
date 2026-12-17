@@ -90,6 +90,7 @@ from .workflows.outflow import (
     create_outflow_in_mask,
     find_domain_edge_cells,
     get_river_surface_elevation,
+    select_outflow_boundary_width,
     select_river_exit_point,
 )
 from .workflows.utils import (
@@ -356,6 +357,8 @@ class SFINCSRootModel:
         low_elevation_coastal_zone_mask: gpd.GeoDataFrame | None = None,
         coastal_boundary_exclude_mask: gpd.GeoDataFrame | None = None,
         outflow_boundary_width_m: float = 500.0,
+        lowland_outflow_boundary_width_m: float | None = None,
+        lowland_maximum_elevation_m: float = 3.0,
         maximum_elevation_for_coastal_boundary_cells_m: float = 3.0,
         initial_water_level: float | None = 0.0,
         river_surface_profiles: gpd.GeoDataFrame | None = None,
@@ -393,7 +396,17 @@ class SFINCSRootModel:
             coastal: Whether to set up coastal boundary conditions. Defaults to False.
             low_elevation_coastal_zone_mask: A GeoDataFrame defining the low elevation coastal zone to set as active cells.
             coastal_boundary_exclude_mask: A GeoDataFrame defining areas to exclude from the coastal boundary condition cells.
-            outflow_boundary_width_m: The width of the outflow boundary condition in meters. Defaults to 500 m.
+            outflow_boundary_width_m: The width of the river outflow boundary (meters).
+                Also the width of the buffer around the active rivers that is added to
+                the flood plain. Defaults to 500 m.
+            lowland_outflow_boundary_width_m: The width of the river outflow boundary
+                where the grid cell of the outflow point is at most
+                lowland_maximum_elevation_m above sea level (meters), e.g., in flat
+                coastal areas, where the water spreads out over a wide area. If None,
+                all outflow boundaries are outflow_boundary_width_m wide.
+            lowland_maximum_elevation_m: The maximum elevation of the grid cell of the
+                outflow point for the lowland outflow boundary width (meters above sea
+                level). Defaults to 3 m.
             maximum_elevation_for_coastal_boundary_cells_m: The maximum elevation for cells to be considered as coastal boundary condition cells. Defaults to 3 m.
             initial_water_level: The initial water level to initiate the model. SFINCS fills all cells below this level with water.
             river_surface_profiles: River water-surface profiles of the model build
@@ -477,6 +490,12 @@ class SFINCSRootModel:
             raise ValueError("The number of subgrid pixels per cell must be even")
 
         self.outflow_boundary_width_m = outflow_boundary_width_m
+        self.lowland_outflow_boundary_width_m: float = (
+            outflow_boundary_width_m
+            if lowland_outflow_boundary_width_m is None
+            else lowland_outflow_boundary_width_m
+        )
+        self.lowland_maximum_elevation_m: float = lowland_maximum_elevation_m
 
         # The domain always contains the subbasins. The subbasins are put last, so
         # that they take precedence over the other subbasins on shared border cells
@@ -628,20 +647,23 @@ class SFINCSRootModel:
             )
         else:
             self.calculate_outflow_conditions(area=flood_plain)
-            outflow_points = self.rivers[self.rivers["is_outflow_boundary"]][
-                "outflow_point_xy"
+            self.set_outflow_boundary_widths()
+            outflow_rivers: pd.DataFrame = self.rivers[
+                self.rivers["is_outflow_boundary"]
             ]
-            assert len(outflow_points) > 0, "No outflow points found for rivers"
+            assert len(outflow_rivers) > 0, "No outflow points found for rivers"
             outflow_points = gpd.GeoDataFrame(
                 geometry=gpd.points_from_xy(
-                    outflow_points.apply(lambda xy: xy[0]),
-                    outflow_points.apply(lambda xy: xy[1]),
+                    outflow_rivers["outflow_point_xy"].apply(lambda xy: xy[0]),
+                    outflow_rivers["outflow_point_xy"].apply(lambda xy: xy[1]),
                 ),
                 crs=self.crs,
             )
+            # activate a circle around each outflow point, so that the edge of the
+            # active area is long enough for the outflow boundary
             outflow_points = outflow_points.to_crs(self.utm_zone)
             outflow_points.geometry = outflow_points.buffer(
-                (self.outflow_boundary_width_m / 2) * 1.1
+                (outflow_rivers["outflow_boundary_width_m"].to_numpy() / 2) * 1.1
             ).to_crs(self.crs)
 
             sf.mask.create_active(
@@ -677,6 +699,7 @@ class SFINCSRootModel:
                 )
 
             self.calculate_outflow_conditions(area=area)
+            self.set_outflow_boundary_widths()
 
             # must be performed BEFORE burning rivers.
             self.setup_river_outflow_boundary()
@@ -1400,13 +1423,47 @@ class SFINCSRootModel:
                 )
                 self.rivers.at[river_idx, "is_outflow_boundary"] = True
 
+    def set_outflow_boundary_widths(self) -> None:
+        """Sets the width of the outflow boundary of each river with an outflow point.
+
+        Where the grid cell of the outflow point is low (e.g., in flat coastal areas),
+        the water spreads out over a wide area, so that a narrow outflow boundary would
+        hold it back. These outflow boundaries get the lowland width, the others the
+        default width. The elevation of the grid (from the DEMs, before the rivers are
+        burned) is used, as the outflow water level is only known after burning.
+
+        Must be called after calculate_outflow_conditions, as it uses the outflow points.
+        """
+        self.rivers["outflow_boundary_width_m"] = np.nan
+        elevation: TwoDArray = self.elevation.values
+        for river_idx, river in self.rivers[
+            self.rivers["is_outflow_boundary"]
+        ].iterrows():
+            outflow_col, outflow_row = coord_to_pixel(
+                river["outflow_point_xy"],
+                self.mask.rio.transform().to_gdal(),
+            )
+            outflow_cell_elevation_m: float = float(elevation[outflow_row, outflow_col])
+            width_m: float = select_outflow_boundary_width(
+                outflow_cell_elevation_m=outflow_cell_elevation_m,
+                width_m=self.outflow_boundary_width_m,
+                lowland_width_m=self.lowland_outflow_boundary_width_m,
+                lowland_maximum_elevation_m=self.lowland_maximum_elevation_m,
+            )
+            self.rivers.at[river_idx, "outflow_boundary_width_m"] = width_m
+            self.logger.info(
+                f"Outflow boundary of river {river_idx}: {width_m:.0f} m wide "
+                f"(grid elevation at the outflow point {outflow_cell_elevation_m:.1f} m)."
+            )
+
     def setup_river_outflow_boundary(
         self,
     ) -> None:
         """Sets up river outflow boundary condition for the SFINCS model.
 
         Uses pre-calculated outflow points to set up boundary conditions for
-        downstream-most rivers.
+        downstream-most rivers. The width of each outflow boundary is set by
+        set_outflow_boundary_widths.
         """
         rivers_with_outflow_boundary = self.rivers[self.rivers["is_outflow_boundary"]]
 
@@ -1425,7 +1482,10 @@ class SFINCSRootModel:
                 width_cells=(
                     math.ceil(
                         (
-                            (self.outflow_boundary_width_m / self.estimated_cell_size_m)
+                            (
+                                river["outflow_boundary_width_m"]
+                                / self.estimated_cell_size_m
+                            )
                             - 1
                         )
                         / 2

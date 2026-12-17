@@ -30,6 +30,9 @@ hazards:
     coastal_only: false
     domain_maximum_height_above_river_m: 3.0
     domain_maximum_distance_m: 5000.0
+    outflow_boundary_width_m: 500.0
+    lowland_outflow_boundary_width_m: 1000.0
+    lowland_maximum_elevation_m: 3.0
     write_figures: false
     representative_year: null
     return_periods:

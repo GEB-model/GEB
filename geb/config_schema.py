@@ -150,6 +150,20 @@ class FloodsConfig(BaseModel):
         gt=0.0,
         description="Inland flood models: the maximum distance between the simulated subbasins and the nearest point of a subbasin that is added to the domain (m). null: no limit. Limits the size of the domain on large, flat flood plains. Changing it rebuilds the inland SFINCS models (with overwrite 'auto').",
     )
+    outflow_boundary_width_m: float = Field(
+        ...,
+        gt=0.0,
+        description="Inland flood models: width of the river outflow boundary along the edge of the flood plain (m). Also the width of the buffer around the simulated rivers that is added to the flood plain. Changing it rebuilds the inland SFINCS models (with overwrite 'auto').",
+    )
+    lowland_outflow_boundary_width_m: float = Field(
+        ...,
+        gt=0.0,
+        description="Inland flood models: width of the river outflow boundary where the terrain at the outflow point is at most lowland_maximum_elevation_m above sea level (m), e.g., in flat coastal areas, where the water spreads out over a wide area and a narrow outflow boundary holds the water back. Changing it rebuilds the inland SFINCS models (with overwrite 'auto').",
+    )
+    lowland_maximum_elevation_m: float = Field(
+        ...,
+        description="Inland flood models: the river outflow boundary gets lowland_outflow_boundary_width_m when the elevation of the grid cell of the outflow point is at most this elevation above sea level (m), and outflow_boundary_width_m otherwise. Changing it rebuilds the inland SFINCS models (with overwrite 'auto').",
+    )
     write_figures: bool = Field(
         ..., description="Whether to generate and save diagnostic figures."
     )

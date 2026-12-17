@@ -324,6 +324,11 @@ class Floods(Module):
             grid_size_multiplier=self.config["grid_size_multiplier"],
             subgrid=self.config["subgrid"],
             nr_subgrid_pixels=self.config["subgrid_pixels"],
+            outflow_boundary_width_m=self.config["outflow_boundary_width_m"],
+            lowland_outflow_boundary_width_m=self.config[
+                "lowland_outflow_boundary_width_m"
+            ],
+            lowland_maximum_elevation_m=self.config["lowland_maximum_elevation_m"],
             low_elevation_coastal_zone_mask=low_elevation_coastal_zone_mask,
             coastal_boundary_exclude_mask=coastal_boundary_exclude_mask,
             coastal=coastal,

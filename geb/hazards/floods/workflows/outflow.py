@@ -270,3 +270,41 @@ def select_river_exit_point(
         for coordinate in (part.coords[0], part.coords[-1])
     ]
     return max(ends, key=lambda end: shapely.line_locate_point(river, end))
+
+
+def select_outflow_boundary_width(
+    outflow_cell_elevation_m: float,
+    width_m: float,
+    lowland_width_m: float,
+    lowland_maximum_elevation_m: float,
+) -> float:
+    """Select the width of a river outflow boundary from the elevation at the outflow.
+
+    In low, flat areas (e.g., near the coast) the water spreads out over a wide area,
+    so that the outflow boundary must be wider than in the valleys further inland.
+
+    Args:
+        outflow_cell_elevation_m: Elevation of the grid cell of the outflow point
+            (meters above sea level). NaN if unknown.
+        width_m: The default width of the outflow boundary (meters).
+        lowland_width_m: The width of the outflow boundary in low areas (meters).
+        lowland_maximum_elevation_m: The maximum elevation of the outflow cell for the
+            lowland width (meters above sea level).
+
+    Returns:
+        The width of the outflow boundary (meters): the lowland width when the outflow
+            cell is at most lowland_maximum_elevation_m high, the default width otherwise
+            (also when the elevation is unknown).
+
+    Raises:
+        ValueError: If a width is not positive.
+    """
+    if width_m <= 0 or lowland_width_m <= 0:
+        raise ValueError(
+            f"Outflow boundary widths must be positive, got {width_m} and {lowland_width_m}."
+        )
+    if np.isfinite(outflow_cell_elevation_m) and (
+        outflow_cell_elevation_m <= lowland_maximum_elevation_m
+    ):
+        return lowland_width_m
+    return width_m

@@ -10,6 +10,7 @@ from geb.hazards.floods.workflows.outflow import (
     create_outflow_in_mask,
     find_domain_edge_cells,
     get_river_surface_elevation,
+    select_outflow_boundary_width,
     select_river_exit_point,
 )
 
@@ -256,3 +257,36 @@ def test_select_river_exit_point_river_not_in_area() -> None:
     distant_river = shapely.LineString([(20, 20), (30, 30)])
     assert select_river_exit_point(touching_river, area, 1.0) is None
     assert select_river_exit_point(distant_river, area, 1.0) is None
+
+
+def test_select_outflow_boundary_width() -> None:
+    """Low outflow cells get the lowland width, others and unknown the default width."""
+    widths = {"width_m": 500.0, "lowland_width_m": 1000.0}
+    assert (
+        select_outflow_boundary_width(2.0, **widths, lowland_maximum_elevation_m=10.0)
+        == 1000.0
+    )
+    assert (
+        select_outflow_boundary_width(10.0, **widths, lowland_maximum_elevation_m=10.0)
+        == 1000.0
+    )
+    assert (
+        select_outflow_boundary_width(-1.0, **widths, lowland_maximum_elevation_m=10.0)
+        == 1000.0
+    )
+    assert (
+        select_outflow_boundary_width(10.5, **widths, lowland_maximum_elevation_m=10.0)
+        == 500.0
+    )
+    assert (
+        select_outflow_boundary_width(
+            float("nan"), **widths, lowland_maximum_elevation_m=10.0
+        )
+        == 500.0
+    )
+
+
+def test_select_outflow_boundary_width_invalid() -> None:
+    """Widths must be positive."""
+    with pytest.raises(ValueError):
+        select_outflow_boundary_width(2.0, 0.0, 1000.0, 10.0)
