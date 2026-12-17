@@ -475,7 +475,8 @@ class Channels:
         The value at the most downstream cell of the river: the area-weighted mean of
         its whole upstream catchment (build method setup_bankfull_return_period). A
         river without cells in the grid (below the model) takes the value of the
-        largest river flowing into it, or else of the river it flows into.
+        largest river flowing into it, or else of the river it flows into. A river
+        that is not simulated (not in active_rivers) and has neither keeps NaN.
 
         Notes:
             The river cells are taken before waterbodies and starved channels are
@@ -523,9 +524,15 @@ class Channels:
             downstream_id = rivers.loc[river_id, "downstream_ID"]
             if downstream_id in return_period.index:
                 return_period[river_id] = return_period[downstream_id]
-        assert return_period.notna().all(), (
+        # A river without cells and without a connected river that has a return
+        # period (e.g. a tiny coastal river that is not on the grid) is never
+        # simulated, so it may keep NaN; every simulated river needs a value.
+        is_missing: pd.Series = return_period.isna() & return_period.index.isin(
+            self.routing.var.active_rivers.index
+        )
+        assert not is_missing.any(), (
             "no bankfull return period for rivers "
-            f"{list(return_period.index[return_period.isna()][:10])}"
+            f"{list(return_period.index[is_missing][:10])}"
         )
         return return_period
 

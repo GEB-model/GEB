@@ -4057,6 +4057,7 @@ def test_get_bankfull_return_period_per_river() -> None:
         {"downstream_ID": [3, 3, -1], "uparea_m2": [20.0, 40.0, 70.0]},
         index=[1, 2, 3],
     )
+    var.active_rivers = var.rivers
     routing.var = var
 
     return_period = routing.channels.get_bankfull_return_period_per_river()
@@ -4089,10 +4090,48 @@ def test_get_bankfull_return_period_per_river_with_removed_cells() -> None:
     var.rivers = gpd.GeoDataFrame(
         {"downstream_ID": [-1], "uparea_m2": [20.0]}, index=[1]
     )
+    var.active_rivers = var.rivers
     routing.var = var
 
     return_period = routing.channels.get_bankfull_return_period_per_river()
     assert return_period[1] == pytest.approx(3.2)
+
+
+def test_get_bankfull_return_period_per_river_unsimulated_river_without_cells() -> None:
+    """A river that is not simulated and has no cells or connected rivers keeps NaN; a simulated one without a value raises.
+
+    Regression test: a tiny coastal river (Europe_006, river 21007830) had no cells in
+    the grid, no river flowing into it and no river downstream, so the model stopped
+    although the river is never simulated.
+    """
+    from geb.hydrology.routing import Routing, RoutingVariables
+
+    routing: Routing = Routing.__new__(Routing)
+    routing.grid = DummyGrid(2)  # ty:ignore[invalid-assignment]
+    routing.grid.var.upstream_area = np.array([10.0, 20.0], dtype=np.float32)
+    routing.grid.load2d = lambda _: np.array(  # ty:ignore[invalid-assignment]
+        [3.0, 2.0], dtype=np.float32
+    )
+    routing.model = DummyModel()  # ty:ignore[invalid-assignment]
+    routing.model.files = {"grid": {"routing/bankfull_return_period_years": None}}
+    var: RoutingVariables = RoutingVariables()
+    var.river_ids = np.array([1, 1], dtype=np.int32)
+    var.river_ids_no_waterbodies_removed = np.array([1, 1], dtype=np.int32)
+    # river 2 has no cells and no connected river
+    var.rivers = gpd.GeoDataFrame(
+        {"downstream_ID": [-1, -1], "uparea_m2": [20.0, 5.0]}, index=[1, 2]
+    )
+    var.active_rivers = var.rivers.loc[[1]]
+    routing.var = var
+
+    return_period = routing.channels.get_bankfull_return_period_per_river()
+    assert return_period[1] == pytest.approx(2.0)
+    assert np.isnan(return_period[2])
+
+    # the same river among the simulated rivers is an error
+    var.active_rivers = var.rivers
+    with pytest.raises(AssertionError, match="no bankfull return period"):
+        routing.channels.get_bankfull_return_period_per_river()
 
 
 def test_flood_slope_is_the_slope_at_the_annual_peaks() -> None:
