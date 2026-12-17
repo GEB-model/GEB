@@ -240,7 +240,7 @@ def test_step() -> None:
     Verifies that the simulation step maintains water balance
     between groundwater content, recharge and boundary flow.
     """
-    parameters = deepcopy(default_params)
+    parameters: ModFlowParams = deepcopy(default_params)
 
     sim: ModFlowSimulation = ModFlowSimulation(**parameters)
 
@@ -264,7 +264,7 @@ def test_recharge() -> None:
     Verifies that recharge water is correctly added to groundwater
     storage and maintains proper water balance.
     """
-    parameters = deepcopy(default_params)
+    parameters: ModFlowParams = deepcopy(default_params)
     parameters["heads"] = parameters["heads"] - 2
     parameters["boundary_heads"] = parameters["boundary_heads"] - 2
 
@@ -296,7 +296,7 @@ def test_wells() -> None:
     Verifies that well abstraction correctly removes water from
     groundwater storage and maintains water balance.
     """
-    parameters = deepcopy(default_params)
+    parameters: ModFlowParams = deepcopy(default_params)
     parameters["heads"][:,] = compress(
         topography - 2, basin_mask
     )  # set head below the land surface
@@ -394,7 +394,7 @@ def test_modflow_simulation_with_visualization() -> None:
     Runs a simulation with random recharge and abstraction,
     generating visualization plots of the results.
     """
-    parameters = deepcopy(default_params)
+    parameters: ModFlowParams = deepcopy(default_params)
     # below the land surface: there is no drain in MODFLOW to remove water above it
     parameters["heads"][:,] = compress(topography - 2, basin_mask)
     sim = ModFlowSimulation(**parameters)
@@ -430,7 +430,7 @@ def test_modflow_simulation_with_restore() -> None:
     Verifies that the simulation can be restored to a previous
     state and continue simulation correctly.
     """
-    parameters = deepcopy(default_params)
+    parameters: ModFlowParams = deepcopy(default_params)
     # below the land surface: there is no drain in MODFLOW to remove water above it
     parameters["heads"][:,] = compress(topography - 2, basin_mask)
     sim = ModFlowSimulation(**parameters)
@@ -1105,18 +1105,47 @@ def test_hydraulic_conductivity_multiplier_applied_at_run_time() -> None:
     )
 
 
-def test_drain_groundwater_to_rivers_exact_exponential() -> None:
-    """The head above the drain level decays exponentially and never drops below it."""
-    from geb.hydrology.groundwater import drain_groundwater_to_rivers
+def _drain_for_an_hour(
+    head: np.ndarray,
+    drain: np.ndarray,
+    conductance: np.ndarray,
+    storage: np.ndarray,
+    drainage: np.ndarray,
+    remaining: np.ndarray,
+    top: np.ndarray | None = None,
+    confined: np.ndarray | None = None,
+) -> None:
+    """Drain cells without a river that loses water; the aquifer top lies far above the head unless given."""
+    from geb.hydrology.groundwater import exchange_groundwater_with_rivers
 
+    exchange_groundwater_with_rivers(
+        head_m=head,
+        drain_elevation_m=drain,
+        drain_conductance_m2_per_hour=conductance,
+        river_stage_m=drain.astype(np.float32),
+        seepage_conductance_m2_per_hour=np.zeros_like(head),
+        maximum_seepage_m3_per_hour=np.zeros_like(head),
+        aquifer_top_m=np.full_like(head, 1e6) if top is None else top,
+        storage_coefficient_m2=storage,
+        confined_storage_coefficient_m2=np.ones_like(head)
+        if confined is None
+        else confined,
+        drainage_m3=drainage,
+        potential_seepage_m3=np.zeros(head.size, dtype=np.float32),
+        remaining_storage_m3=remaining,
+    )
+
+
+def test_groundwater_drainage_exact_exponential() -> None:
+    """The head above the drain level decays exponentially and never drops below it."""
     head = np.array([12.0, 9.0, 15.0], dtype=np.float64)
     drain = np.array([10.0, 10.0, 10.0], dtype=np.float64)
     # cell 0: conductance = storage coefficient -> exp(-1); cell 2: huge conductance
     conductance = np.array([1000.0, 1000.0, 1e9], dtype=np.float64)
     storage = np.array([1000.0, 1000.0, 1000.0], dtype=np.float64)
-    drainage = np.zeros(3, dtype=np.float64)
-    remaining = np.full(3, 1e9, dtype=np.float64)
-    drain_groundwater_to_rivers(head, drain, conductance, storage, drainage, remaining)
+    drainage: np.ndarray = np.zeros(3, dtype=np.float64)
+    remaining: np.ndarray = np.full(3, 1e9, dtype=np.float64)
+    _drain_for_an_hour(head, drain, conductance, storage, drainage, remaining)
     np.testing.assert_allclose(head[0], 10.0 + 2.0 * np.exp(-1.0), rtol=1e-6)
     np.testing.assert_allclose(
         drainage[0], 2.0 * (1 - np.exp(-1.0)) * 1000.0, rtol=1e-5
@@ -1131,10 +1160,7 @@ def test_drain_groundwater_to_rivers_exact_exponential() -> None:
 
 def test_aquifer_drain_conductance_drains_in_the_aquifer_drainage_time() -> None:
     """The aquifer drain empties a cell in 4 Sy L^2 / (pi^2 T) (Kraijenhoff van de Leur)."""
-    from geb.hydrology.groundwater import (
-        drain_groundwater_to_rivers,
-        get_aquifer_drain_conductance,
-    )
+    from geb.hydrology.groundwater import get_aquifer_drain_conductance
 
     specific_yield = np.float32(0.1)
     # 1 m of aquifer below the stream, thinner than its wetted perimeter: no radial
@@ -1158,13 +1184,13 @@ def test_aquifer_drain_conductance_drains_in_the_aquifer_drainage_time() -> None
     np.testing.assert_allclose(drainage_time_days[1] / drainage_time_days[0], 10.0)
 
     head = np.array([12.0, 12.0], dtype=np.float64)
-    drain = np.full(2, 10.0, dtype=np.float64)
+    drain: np.ndarray = np.full(2, 10.0, dtype=np.float64)
     storage = (specific_yield * cell_area).astype(np.float64)
-    drainage = np.zeros(2, dtype=np.float64)
+    drainage: np.ndarray = np.zeros(2, dtype=np.float64)
     remaining = np.full(2, 1e12, dtype=np.float64)
     conductance_m2_per_hour = conductance.astype(np.float64) / 24.0
     for _ in range(int(round(drainage_time_days[0] * 24))):
-        drain_groundwater_to_rivers(
+        _drain_for_an_hour(
             head, drain, conductance_m2_per_hour, storage, drainage, remaining
         )
     # after one drainage time of the first cell its head above the drain is 1 / e
@@ -1198,10 +1224,8 @@ def test_karst_conduit_drain_does_not_grow_with_aquifer_depth() -> None:
     np.testing.assert_allclose(drain_time_days[1], 0.06 * radial_days, rtol=0.15)
 
 
-def test_drain_groundwater_to_rivers_limited_by_storage() -> None:
+def test_groundwater_drainage_limited_by_storage() -> None:
     """A cell does not drain more than the groundwater it still holds."""
-    from geb.hydrology.groundwater import drain_groundwater_to_rivers
-
     head = np.array([15.0], dtype=np.float64)
     drain = np.array([10.0], dtype=np.float64)
     conductance = np.array([1e9], dtype=np.float64)
@@ -1209,13 +1233,967 @@ def test_drain_groundwater_to_rivers_limited_by_storage() -> None:
     drainage = np.zeros(1, dtype=np.float64)
     # 5 m above the drain level would give 5000 m3, but only 2000 m3 can be taken
     remaining = np.array([2000.0], dtype=np.float64)
-    drain_groundwater_to_rivers(head, drain, conductance, storage, drainage, remaining)
+    _drain_for_an_hour(head, drain, conductance, storage, drainage, remaining)
     np.testing.assert_allclose(drainage[0], 2000.0, rtol=1e-9)
     np.testing.assert_allclose(head[0], 13.0, rtol=1e-9)
     assert remaining[0] == 0.0
     # nothing left: no drainage in the next hour
-    drain_groundwater_to_rivers(head, drain, conductance, storage, drainage, remaining)
+    _drain_for_an_hour(head, drain, conductance, storage, drainage, remaining)
     assert drainage[0] == 0.0 and head[0] == 13.0
+
+
+def test_full_aquifer_drains_confined_storage_first() -> None:
+    """A head above the aquifer top falls with the confined storage, then with the specific yield."""
+    # cell 0: stays above the top for the whole hour; cell 1: reaches the top within
+    # the hour and drains on with the specific yield; cell 2: the drain level is the
+    # aquifer top (river above the land), only the water above the top leaves
+    head: np.ndarray = np.array([30.0, 30.0, 30.0], dtype=np.float64)
+    top: np.ndarray = np.array([20.0, 20.0, 20.0], dtype=np.float64)
+    drain: np.ndarray = np.array([10.0, 10.0, 20.0], dtype=np.float64)
+    conductance: np.ndarray = np.array([0.1, 10.0, 1e9], dtype=np.float64)
+    unconfined: np.ndarray = np.full(3, 1000.0, dtype=np.float64)
+    confined: np.ndarray = np.full(3, 1.0, dtype=np.float64)
+    drainage: np.ndarray = np.zeros(3, dtype=np.float64)
+    remaining: np.ndarray = np.full(3, 1e9, dtype=np.float64)
+    _drain_for_an_hour(
+        head, drain, conductance, unconfined, drainage, remaining, top, confined
+    )
+    np.testing.assert_allclose(head[0], 10.0 + 20.0 * np.exp(-0.1), rtol=1e-12)
+    np.testing.assert_allclose(drainage[0], 30.0 - head[0], rtol=1e-9)
+
+    # the head reaches the top after ln(20 / 10) / 10 hours and drains for the rest
+    # of the hour from 10 m above the drain level with the specific yield
+    time_left_hours: float = 1.0 - np.log(2.0) / 10.0
+    drained_below_top_m: float = 10.0 * (1.0 - np.exp(-10.0 * time_left_hours / 1000.0))
+    np.testing.assert_allclose(head[1], 20.0 - drained_below_top_m, rtol=1e-12)
+    np.testing.assert_allclose(
+        drainage[1], 10.0 * 1.0 + drained_below_top_m * 1000.0, rtol=1e-12
+    )
+
+    # all water above the land surface leaves within the hour
+    np.testing.assert_allclose(head[2], 20.0, atol=1e-9)
+    np.testing.assert_allclose(drainage[2], 10.0, rtol=1e-9)
+    np.testing.assert_allclose(remaining, 1e9 - drainage, rtol=1e-12)
+
+
+def test_full_aquifer_drainage_limited_by_storage() -> None:
+    """A capped drainage of a full aquifer takes the water above the top first."""
+    head: np.ndarray = np.array([30.0, 30.0], dtype=np.float64)
+    top: np.ndarray = np.full(2, 20.0, dtype=np.float64)
+    drain: np.ndarray = np.full(2, 10.0, dtype=np.float64)
+    conductance: np.ndarray = np.full(2, 1e9, dtype=np.float64)
+    unconfined: np.ndarray = np.full(2, 1000.0, dtype=np.float64)
+    confined: np.ndarray = np.full(2, 1.0, dtype=np.float64)
+    drainage: np.ndarray = np.zeros(2, dtype=np.float64)
+    # 10 m3 above the top and 10,000 m3 between top and drain level; cell 0 can give
+    # 4 m3, cell 1 510 m3
+    remaining: np.ndarray = np.array([4.0, 510.0], dtype=np.float64)
+    _drain_for_an_hour(
+        head, drain, conductance, unconfined, drainage, remaining, top, confined
+    )
+    np.testing.assert_allclose(drainage, [4.0, 510.0], rtol=1e-12)
+    np.testing.assert_allclose(head, [26.0, 19.5], rtol=1e-12)
+    np.testing.assert_allclose(remaining, 0.0, atol=1e-12)
+
+
+def test_head_after_storage_change_crosses_the_aquifer_top() -> None:
+    """Water fills the pores below the top first and is taken from above the top first."""
+    from geb.hydrology.groundwater import get_head_after_storage_change
+
+    top, unconfined, confined = 20.0, 1000.0, 2.0
+    # 1 m of pores below the top (1000 m3), then 3 m3 above it
+    assert get_head_after_storage_change(19.0, 500.0, top, unconfined, confined) == 19.5
+    assert (
+        get_head_after_storage_change(19.0, 1003.0, top, unconfined, confined) == 21.5
+    )
+    assert get_head_after_storage_change(21.0, 3.0, top, unconfined, confined) == 22.5
+    # 2 m3 above the top, then the pores below it
+    assert get_head_after_storage_change(21.0, -1.0, top, unconfined, confined) == 20.5
+    assert (
+        get_head_after_storage_change(21.0, -502.0, top, unconfined, confined) == 19.5
+    )
+    assert (
+        get_head_after_storage_change(19.0, -500.0, top, unconfined, confined) == 18.5
+    )
+    assert get_head_after_storage_change(19.0, 0.0, top, unconfined, confined) == 19.0
+
+
+def test_river_above_the_land_seeps_through_a_full_aquifer() -> None:
+    """River water that seeps into a full aquifer leaves it at the land surface in the same hour.
+
+    The river stands 1.2 m above the land of the cell (an embanked river beside a
+    polder). The seepage does not stop when the aquifer is full and the water does not
+    pile up: the head settles between the land surface and the river level, where the
+    seepage through the riverbed equals the outflow at the land surface.
+    """
+    from geb.hydrology.groundwater import (
+        add_river_seepage_to_aquifer,
+        exchange_groundwater_with_rivers,
+    )
+
+    top: np.ndarray = np.array([10.0])
+    stage: np.ndarray = np.array([11.2], dtype=np.float32)
+    seepage_conductance: np.ndarray = np.array([1e4])
+    drain_conductance: np.ndarray = np.array([4e4])
+    unconfined: np.ndarray = np.array([2e5])
+    confined: np.ndarray = np.array([1e3])
+    # the aquifer starts 0.5 m below its top
+    head: np.ndarray = np.array([9.5])
+    # the cell holds less groundwater than flows through it in the two days
+    remaining: np.ndarray = np.array([2e4])
+    drainage: np.ndarray = np.zeros(1)
+    seepage: np.ndarray = np.zeros(1, dtype=np.float32)
+    initial_storage_m3: float = 0.0
+    total_seepage_m3: float = 0.0
+    total_drainage_m3: float = 0.0
+    for _ in range(48):
+        exchange_groundwater_with_rivers(
+            head_m=head,
+            drain_elevation_m=top,
+            drain_conductance_m2_per_hour=drain_conductance,
+            river_stage_m=stage,
+            seepage_conductance_m2_per_hour=seepage_conductance,
+            maximum_seepage_m3_per_hour=np.array([1e9]),
+            aquifer_top_m=top,
+            storage_coefficient_m2=unconfined,
+            confined_storage_coefficient_m2=confined,
+            drainage_m3=drainage,
+            potential_seepage_m3=seepage,
+            remaining_storage_m3=remaining,
+        )
+        add_river_seepage_to_aquifer(
+            head, seepage, top, unconfined, confined, remaining
+        )
+        total_seepage_m3 += float(seepage[0])
+        total_drainage_m3 += drainage[0]
+    stage_m: float = float(stage[0])
+    through_flow_m3_per_hour: float = 1e4 * 4e4 / (1e4 + 4e4) * (stage_m - 10.0)
+    equilibrium_head_m: float = (1e4 * stage_m + 4e4 * 10.0) / (1e4 + 4e4)
+    np.testing.assert_allclose(head[0], equilibrium_head_m, rtol=1e-6)
+    assert 10.0 < head[0] < stage_m
+    # the last hour: what seeps in flows out
+    np.testing.assert_allclose(seepage[0], through_flow_m3_per_hour, rtol=1e-5)
+    np.testing.assert_allclose(drainage[0], through_flow_m3_per_hour, rtol=1e-5)
+    # water balance over the two days: seepage = drainage + storage change
+    final_storage_m3: float = 0.5 * 2e5 + (head[0] - 10.0) * 1e3
+    np.testing.assert_allclose(
+        total_seepage_m3 - total_drainage_m3,
+        final_storage_m3 - initial_storage_m3,
+        rtol=1e-5,
+    )
+    # most of the seepage of the two days left the aquifer again
+    assert total_drainage_m3 > 0.5 * total_seepage_m3
+
+
+def test_river_that_runs_dry_raises_the_head_with_the_actual_seepage_only() -> None:
+    """The head follows the water that the river could give, and lakes without a river level exchange nothing."""
+    from geb.hydrology.groundwater import (
+        add_river_seepage_to_aquifer,
+        exchange_groundwater_with_rivers,
+    )
+
+    # cell 0: a losing river; cell 1: no river level (NaN), head below the drain level
+    head: np.ndarray = np.array([8.0, 8.0])
+    top: np.ndarray = np.array([10.0, 10.0])
+    unconfined: np.ndarray = np.array([1000.0, 1000.0])
+    confined: np.ndarray = np.array([1.0, 1.0])
+    remaining: np.ndarray = np.array([500.0, 500.0])
+    drainage: np.ndarray = np.zeros(2)
+    potential: np.ndarray = np.zeros(2, dtype=np.float32)
+    exchange_groundwater_with_rivers(
+        head_m=head,
+        drain_elevation_m=np.array([9.0, 9.0]),
+        drain_conductance_m2_per_hour=np.array([10.0, 10.0]),
+        river_stage_m=np.array([9.0, np.nan], dtype=np.float32),
+        seepage_conductance_m2_per_hour=np.array([100.0, 0.0]),
+        maximum_seepage_m3_per_hour=np.array([1e9, 0.0]),
+        aquifer_top_m=top,
+        storage_coefficient_m2=unconfined,
+        confined_storage_coefficient_m2=confined,
+        drainage_m3=drainage,
+        potential_seepage_m3=potential,
+        remaining_storage_m3=remaining,
+    )
+    np.testing.assert_allclose(potential[0], 1000.0 * (1.0 - np.exp(-0.1)), rtol=1e-6)
+    assert potential[1] == 0.0 and (drainage == 0.0).all()
+    # the potential seepage is not yet in the head
+    np.testing.assert_array_equal(head, [8.0, 8.0])
+    # the river held only 20 m3
+    actual: np.ndarray = np.array([20.0, 0.0], dtype=np.float32)
+    add_river_seepage_to_aquifer(head, actual, top, unconfined, confined, remaining)
+    np.testing.assert_allclose(head, [8.02, 8.0], rtol=1e-12)
+    np.testing.assert_allclose(remaining, [520.0, 500.0], rtol=1e-12)
+
+
+def test_exchange_with_rivers_matches_small_time_steps_and_conserves_water() -> None:
+    """The hourly solution equals an integration in small steps and conserves water."""
+    from geb.hydrology.groundwater import (
+        add_river_seepage_to_aquifer,
+        exchange_groundwater_with_rivers,
+    )
+
+    rng: np.random.Generator = np.random.default_rng(42)
+    n: int = 400
+    top: np.ndarray = np.full(n, 10.0)
+    initial_head: np.ndarray = rng.uniform(5.0, 14.0, n)
+    stage: np.ndarray = rng.uniform(6.0, 13.0, n).astype(np.float32)
+    stage_m: np.ndarray = stage.astype(np.float64)
+    drain_level: np.ndarray = np.minimum(stage_m, top)
+    unconfined: np.ndarray = np.full(n, 2e5)
+    confined: np.ndarray = np.full(n, 1e3)
+    drain_conductance: np.ndarray = 10 ** rng.uniform(1.0, 5.0, n)
+    seepage_conductance: np.ndarray = 10 ** rng.uniform(1.0, 5.0, n)
+    drain_conductance[::11] = 0.0
+    seepage_conductance[::7] = 0.0
+    maximum_seepage: np.ndarray = 10 ** rng.uniform(2.0, 6.0, n)
+
+    head: np.ndarray = initial_head.copy()
+    remaining: np.ndarray = np.full(n, 1e15)
+    drainage: np.ndarray = np.zeros(n)
+    seepage: np.ndarray = np.zeros(n, dtype=np.float32)
+    exchange_groundwater_with_rivers(
+        head_m=head,
+        drain_elevation_m=drain_level,
+        drain_conductance_m2_per_hour=drain_conductance,
+        river_stage_m=stage,
+        seepage_conductance_m2_per_hour=seepage_conductance,
+        maximum_seepage_m3_per_hour=maximum_seepage,
+        aquifer_top_m=top,
+        storage_coefficient_m2=unconfined,
+        confined_storage_coefficient_m2=confined,
+        drainage_m3=drainage,
+        potential_seepage_m3=seepage,
+        remaining_storage_m3=remaining,
+    )
+    add_river_seepage_to_aquifer(head, seepage, top, unconfined, confined, remaining)
+    assert (drainage >= 0.0).all() and (seepage >= 0.0).all()
+
+    def storage_m3(head_m: np.ndarray) -> np.ndarray:
+        return (
+            np.minimum(head_m, top) * unconfined
+            + np.maximum(head_m - top, 0.0) * confined
+        )
+
+    # water balance: the storage change of the hour is seepage minus drainage
+    np.testing.assert_allclose(
+        storage_m3(head) - storage_m3(initial_head),
+        seepage.astype(np.float64) - drainage,
+        atol=0.5,
+        rtol=1e-6,
+    )
+
+    # integration in small explicit steps
+    steps: int = 100_000
+    step_head: np.ndarray = initial_head.copy()
+    step_drainage: np.ndarray = np.zeros(n)
+    step_seepage: np.ndarray = np.zeros(n)
+    for _ in range(steps):
+        storage: np.ndarray = np.where(step_head > top, confined, unconfined)
+        drainage_rate: np.ndarray = drain_conductance * np.maximum(
+            step_head - drain_level, 0.0
+        )
+        seepage_rate: np.ndarray = np.where(
+            seepage_conductance > 0.0,
+            np.minimum(
+                seepage_conductance * np.maximum(stage_m - step_head, 0.0),
+                maximum_seepage,
+            ),
+            0.0,
+        )
+        step_head += (seepage_rate - drainage_rate) / steps / storage
+        step_drainage += drainage_rate / steps
+        step_seepage += seepage_rate / steps
+    scale: np.ndarray = np.maximum(np.maximum(step_drainage, step_seepage), 1.0)
+    np.testing.assert_allclose(drainage, step_drainage, atol=5.0, rtol=5e-3)
+    np.testing.assert_allclose(seepage, step_seepage, atol=5.0, rtol=5e-3)
+    assert (np.abs(drainage - step_drainage) < 0.01 * scale + 5.0).all()
+
+
+def test_integrate_linear_piece_and_time_to_reach_level() -> None:
+    """A piece relaxes exponentially, and the time to a level brings the head exactly there."""
+    from geb.hydrology.groundwater import (
+        _get_time_to_reach_level_hours,
+        _integrate_linear_piece,
+    )
+
+    # storage / slope = 1 hour: the excess decays by exp(-1) in one hour
+    new_head_m, excess_integral_m_hours = _integrate_linear_piece(
+        12.0, 10.0, 1000.0, 1000.0, 1.0
+    )
+    np.testing.assert_allclose(new_head_m, 10.0 + 2.0 * np.exp(-1.0), rtol=1e-12)
+    np.testing.assert_allclose(
+        excess_integral_m_hours, 2.0 * (1.0 - np.exp(-1.0)), rtol=1e-12
+    )
+    time_to_level_hours: float = _get_time_to_reach_level_hours(
+        12.0, 11.0, 10.0, 1000.0, 1000.0
+    )
+    np.testing.assert_allclose(time_to_level_hours, np.log(2.0), rtol=1e-12)
+    head_at_level_m, _ = _integrate_linear_piece(
+        12.0, 10.0, 1000.0, 1000.0, time_to_level_hours
+    )
+    np.testing.assert_allclose(head_at_level_m, 11.0, rtol=1e-12)
+    # a rising head relaxes to its equilibrium from below
+    rising_head_m, rising_excess_m_hours = _integrate_linear_piece(
+        8.0, 10.0, 1000.0, 1000.0, 1.0
+    )
+    np.testing.assert_allclose(rising_head_m, 10.0 - 2.0 * np.exp(-1.0), rtol=1e-12)
+    assert rising_excess_m_hours < 0.0
+
+
+def test_next_level_skips_the_level_the_head_sits_on() -> None:
+    """The next level lies strictly beyond the head; with none left it is infinite."""
+    from geb.hydrology.groundwater import _get_next_level_m
+
+    # drain level, river level, disconnected head, aquifer top
+    assert _get_next_level_m(10.0, True, 10.0, 11.0, -np.inf, 12.0) == 11.0
+    assert _get_next_level_m(10.0, False, 10.0, 11.0, 7.0, 12.0) == 7.0
+    # no seepage (disconnected head -inf) and the head below all other levels
+    assert _get_next_level_m(5.0, False, 10.0, 11.0, -np.inf, 12.0) == -np.inf
+    assert _get_next_level_m(13.0, True, 10.0, 11.0, -np.inf, 12.0) == np.inf
+
+
+def test_embanked_river_drains_its_potential_seepage_but_head_drops() -> None:
+    """In one hour beside an embanked river, the drainage carries the potential seepage, the head only the drainage.
+
+    The head starts at the aquifer top, which is the drain level: without seepage the
+    cell would not drain. The drainage of the hour comes from river water that seeps in
+    and flows through, but the head written back is lowered by the drainage only; the
+    seepage is added after routing (add_river_seepage_to_aquifer).
+    """
+    from geb.hydrology.groundwater import (
+        exchange_groundwater_with_rivers,
+        get_head_after_storage_change,
+    )
+
+    top: np.ndarray = np.array([10.0])
+    head: np.ndarray = np.array([10.0])
+    unconfined: np.ndarray = np.array([2e5])
+    confined: np.ndarray = np.array([1e3])
+    remaining: np.ndarray = np.array([1e9])
+    drainage: np.ndarray = np.zeros(1)
+    potential_seepage: np.ndarray = np.zeros(1, dtype=np.float32)
+    exchange_groundwater_with_rivers(
+        head_m=head,
+        drain_elevation_m=top,
+        drain_conductance_m2_per_hour=np.array([4e4]),
+        river_stage_m=np.array([11.2], dtype=np.float32),
+        seepage_conductance_m2_per_hour=np.array([1e4]),
+        maximum_seepage_m3_per_hour=np.array([1e9]),
+        aquifer_top_m=top,
+        storage_coefficient_m2=unconfined,
+        confined_storage_coefficient_m2=confined,
+        drainage_m3=drainage,
+        potential_seepage_m3=potential_seepage,
+        remaining_storage_m3=remaining,
+    )
+    assert 0.0 < drainage[0] <= potential_seepage[0]
+    expected_head_m: float = get_head_after_storage_change(
+        10.0, -drainage[0], 10.0, 2e5, 1e3
+    )
+    np.testing.assert_allclose(head[0], expected_head_m, rtol=1e-12)
+    assert head[0] < 10.0
+
+
+class ExchangeCase(TypedDict):
+    """Parameters of one cell for exchange_groundwater_with_rivers (see its docstring)."""
+
+    drain_level_m: float
+    drain_conductance_m2_per_hour: float
+    river_stage_m: float
+    seepage_conductance_m2_per_hour: float
+    maximum_seepage_m3_per_hour: float
+    aquifer_top_m: float
+    storage_coefficient_m2: float
+    confined_storage_coefficient_m2: float
+
+
+# Normal case: the river (8 m) lies below the aquifer top (10 m) and is the drain level;
+# below 6 m the reach is disconnected (8 - 4e5 / 2e5).
+NORMAL_EXCHANGE_CASE: ExchangeCase = {
+    "drain_level_m": 8.0,
+    "drain_conductance_m2_per_hour": 1e5,
+    "river_stage_m": 8.0,
+    "seepage_conductance_m2_per_hour": 2e5,
+    "maximum_seepage_m3_per_hour": 4e5,
+    "aquifer_top_m": 10.0,
+    "storage_coefficient_m2": 2e5,
+    "confined_storage_coefficient_m2": 2e4,
+}
+# Embanked case: the river (11.25 m) stands above the land (aquifer top, 10 m), which
+# is then the drain level; below 7.25 m the reach is disconnected.
+EMBANKED_EXCHANGE_CASE: ExchangeCase = {
+    "drain_level_m": 10.0,
+    "drain_conductance_m2_per_hour": 1e5,
+    "river_stage_m": 11.25,
+    "seepage_conductance_m2_per_hour": 1e5,
+    "maximum_seepage_m3_per_hour": 4e5,
+    "aquifer_top_m": 10.0,
+    "storage_coefficient_m2": 2e5,
+    "confined_storage_coefficient_m2": 2e4,
+}
+
+
+def _exchange_for_duration(
+    case: ExchangeCase,
+    initial_head_m: np.ndarray,
+    duration_hours: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Runs exchange_groundwater_with_rivers over any duration instead of one hour.
+
+    In S dh/dt = seepage - drainage, measuring time in units of the duration multiplies
+    every flow by the duration. One call with the conductances and the maximum seepage
+    multiplied by the duration therefore gives the exchange over that duration, exactly.
+    The groundwater the cell can give is unlimited.
+
+    Args:
+        case: Parameters of the cell.
+        initial_head_m: Head at the start, per sample (m).
+        duration_hours: Duration, per sample (hours).
+
+    Returns:
+        Head written back (lowered by the drainage only) (m), drainage (m3), potential
+        seepage (m3) and the trajectory head, the head as if all potential seepage
+        reached the aquifer (m).
+    """
+    from geb.hydrology.groundwater import (
+        exchange_groundwater_with_rivers,
+        get_head_after_storage_change,
+    )
+
+    initial_head_m, duration_hours = np.broadcast_arrays(
+        np.asarray(initial_head_m, dtype=np.float64),
+        np.asarray(duration_hours, dtype=np.float64),
+    )
+    n: int = initial_head_m.size
+
+    def full(value: float) -> np.ndarray:
+        return np.full(n, value, dtype=np.float64)
+
+    head_m: np.ndarray = initial_head_m.copy()
+    drainage_m3: np.ndarray = np.zeros(n)
+    potential_seepage_m3: np.ndarray = np.zeros(n, dtype=np.float32)
+    exchange_groundwater_with_rivers(
+        head_m=head_m,
+        drain_elevation_m=full(case["drain_level_m"]),
+        drain_conductance_m2_per_hour=case["drain_conductance_m2_per_hour"]
+        * duration_hours,
+        river_stage_m=full(case["river_stage_m"]).astype(np.float32),
+        seepage_conductance_m2_per_hour=case["seepage_conductance_m2_per_hour"]
+        * duration_hours,
+        maximum_seepage_m3_per_hour=case["maximum_seepage_m3_per_hour"]
+        * duration_hours,
+        aquifer_top_m=full(case["aquifer_top_m"]),
+        storage_coefficient_m2=full(case["storage_coefficient_m2"]),
+        confined_storage_coefficient_m2=full(case["confined_storage_coefficient_m2"]),
+        drainage_m3=drainage_m3,
+        potential_seepage_m3=potential_seepage_m3,
+        remaining_storage_m3=full(1e18),
+    )
+    trajectory_head_m: np.ndarray = np.array(
+        [
+            get_head_after_storage_change(
+                start_m,
+                float(seeped) - drained,
+                case["aquifer_top_m"],
+                case["storage_coefficient_m2"],
+                case["confined_storage_coefficient_m2"],
+            )
+            for start_m, seeped, drained in zip(
+                initial_head_m, potential_seepage_m3, drainage_m3
+            )
+        ]
+    )
+    return (
+        head_m,
+        drainage_m3,
+        potential_seepage_m3.astype(np.float64),
+        trajectory_head_m,
+    )
+
+
+def _exchange_rates_m3_per_hour(
+    case: ExchangeCase, head_m: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Drainage and seepage rate at a head, from the equations in the docstring.
+
+    Args:
+        case: Parameters of the cell.
+        head_m: Head (m).
+
+    Returns:
+        Drainage rate and seepage rate (m3/hour).
+    """
+    drainage_rate: np.ndarray = case["drain_conductance_m2_per_hour"] * np.maximum(
+        head_m - case["drain_level_m"], 0.0
+    )
+    seepage_rate: np.ndarray = np.minimum(
+        case["seepage_conductance_m2_per_hour"]
+        * np.maximum(case["river_stage_m"] - head_m, 0.0),
+        case["maximum_seepage_m3_per_hour"],
+    )
+    return drainage_rate, seepage_rate
+
+
+def _exchange_explicit(
+    case: ExchangeCase, initial_head_m: float, hours: float, steps: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Integrates the exchange in small explicit steps, as a reference.
+
+    Args:
+        case: Parameters of the cell.
+        initial_head_m: Head at the start (m).
+        hours: Duration (hours).
+        steps: Number of steps.
+
+    Returns:
+        Time (hours), head (m), cumulative drainage (m3) and cumulative seepage (m3),
+        each at the start and at the end of every step.
+    """
+    step_hours: float = hours / steps
+    head_m: np.ndarray = np.empty(steps + 1)
+    drained_m3: np.ndarray = np.zeros(steps + 1)
+    seeped_m3: np.ndarray = np.zeros(steps + 1)
+    head_m[0] = initial_head_m
+    for step in range(steps):
+        drainage_rate, seepage_rate = _exchange_rates_m3_per_hour(
+            case, np.array(head_m[step])
+        )
+        storage_m2: float = (
+            case["confined_storage_coefficient_m2"]
+            if head_m[step] > case["aquifer_top_m"]
+            else case["storage_coefficient_m2"]
+        )
+        head_m[step + 1] = (
+            head_m[step] + (seepage_rate - drainage_rate) * step_hours / storage_m2
+        )
+        drained_m3[step + 1] = drained_m3[step] + drainage_rate * step_hours
+        seeped_m3[step + 1] = seeped_m3[step] + seepage_rate * step_hours
+    return np.linspace(0.0, hours, steps + 1), head_m, drained_m3, seeped_m3
+
+
+def _draw_exchange_levels(ax: plt.Axes, case: ExchangeCase) -> None:
+    """Draws the levels at which a flow or the storage changes as horizontal lines.
+
+    Args:
+        ax: Axes with the head on the vertical axis.
+        case: Parameters of the cell.
+    """
+    disconnected_head_m: float = (
+        case["river_stage_m"]
+        - case["maximum_seepage_m3_per_hour"] / case["seepage_conductance_m2_per_hour"]
+    )
+    levels: list[tuple[float, str, str]] = [
+        (case["river_stage_m"], "river level", "tab:blue"),
+        (case["aquifer_top_m"], "aquifer top", "saddlebrown"),
+        (disconnected_head_m, "disconnected head", "tab:purple"),
+    ]
+    if case["drain_level_m"] not in (case["river_stage_m"], case["aquifer_top_m"]):
+        levels.append((case["drain_level_m"], "drain level", "tab:orange"))
+    for level_m, label, color in levels:
+        if case["drain_level_m"] == level_m:
+            label += " = drain level"
+        ax.axhline(level_m, color=color, linestyle=":", linewidth=1.2, label=label)
+
+
+def test_plot_exchange_flows_against_head() -> None:
+    """Plots the drainage and seepage rate of the kernel against the head, for both cases.
+
+    Between the levels both flows are linear in the head, which is what lets the kernel
+    solve the hour exactly piece by piece. The rates come from the kernel itself (a very
+    short duration) and must match the equations of its docstring.
+    """
+    fig, axes = plt.subplots(1, 2, figsize=(12, 6), sharex=False)
+    cases: list[tuple[str, ExchangeCase, np.ndarray]] = [
+        (
+            "Normal: river below the aquifer top",
+            NORMAL_EXCHANGE_CASE,
+            np.linspace(3.0, 12.0, 901),
+        ),
+        (
+            "Embanked: river above the aquifer top",
+            EMBANKED_EXCHANGE_CASE,
+            np.linspace(5.0, 13.0, 801),
+        ),
+    ]
+    short_duration_hours: float = 1e-6
+    for ax, (title, case, head_m) in zip(axes, cases):
+        _, drainage_m3, seepage_m3, _ = _exchange_for_duration(
+            case, head_m, np.array(short_duration_hours)
+        )
+        drainage_rate: np.ndarray = drainage_m3 / short_duration_hours
+        seepage_rate: np.ndarray = seepage_m3 / short_duration_hours
+        expected_drainage, expected_seepage = _exchange_rates_m3_per_hour(case, head_m)
+        np.testing.assert_allclose(
+            drainage_rate, expected_drainage, rtol=1e-4, atol=1.0
+        )
+        np.testing.assert_allclose(seepage_rate, expected_seepage, rtol=1e-4, atol=1.0)
+
+        net_inflow: np.ndarray = expected_seepage - expected_drainage
+        ax.plot(
+            expected_seepage / 1000.0,
+            head_m,
+            color="tab:blue",
+            label="seepage (river to aquifer)",
+        )
+        ax.plot(
+            expected_drainage / 1000.0,
+            head_m,
+            color="tab:orange",
+            label="drainage (aquifer to river and land)",
+        )
+        ax.plot(
+            net_inflow / 1000.0,
+            head_m,
+            color="black",
+            linewidth=2,
+            label="net inflow = seepage - drainage",
+        )
+        # equilibrium: net inflow zero, the head moves towards it from both sides; the
+        # net inflow falls with the head, so its negative rises as np.interp needs
+        equilibrium_head_m: float = float(np.interp(0.0, -net_inflow, head_m))
+        ax.plot(0.0, equilibrium_head_m, "o", color="red", label="equilibrium head")
+        ax.axvline(0.0, color="grey", linewidth=0.8)
+        _draw_exchange_levels(ax, case)
+        ax.set_title(title)
+        ax.set_xlabel("Flow rate (1000 m3/hour)")
+        ax.set_ylabel("Head (m)")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8, loc="lower right")
+    fig.suptitle(
+        "Groundwater-river exchange: flows are piecewise linear in the head\n"
+        "(above the aquifer top the full aquifer stores 10x less water per metre)"
+    )
+    plt.tight_layout()
+    plot_path: Path = output_folder_groundwater / "exchange_flows_against_head.png"
+    plt.savefig(plot_path)
+    plt.close(fig)
+    assert plot_path.exists()
+
+
+def test_plot_exchange_head_within_one_hour() -> None:
+    """Plots the head and the flows within one hour against small explicit steps.
+
+    Three cases: a full aquifer that drains (the head drops fast through the small
+    confined storage, then slowly once below the top); a disconnected losing river (the
+    head rises at a constant rate until the disconnected head, then exponentially); and
+    an embanked river (the head rises to the aquifer top, then settles between the top
+    and the river, where seepage flows through to the drains). The trajectory head is
+    what the kernel follows; the head it writes back is lowered by the drainage only.
+    """
+    scenarios: list[tuple[str, ExchangeCase, float]] = [
+        ("Full aquifer drains", NORMAL_EXCHANGE_CASE, 10.3),
+        ("Disconnected losing river", NORMAL_EXCHANGE_CASE, 4.5),
+        ("Embanked river", EMBANKED_EXCHANGE_CASE, 9.5),
+    ]
+    fig, axes = plt.subplots(2, 3, figsize=(16, 9), sharex=True)
+    times_hours: np.ndarray = np.linspace(0.0, 1.0, 41)
+    for column, (title, case, initial_head_m) in enumerate(scenarios):
+        written_back_head_m, drainage_m3, seepage_m3, trajectory_head_m = (
+            _exchange_for_duration(case, np.array(initial_head_m), times_hours)
+        )
+        explicit_time, explicit_head, explicit_drained, explicit_seeped = (
+            _exchange_explicit(case, initial_head_m, hours=1.0, steps=20_000)
+        )
+        # the exact solution matches small explicit steps at every sampled time
+        sample: np.ndarray = np.searchsorted(explicit_time, times_hours)
+        np.testing.assert_allclose(trajectory_head_m, explicit_head[sample], atol=2e-3)
+        np.testing.assert_allclose(
+            drainage_m3, explicit_drained[sample], rtol=2e-3, atol=50.0
+        )
+        np.testing.assert_allclose(
+            seepage_m3, explicit_seeped[sample], rtol=2e-3, atol=50.0
+        )
+
+        ax_head: plt.Axes = axes[0, column]
+        ax_head.plot(
+            explicit_time,
+            explicit_head,
+            color="grey",
+            linewidth=4,
+            alpha=0.5,
+            label="small explicit steps",
+        )
+        ax_head.plot(
+            times_hours,
+            trajectory_head_m,
+            "o",
+            color="black",
+            markersize=3,
+            label="trajectory head (exact, kernel)",
+        )
+        ax_head.plot(
+            times_hours,
+            written_back_head_m,
+            "--",
+            color="tab:red",
+            label="head written back (drainage only)",
+        )
+        _draw_exchange_levels(ax_head, case)
+        ax_head.set_title(f"{title} (start {initial_head_m} m)")
+        ax_head.set_ylabel("Head (m)")
+        ax_head.grid(True, alpha=0.3)
+        ax_head.legend(fontsize=7)
+
+        ax_flow: plt.Axes = axes[1, column]
+        ax_flow.plot(
+            explicit_time, explicit_seeped, color="tab:blue", linewidth=4, alpha=0.3
+        )
+        ax_flow.plot(
+            explicit_time, explicit_drained, color="tab:orange", linewidth=4, alpha=0.3
+        )
+        ax_flow.plot(
+            times_hours,
+            seepage_m3,
+            "o",
+            color="tab:blue",
+            markersize=3,
+            label="potential seepage (kernel)",
+        )
+        ax_flow.plot(
+            times_hours,
+            drainage_m3,
+            "o",
+            color="tab:orange",
+            markersize=3,
+            label="drainage (kernel)",
+        )
+        ax_flow.set_xlabel("Time within the hour (hours)")
+        ax_flow.set_ylabel("Cumulative volume (m3)")
+        ax_flow.grid(True, alpha=0.3)
+        ax_flow.legend(fontsize=7)
+    fig.suptitle(
+        "Groundwater-river exchange within one hour: exact piecewise solution "
+        "(dots) against small explicit steps (wide lines)"
+    )
+    plt.tight_layout()
+    plot_path: Path = output_folder_groundwater / "exchange_head_within_one_hour.png"
+    plt.savefig(plot_path)
+    plt.close(fig)
+    assert plot_path.exists()
+
+
+def test_plot_exchange_with_a_river_that_runs_dry() -> None:
+    """Plots a day of hourly exchange in which the river runs dry at noon.
+
+    Every hour the kernel gives the potential seepage, the routing decides how much the
+    river actually supplies, and add_river_seepage_to_aquifer adds that to the head.
+    While the river supplies all of it, the hourly steps follow the continuous solution
+    exactly; once it is dry, the head stops rising.
+    """
+    from geb.hydrology.groundwater import (
+        add_river_seepage_to_aquifer,
+        exchange_groundwater_with_rivers,
+    )
+
+    case: ExchangeCase = {
+        "drain_level_m": 8.0,
+        "drain_conductance_m2_per_hour": 1e5,
+        "river_stage_m": 8.0,
+        "seepage_conductance_m2_per_hour": 2e4,
+        "maximum_seepage_m3_per_hour": 1e9,
+        "aquifer_top_m": 10.0,
+        "storage_coefficient_m2": 2e5,
+        "confined_storage_coefficient_m2": 2e4,
+    }
+    initial_head_m: float = 6.0
+    hours: int = 24
+    hour_river_runs_dry: int = 12
+
+    def array(value: float) -> np.ndarray:
+        return np.array([value], dtype=np.float64)
+
+    head_m: np.ndarray = array(initial_head_m)
+    remaining_m3: np.ndarray = array(1e18)
+    drainage_m3: np.ndarray = np.zeros(1)
+    potential_seepage_m3: np.ndarray = np.zeros(1, dtype=np.float32)
+    head_per_hour_m: list[float] = [initial_head_m]
+    potential_per_hour_m3: list[float] = []
+    actual_per_hour_m3: list[float] = []
+    for hour in range(hours):
+        exchange_groundwater_with_rivers(
+            head_m=head_m,
+            drain_elevation_m=array(case["drain_level_m"]),
+            drain_conductance_m2_per_hour=array(case["drain_conductance_m2_per_hour"]),
+            river_stage_m=array(case["river_stage_m"]).astype(np.float32),
+            seepage_conductance_m2_per_hour=array(
+                case["seepage_conductance_m2_per_hour"]
+            ),
+            maximum_seepage_m3_per_hour=array(case["maximum_seepage_m3_per_hour"]),
+            aquifer_top_m=array(case["aquifer_top_m"]),
+            storage_coefficient_m2=array(case["storage_coefficient_m2"]),
+            confined_storage_coefficient_m2=array(
+                case["confined_storage_coefficient_m2"]
+            ),
+            drainage_m3=drainage_m3,
+            potential_seepage_m3=potential_seepage_m3,
+            remaining_storage_m3=remaining_m3,
+        )
+        # the head is below the river: nothing drains, and the head is not yet raised
+        assert drainage_m3[0] == 0.0
+        assert head_m[0] == head_per_hour_m[-1]
+        # the routing: the river supplies all potential seepage until it runs dry
+        actual_seepage_m3: np.ndarray = (
+            potential_seepage_m3.copy()
+            if hour < hour_river_runs_dry
+            else np.zeros(1, dtype=np.float32)
+        )
+        add_river_seepage_to_aquifer(
+            head_m,
+            actual_seepage_m3,
+            array(case["aquifer_top_m"]),
+            array(case["storage_coefficient_m2"]),
+            array(case["confined_storage_coefficient_m2"]),
+            remaining_m3,
+        )
+        head_per_hour_m.append(float(head_m[0]))
+        potential_per_hour_m3.append(float(potential_seepage_m3[0]))
+        actual_per_hour_m3.append(float(actual_seepage_m3[0]))
+
+    # continuous solution while the river supplies all seepage
+    timescale_hours: float = (
+        case["storage_coefficient_m2"] / case["seepage_conductance_m2_per_hour"]
+    )
+    continuous_time_hours: np.ndarray = np.linspace(0.0, hours, 241)
+    continuous_head_m: np.ndarray = case["river_stage_m"] - (
+        case["river_stage_m"] - initial_head_m
+    ) * np.exp(-continuous_time_hours / timescale_hours)
+    hourly_time: np.ndarray = np.arange(hours + 1)
+    np.testing.assert_allclose(
+        head_per_hour_m[: hour_river_runs_dry + 1],
+        continuous_head_m[::10][: hour_river_runs_dry + 1],
+        rtol=1e-5,
+    )
+    # once the river is dry the head stays where it was
+    np.testing.assert_array_equal(
+        head_per_hour_m[hour_river_runs_dry:],
+        head_per_hour_m[hour_river_runs_dry],
+    )
+
+    fig, (ax_head, ax_seepage) = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
+    ax_head.plot(
+        continuous_time_hours,
+        continuous_head_m,
+        color="grey",
+        linewidth=4,
+        alpha=0.5,
+        label="continuous solution if the river never runs dry",
+    )
+    ax_head.plot(
+        hourly_time,
+        head_per_hour_m,
+        "o-",
+        color="black",
+        markersize=4,
+        label="head after each hour (kernel + actual seepage)",
+    )
+    ax_head.axhline(
+        case["river_stage_m"],
+        color="tab:blue",
+        linestyle=":",
+        label="river level = drain level",
+    )
+    ax_head.axvline(hour_river_runs_dry, color="tab:red", linewidth=0.8)
+    ax_head.set_ylabel("Head (m)")
+    ax_head.grid(True, alpha=0.3)
+    ax_head.legend(fontsize=8)
+
+    bar_hours: np.ndarray = np.arange(hours) + 0.5
+    ax_seepage.bar(
+        bar_hours,
+        potential_per_hour_m3,
+        width=0.8,
+        color="tab:blue",
+        alpha=0.3,
+        label="potential seepage (kernel)",
+    )
+    ax_seepage.bar(
+        bar_hours,
+        actual_per_hour_m3,
+        width=0.4,
+        color="tab:blue",
+        label="actual seepage (what the river supplies)",
+    )
+    ax_seepage.axvline(
+        hour_river_runs_dry, color="tab:red", linewidth=0.8, label="river runs dry"
+    )
+    ax_seepage.set_xlabel("Time (hours)")
+    ax_seepage.set_ylabel("Seepage per hour (m3)")
+    ax_seepage.grid(True, alpha=0.3)
+    ax_seepage.legend(fontsize=8)
+    fig.suptitle(
+        "Hourly coupling with routing: the kernel gives the potential seepage,\n"
+        "only the seepage the river supplies raises the head"
+    )
+    plt.tight_layout()
+    plot_path: Path = output_folder_groundwater / "exchange_river_runs_dry.png"
+    plt.savefig(plot_path)
+    plt.close(fig)
+    assert plot_path.exists()
+
+
+def test_specific_storage_gives_the_confined_storage_coefficient() -> None:
+    """Specific storage summed over the layers of a column is the storage coefficient.
+
+    Every layer of a cell has the same specific storage, so a two-layer column stores
+    as much per metre of head rise as a one-layer column.
+    """
+    from geb.hydrology.groundwater import (
+        CONFINED_STORAGE_COEFFICIENT,
+        get_specific_storage_per_m,
+    )
+
+    layer_boundary_elevation_m: np.ndarray = np.array(
+        [[100.0, 5.0], [50.0, 4.0], [-950.0, -6.0]], dtype=np.float32
+    )
+    specific_storage_per_m: np.ndarray = get_specific_storage_per_m(
+        layer_boundary_elevation_m
+    )
+    assert specific_storage_per_m.shape == (2, 2)
+    np.testing.assert_allclose(
+        (
+            specific_storage_per_m
+            * (layer_boundary_elevation_m[:-1] - layer_boundary_elevation_m[1:])
+        ).sum(axis=0),
+        CONFINED_STORAGE_COEFFICIENT,
+        rtol=1e-6,
+    )
+    np.testing.assert_array_equal(specific_storage_per_m[0], specific_storage_per_m[1])
+    with pytest.raises(ValueError, match="positive thickness"):
+        get_specific_storage_per_m(np.array([[1.0], [1.0]], dtype=np.float32))
+
+
+def test_modflow_full_cell_stores_water_in_confined_storage() -> None:
+    """Water in cells that fill to above their top is stored as GEB's storage function says."""
+    parameters: ModFlowParams = deepcopy(default_params)
+    layer_boundary_elevation_m: np.ndarray = parameters["layer_boundary_elevation"]
+    thickness_m: np.ndarray = (
+        layer_boundary_elevation_m[:-1] - layer_boundary_elevation_m[1:]
+    )
+    storage_coefficient: float = 0.001
+    parameters["specific_storage"] = (storage_coefficient / thickness_m).astype(
+        np.float32
+    )
+    # heads 0.5 m below the top of the hill-shaped aquifer: the water flows to the
+    # foot of the hill and fills the cells there to above their top
+    parameters["heads"] = parameters["heads"] + 1.5
+    parameters["boundary_heads"] = parameters["boundary_heads"] + 1.5
+    sim: ModFlowSimulation = ModFlowSimulation(**parameters)
+    storage_before_m3: float = sim.groundwater_content_m3.sum()
+
+    recharge_m: np.ndarray = np.full((YSIZE, XSIZE), 1e-4)
+    recharge_m[9, 11] = 0.0  # no recharge in the constant-head boundary cell
+    sim.set_recharge_m3(compress(recharge_m * cell_area, sim.basin_mask))
+    sim.step()
+
+    assert (sim.heads[0] > layer_boundary_elevation_m[0] + 0.1).any()
+    # specific yield up to the top and confined storage above it hold what came in
+    assert math.isclose(
+        storage_before_m3 + np.nansum(sim.recharge_m3) + sim.boundary_flow_m3.sum(),
+        sim.groundwater_content_m3.sum(),
+        abs_tol=0.01,
+        rel_tol=0.0,
+    )
+    sim.finalize()
 
 
 def test_get_conductivity_depth_decay_factor() -> None:
@@ -1438,7 +2416,7 @@ def test_aquifer_bottom_at_least_50_m_below_the_stream() -> None:
     )
 
     # cell 0: GLOBGM bottom 30 m below the stream, lowered; cell 1: 200 m below, kept
-    layer_boundary_elevation_m = np.array(
+    layer_boundary_elevation_m: np.ndarray = np.array(
         [[100.0, 100.0], [60.0, -110.0]], dtype=np.float32
     )
     stream_level_m = np.array([90.0, 90.0], dtype=np.float32)
@@ -1463,7 +2441,7 @@ def test_aquifer_bottom_at_the_weathering_front_in_hard_rock() -> None:
     # cell 0: front 5 m below the stream (shallower than the 50 m floor);
     # cell 1: stream above the aquifer top, the front would lie above the top;
     # cell 2: not hard rock
-    layer_boundary_elevation_m = np.array(
+    layer_boundary_elevation_m: np.ndarray = np.array(
         [[100.0, 100.0, 100.0], [50.0, 50.0, 50.0]], dtype=np.float32
     )
     stream_level_m = np.array([90.0, 103.0, 90.0], dtype=np.float32)

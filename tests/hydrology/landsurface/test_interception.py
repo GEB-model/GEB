@@ -4,7 +4,10 @@ import math
 
 import numpy as np
 
-from geb.hydrology.landsurface.interception import interception
+from geb.hydrology.landsurface.interception import (
+    get_rain_canopy_cover_fraction,
+    interception,
+)
 
 
 def canopy_cover_fraction(leaf_area_index: float) -> float:
@@ -39,7 +42,9 @@ def test_interception_no_rainfall_evaporation_only() -> None:
         potential_interception_evaporation_m=potential_transpiration_m,
         potential_transpiration_m=potential_transpiration_m,
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(2.5),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(2.5))
+        ),
     )
 
     # No throughfall when no rainfall
@@ -80,7 +85,9 @@ def test_interception_rainfall_below_capacity() -> None:
         potential_interception_evaporation_m=potential_transpiration_m,
         potential_transpiration_m=potential_transpiration_m,
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(2.5),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(2.5))
+        ),
     )
 
     # Under dynamic interception (Eq. 2-6), a fraction of rainfall penetrates as throughfall
@@ -121,7 +128,9 @@ def test_interception_rainfall_exceeds_capacity() -> None:
         potential_interception_evaporation_m=potential_transpiration_m,
         potential_transpiration_m=potential_transpiration_m,
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(2.5),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(2.5))
+        ),
     )
 
     # Throughfall must account for unintercepted rainfall
@@ -170,7 +179,9 @@ def test_interception_zero_capacity() -> None:
         potential_interception_evaporation_m=potential_transpiration_m,
         potential_transpiration_m=potential_transpiration_m,
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(2.5),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(2.5))
+        ),
     )
 
     # All rainfall becomes throughfall
@@ -208,7 +219,9 @@ def test_interception_zero_potential_evaporation() -> None:
         potential_interception_evaporation_m=potential_transpiration_m,
         potential_transpiration_m=potential_transpiration_m,
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(2.5),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(2.5))
+        ),
     )
 
     # Dynamic throughfall
@@ -247,7 +260,9 @@ def test_interception_full_storage_no_rainfall() -> None:
         potential_interception_evaporation_m=potential_transpiration_m,
         potential_transpiration_m=potential_transpiration_m,
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(2.5),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(2.5))
+        ),
     )
 
     # No throughfall
@@ -289,7 +304,9 @@ def test_interception_evaporation_formula() -> None:
         potential_interception_evaporation_m=potential_transpiration_m,
         potential_transpiration_m=potential_transpiration_m,
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(2.5),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(2.5))
+        ),
     )
 
     # No throughfall
@@ -333,7 +350,9 @@ def test_interception_large_rainfall() -> None:
         potential_interception_evaporation_m=potential_transpiration_m,
         potential_transpiration_m=potential_transpiration_m,
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(2.5),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(2.5))
+        ),
     )
 
     # Throughfall should be large (majority of rain passes through)
@@ -376,7 +395,9 @@ def test_interception_evaporation_limited_by_storage() -> None:
         potential_interception_evaporation_m=potential_transpiration_m,
         potential_transpiration_m=potential_transpiration_m,
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(2.5),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(2.5))
+        ),
     )
 
     # No throughfall
@@ -420,7 +441,9 @@ def test_interception_storage_exceeds_capacity_initially() -> None:
         potential_interception_evaporation_m=potential_transpiration_m,
         potential_transpiration_m=potential_transpiration_m,
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(2.5),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(2.5))
+        ),
     )
 
     # Throughfall should account for excess storage plus rainfall
@@ -462,7 +485,9 @@ def test_interception_budget_distribution() -> None:
         potential_interception_evaporation_m=potential_evaporation_m,
         potential_transpiration_m=potential_transpiration_m,
         potential_direct_evaporation_m=potential_bare_soil_m,
-        leaf_area_index=np.float32(5.0),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(5.0))
+        ),
     )
 
     # Storage is full: the covered part (92 % at LAI 5) evaporates at the
@@ -498,7 +523,9 @@ def test_interception_budget_distribution_partial() -> None:
         potential_interception_evaporation_m=potential_evaporation_m,
         potential_transpiration_m=potential_transpiration_m,
         potential_direct_evaporation_m=potential_bare_soil_m,
-        leaf_area_index=np.float32(5.0),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(5.0))
+        ),
     )
 
     # evaporation = c * 0.007; transpiration is consumed first (0.005), the rest
@@ -538,7 +565,7 @@ def test_aston_interception_equation() -> None:
         potential_interception_evaporation_m=np.float32(0.0),
         potential_transpiration_m=np.float32(0.0),
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=lai,
+        canopy_cover_fraction=np.float32(get_rain_canopy_cover_fraction(lai)),
     )
 
     assert math.isclose(throughfall, expected_throughfall, rel_tol=1e-5)
@@ -559,7 +586,7 @@ def test_interception_capture_independent_of_time_step() -> None:
             potential_interception_evaporation_m=np.float32(0.0),
             potential_transpiration_m=np.float32(0.0),
             potential_direct_evaporation_m=np.float32(0.0),
-            leaf_area_index=lai,
+            canopy_cover_fraction=np.float32(get_rain_canopy_cover_fraction(lai)),
         )
         return new_storage
 
@@ -587,7 +614,9 @@ def test_interception_lai_density_effect() -> None:
         potential_interception_evaporation_m=np.float32(0.0),
         potential_transpiration_m=np.float32(0.0),
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(1.0),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(1.0))
+        ),
     )
 
     _, tf_high, _, _, _ = interception(
@@ -597,7 +626,9 @@ def test_interception_lai_density_effect() -> None:
         potential_interception_evaporation_m=np.float32(0.0),
         potential_transpiration_m=np.float32(0.0),
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(6.0),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(6.0))
+        ),
     )
 
     # Higher LAI intercepts more water, leaving less throughfall
@@ -621,7 +652,9 @@ def test_interception_evaporation_scales_with_canopy_cover() -> None:
             potential_interception_evaporation_m=potential_evaporation_m,
             potential_transpiration_m=np.float32(0.0),
             potential_direct_evaporation_m=np.float32(0.0),
-            leaf_area_index=np.float32(lai),
+            canopy_cover_fraction=np.float32(
+                get_rain_canopy_cover_fraction(np.float32(lai))
+            ),
         )
         assert math.isclose(
             evaporation,
@@ -641,6 +674,8 @@ def test_interception_no_evaporation_without_leaves() -> None:
         potential_interception_evaporation_m=np.float32(0.0002),
         potential_transpiration_m=np.float32(0.0),
         potential_direct_evaporation_m=np.float32(0.0),
-        leaf_area_index=np.float32(0.0),
+        canopy_cover_fraction=np.float32(
+            get_rain_canopy_cover_fraction(np.float32(0.0))
+        ),
     )
     assert evaporation == 0.0

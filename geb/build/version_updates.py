@@ -13,12 +13,15 @@ if TYPE_CHECKING:
     from geb.build import GEBModel as GEBModelBuild
 
 VERSION_UPDATES: dict[str, list[str]] = {
+    "1.0.2": [
+        "[update-method;setup_river_surface_profiles]",
+        "[update-method;setup_floodplains]",
+    ],
     "1.0.0rc1": [
         "[update-method;setup_hydrography]",
         "[update-method;setup_river_surface_profiles]",
         "[update-method;setup_elevation_zones]",
         "[update-method;setup_floodplains]",
-        "[update-method;setup_river_surface]",
         "[update-method;setup_bankfull_return_period]",
         "[update-method;setup_poorly_drained_soil]",
         "[update-method;setup_weathered_rock]",

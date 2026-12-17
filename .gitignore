@@ -6,6 +6,7 @@
 workspaces/
 geb/hydrology/groundwater/bin
 geb/bin
+geb/modflow/bin
 tests/output/
 tests/tmp/
 geb/examples/*

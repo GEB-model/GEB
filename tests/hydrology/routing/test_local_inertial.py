@@ -21,12 +21,12 @@ from geb.geb_types import ArrayFloat32
 from geb.hydrology.routing import (
     RoutingVariables,
     create_river_network,
-    inertial_kernel,
 )
 from geb.hydrology.routing.local_inertial import (
     LocalInertial,
     determine_optimal_inertial_threads,
 )
+from geb.hydrology.routing.topology import KinematicTopology
 from tests.testconfig import output_folder
 
 output_folder_local_inertial: Path = output_folder / "local_inertial"
@@ -890,17 +890,13 @@ def test_local_inertial_no_backflow_into_dry_cell() -> None:
         retention_activation_threshold_m3_s=np.zeros(2, dtype=np.float32),
     )
 
-    if inertial_kernel.ALLOW_REVERSE_FLOW:
-        assert Q_new[0] < 0.0, f"Expected backflow, but got Q_new[0] = {Q_new[0]}"
-        assert river_storage_out[0] > 0.0
-    else:
-        # Upstream cell must not receive backflow (negative Q and non-zero storage)
-        assert Q_new[0] == 0.0, (
-            f"Expected no backflow (negative discharge), but got Q_new[0] = {Q_new[0]}"
-        )
-        assert river_storage_out[0] == 0.0, (
-            f"Expected upstream cell to not receive water, but got {river_storage_out[0]}"
-        )
+    # Upstream cell must not receive backflow (negative Q and non-zero storage)
+    assert Q_new[0] == 0.0, (
+        f"Expected no backflow (negative discharge), but got Q_new[0] = {Q_new[0]}"
+    )
+    assert river_storage_out[0] == 0.0, (
+        f"Expected upstream cell to not receive water, but got {river_storage_out[0]}"
+    )
     # Mass balance: water is not created or lost
     assert np.isclose(
         float(np.sum(river_storage_out)) + float(outflow_at_pits), 30000.0, rtol=1e-4
@@ -1186,16 +1182,9 @@ def test_local_inertial_tributary_junction_multidirectional_scaling() -> None:
         retention_activation_threshold_m3_s=np.zeros(0, dtype=np.float32),
     )
 
-    if inertial_kernel.ALLOW_REVERSE_FLOW:
-        # The junction water surface is above both tributary beds, so both receive
-        # water, scaled so the junction is not overdrawn
-        assert river_storage_out[0] > 0.0
-        assert river_storage_out[1] > 0.0
-        assert river_storage_out[2] > 0.0
-    else:
-        # Without reverse flow, no water is transferred from the junction to the tributaries
-        assert river_storage_out[0] == 0.0
-        assert river_storage_out[1] == 0.0
+    # Without reverse flow, no water is transferred from the junction to the tributaries
+    assert river_storage_out[0] == 0.0
+    assert river_storage_out[1] == 0.0
     # Mass balance holds exactly
     total_after = float(np.sum(river_storage_out)) + float(outflow_at_pits)
     assert np.isclose(200000.0, total_after, rtol=1e-4)
@@ -2917,171 +2906,6 @@ def test_local_inertial_waterbody_parameters_required(
         )
 
 
-def test_inertial_substeps_parallel_and_serial_equivalence() -> None:
-    """Test numerical equivalence and dynamic dispatch of serial and parallel local inertial kernels.
-
-    Verifies that the serial and parallel compiled variants of the 1D Saint-Venant momentum/continuity
-    substepping kernel produce numerically identical results, and that dispatching works across the
-    threshold boundary.
-    """
-    from geb.hydrology.routing.inertial_kernel import (
-        INERTIAL_PARALLEL_THRESHOLD,
-        SubstepBuffers,
-        _run_inertial_substeps,
-        _run_inertial_substeps_parallel,
-        _run_inertial_substeps_serial,
-    )
-    from geb.hydrology.routing.topology import (
-        RetentionCoupling,
-        WaterbodyCoupling,
-    )
-
-    assert INERTIAL_PARALLEL_THRESHOLD == 1250
-
-    n_reaches: int = 25
-    ldd_grid: npt.NDArray[np.uint8] = np.full((n_reaches, 1), 2, dtype=np.uint8)
-    ldd_grid[-1, 0] = 5
-    active_mask: npt.NDArray[np.bool_] = np.ones((n_reaches, 1), dtype=bool)
-    network: pyflwdir.FlwdirRaster = create_river_network(
-        ldd_grid, active_mask, transform=Affine.identity()
-    )
-
-    router: LocalInertial = _make_local_inertial(
-        dt=15,
-        river_network=network,
-        river_length=np.full(n_reaches, 100.0, dtype=np.float32),
-        waterbody_ids=np.full(n_reaches, -1, dtype=np.int32),
-        is_waterbody_outflow=np.zeros(n_reaches, dtype=bool),
-        retention_max_storage_m3=np.zeros(n_reaches, dtype=np.float32),
-        retention_node_id=np.full(n_reaches, -1, dtype=np.int32),
-        controlled_retention=np.zeros(n_reaches, dtype=bool),
-        retention_basin_release_threshold_factor=0.2,
-        bankfull_river_elevation_m=np.linspace(
-            100.0, 10.0, n_reaches, dtype=np.float32
-        ),
-        manning_n=np.full(n_reaches, 0.03, dtype=np.float32),
-        river_width=np.full(n_reaches, 20.0, dtype=np.float32),
-        bankfull_depth_m=np.full(n_reaches, 2.0, dtype=np.float32),
-        floodplain_width_m=np.full(n_reaches, 100.0, dtype=np.float32),
-    )
-
-    def build_test_state() -> list[Any]:
-        substep_q = np.full(n_reaches, 10.0, dtype=np.float32)
-        prev_q = np.full(n_reaches, 10.0, dtype=np.float32)
-        storage = np.full(n_reaches, 5000.0, dtype=np.float64)
-        sideflow = np.full(n_reaches, 50.0, dtype=np.float32)
-        evap = np.full(n_reaches, 1.0, dtype=np.float32)
-        trans_loss = np.full(n_reaches, 0.5, dtype=np.float32)
-        over_abs = np.zeros(n_reaches, dtype=np.float32)
-        actual_evap = np.zeros(n_reaches, dtype=np.float32)
-        actual_trans = np.zeros(n_reaches, dtype=np.float32)
-        updated_q = np.zeros(n_reaches, dtype=np.float32)
-        kin_inflow = np.zeros(n_reaches, dtype=np.float32)
-
-        wb_coupling = WaterbodyCoupling(
-            storage_m3=np.zeros(0, dtype=np.float64),
-            prescribed_outflow_m3=np.zeros(0, dtype=np.float32),
-            inflow_m3=np.zeros(0, dtype=np.float32),
-            outflow_m3=np.zeros(0, dtype=np.float32),
-            lake_area=np.zeros(0, dtype=np.float32),
-            lake_factor=np.zeros(0, dtype=np.float32),
-            outflow_height=np.zeros(0, dtype=np.float32),
-            outflow_bed_elev=np.zeros(0, dtype=np.float32),
-            inertial_wb_ds_k=router._wb_links.inertial_wb_ds_k,
-            inertial_wb_ds_id=router._wb_links.inertial_wb_ds_id,
-            lake_outflow_target_k=router._wb_links.lake_outflow_target_k,
-            lake_outflow_wb_id=router._wb_links.lake_outflow_wb_id,
-            wb_to_wb_src_wb=router._wb_links.wb_to_wb_src_wb,
-            wb_to_wb_tgt_wb=router._wb_links.wb_to_wb_tgt_wb,
-            wb_terminal_wb_ids=router._wb_links.wb_terminal_wb_ids,
-        )
-
-        ret_coupling = RetentionCoupling(
-            storage_m3=np.zeros(0, dtype=np.float32),
-            inflow_m3=np.zeros(0, dtype=np.float32),
-            outflow_m3=np.zeros(0, dtype=np.float32),
-            max_storage_m3=np.zeros(0, dtype=np.float32),
-            inertial_retention_k=np.zeros(0, dtype=np.int32),
-            inertial_retention_id=np.zeros(0, dtype=np.int32),
-            controlled_retention=np.zeros(0, dtype=bool),
-            activation_threshold_m3_s=np.zeros(0, dtype=np.float32),
-            release_threshold_factor=np.float32(
-                router.retention_basin_release_threshold_factor
-            ),
-        )
-
-        substep_buffers = SubstepBuffers(
-            stage_buf=np.linspace(101.0, 11.0, n_reaches, dtype=np.float32),
-            min_dt_buf=np.zeros(n_reaches, dtype=np.float32),
-            rev_demand_buf=np.zeros(n_reaches, dtype=np.float32),
-            wb_release_volume_substep=np.zeros(n_reaches, dtype=np.float32),
-            total_flow_rate_buf=np.zeros(n_reaches, dtype=np.float32),
-            discharge_vol_sum_inertial=np.zeros(n_reaches, dtype=np.float32),
-            retention_inflow_limit_sub_buf=np.zeros(0, dtype=np.float64),
-            retention_max_outflow_limit_sub_buf=np.zeros(0, dtype=np.float64),
-            wb_outflow_avail_buf=np.zeros(0, dtype=np.float64),
-            wb_extra_lateral_accum_m3=np.zeros(n_reaches, dtype=np.float64),
-            terminal_wb_outflow_accum_m3=np.zeros(1, dtype=np.float32),
-        )
-
-        return [
-            3,
-            np.float32(router.dt),
-            n_reaches,
-            substep_q,
-            prev_q,
-            storage,
-            sideflow,
-            evap,
-            trans_loss,
-            over_abs,
-            actual_evap,
-            actual_trans,
-            updated_q,
-            kin_inflow,
-            router._geometry,
-            router._topology,
-            wb_coupling,
-            ret_coupling,
-            substep_buffers,
-        ]
-
-    state_serial: list[Any] = build_test_state()
-    state_parallel: list[Any] = build_test_state()
-    state_dispatched: list[Any] = build_test_state()
-
-    substeps_serial: int = _run_inertial_substeps_serial(*state_serial)
-    substeps_parallel: int = _run_inertial_substeps_parallel(*state_parallel)
-    substeps_dispatched: int = _run_inertial_substeps(*state_dispatched)
-
-    assert substeps_serial == substeps_parallel == substeps_dispatched
-
-    # Substep discharge buffer (index 3)
-    np.testing.assert_allclose(state_serial[3], state_parallel[3], rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(
-        state_serial[3], state_dispatched[3], rtol=1e-5, atol=1e-5
-    )
-    # Storage volume (index 5)
-    np.testing.assert_allclose(state_serial[5], state_parallel[5], rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(
-        state_serial[5], state_dispatched[5], rtol=1e-5, atol=1e-5
-    )
-    # Time-averaged discharge output (index 12)
-    np.testing.assert_allclose(
-        state_serial[12], state_parallel[12], rtol=1e-5, atol=1e-5
-    )
-    np.testing.assert_allclose(
-        state_serial[12], state_dispatched[12], rtol=1e-5, atol=1e-5
-    )
-    # Stage buffer (inside SubstepBuffers at index 18)
-    np.testing.assert_allclose(
-        state_serial[18].stage_buf, state_parallel[18].stage_buf, rtol=1e-5, atol=1e-5
-    )
-    np.testing.assert_allclose(
-        state_serial[18].stage_buf, state_dispatched[18].stage_buf, rtol=1e-5, atol=1e-5
-    )
-
-
 def test_local_inertial_oscillation_suppression() -> None:
     """Verify numerical stability and oscillation suppression in demanding regimes.
 
@@ -3945,8 +3769,8 @@ def test_local_inertial_confluence_monster_dam_break_backwater() -> None:
         if discharge[0] < -1.0:
             observed_reverse_flow = True
 
-    # The dam-break surge pushes water back into the tributary only with reverse flow
-    assert observed_reverse_flow == inertial_kernel.ALLOW_REVERSE_FLOW
+    # Without reverse flow, the dam-break surge does not push water back into the tributary
+    assert not observed_reverse_flow
 
     # Verify overall mass conservation
     final_storage: float = float(np.sum(storage))
@@ -5041,7 +4865,16 @@ def test_determine_optimal_inertial_threads_auto() -> None:
     assert threads_1k == 1
 
     threads_large: int = determine_optimal_inertial_threads(n_inertial=35000)
-    assert 1 <= threads_large <= 16
+    assert 1 <= threads_large <= 35
+
+
+def test_determine_optimal_inertial_threads_no_fixed_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Large networks use all allocated cores; the grain size is the only limit."""
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "32")
+    assert determine_optimal_inertial_threads(n_inertial=42674) == 32
+    assert determine_optimal_inertial_threads(n_inertial=20000) == 20
 
 
 def test_determine_optimal_inertial_threads_user_cap(
@@ -5132,15 +4965,40 @@ def test_local_inertial_parallel_cfl_compilation(
 
     Regression test for Numba parfor parameter validation failure where container attributes
     accessed directly inside prange loops caused 'ValueError: Cannot validate parameter %s,
-    there is no type information available'.
+    there is no type information available'. The parallel threshold is lowered and two
+    threads are forced, so that the thread team really runs with more than one thread.
 
     Args:
-        monkeypatch: Pytest fixture to temporarily lower the parallel execution threshold.
+        monkeypatch: Pytest fixture to temporarily lower the parallel execution threshold
+            and to record calls of the parallel kernel.
     """
-    import geb.hydrology.routing.inertial_kernel as ik
+    import geb.hydrology.routing.local_inertial as li
 
-    # Force parallel inertial execution branch
-    monkeypatch.setattr(ik, "INERTIAL_PARALLEL_THRESHOLD", 2)
+    team_threads: int = 2
+    if numba.config.NUMBA_NUM_THREADS < team_threads:  # ty: ignore[missing-attribute]
+        pytest.skip(f"numba has fewer than {team_threads} threads available")
+
+    # LocalInertial imports the threshold by name, so it is patched in its own module
+    monkeypatch.setattr(li, "INERTIAL_PARALLEL_THRESHOLD", 2)
+    parallel_kernel_calls: list[int] = []
+    parallel_kernel: Any = li._compute_inertial_substeps_cfl_parallel
+
+    def recording_parallel_kernel(*args: Any, **kwargs: Any) -> Any:
+        """Records the numba thread count, then runs the parallel kernel.
+
+        Args:
+            *args: Positional arguments of the parallel kernel.
+            **kwargs: Keyword arguments of the parallel kernel.
+
+        Returns:
+            The result of the parallel kernel.
+        """
+        parallel_kernel_calls.append(numba.get_num_threads())
+        return parallel_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(
+        li, "_compute_inertial_substeps_cfl_parallel", recording_parallel_kernel
+    )
 
     n_cells: int = 3
     flw_raster: pyflwdir.FlwdirRaster = pyflwdir.from_array(
@@ -5152,9 +5010,13 @@ def test_local_inertial_parallel_cfl_compilation(
         river_network=flw_raster,
         river_length=np.full(n_cells, 100.0, dtype=np.float32),
         river_width=np.full(n_cells, 10.0, dtype=np.float32),
+        max_threads=team_threads,
     )
 
-    assert router.n_inertial >= ik.INERTIAL_PARALLEL_THRESHOLD
+    assert router.n_inertial >= li.INERTIAL_PARALLEL_THRESHOLD
+    assert router._n_threads == team_threads
+    # the team schedule has one share per thread
+    assert router._team_ranges.momentum.shape[1] - 1 == team_threads
 
     result: tuple = router.step(
         Q_prev_m3_s=np.zeros(n_cells, dtype=np.float32),
@@ -5172,6 +5034,7 @@ def test_local_inertial_parallel_cfl_compilation(
     storage_out: np.ndarray = result[1]
     assert np.all(np.isfinite(q_out))
     assert np.all(np.isfinite(storage_out))
+    assert parallel_kernel_calls == [team_threads]
 
 
 def test_lake_releases_into_kinematic_reach() -> None:
@@ -5471,6 +5334,162 @@ def test_kinematic_inflow_to_inertial_is_time_centred() -> None:
     np.testing.assert_allclose(
         total_final, storage_init.sum() + sideflow.sum(), rtol=1e-5
     )
+
+
+def _router_with_kinematic_trees() -> tuple[LocalInertial, int]:
+    """Router of a main river with trees of kinematic streams on both sides.
+
+    A 6 x 7 grid. The main river (column 3, local inertial) flows south to a pit. On
+    both sides, in every pair of rows a tree of five kinematic reaches with a confluence
+    drains into the river in the even row and a single kinematic reach in the odd row.
+
+    Returns:
+        The router and the number of cells.
+    """
+    n_rows: int
+    n_cols: int
+    n_rows, n_cols = 6, 7
+    ldd: np.ndarray = np.empty((n_rows, n_cols), dtype=np.uint8)
+    ldd[:, 3] = 2  # main river: south
+    ldd[-1, 3] = 5
+    ldd[:, [0, 2]] = 6  # east
+    ldd[:, [4, 6]] = 4  # west
+    ldd[0::2, 1] = 6
+    ldd[1::2, 1] = 9  # north-east, into the stream of the row above
+    ldd[0::2, 5] = 4
+    ldd[1::2, 5] = 7  # north-west
+    mask: np.ndarray = np.ones((n_rows, n_cols), dtype=bool)
+    network: pyflwdir.FlwdirRaster = create_river_network(
+        ldd, mask, transform=Affine.identity()
+    )
+    n_cells: int = n_rows * n_cols
+    rows: np.ndarray
+    cols: np.ndarray
+    rows, cols = np.divmod(np.arange(n_cells), n_cols)
+    is_river: np.ndarray = cols == 3
+    river_ids: np.ndarray = np.where(is_river, rows, -1).astype(np.int32)
+    rivers_gdf: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        {
+            "downstream_ID": np.array([1, 2, 3, 4, 5, 99], dtype=np.int32),
+            "slope": np.full(n_rows, 1e-3, dtype=np.float32),
+        },
+        index=np.arange(n_rows),
+    )
+    rng: np.random.Generator = np.random.default_rng(5)
+    router: LocalInertial = _make_local_inertial(
+        dt=3600,
+        river_network=network,
+        river_length=rng.uniform(800.0, 1200.0, n_cells).astype(np.float32),
+        river_width=np.full(n_cells, 20.0, dtype=np.float32),
+        river_ids=river_ids,
+        use_kinematic=~is_river,
+        rivers_gdf=rivers_gdf,
+        bankfull_river_elevation_m=(
+            10.0 - rows + np.where(is_river, 0.0, 5.0 + np.abs(cols - 3))
+        ).astype(np.float32),
+        river_storage_alpha=rng.uniform(0.8, 1.2, n_cells).astype(np.float32),
+    )
+    return router, n_cells
+
+
+def test_router_stores_kinematic_reaches_tree_by_tree() -> None:
+    """The kinematic reaches of a tree are contiguous and end where the river begins."""
+    router: LocalInertial
+    n_cells: int
+    router, n_cells = _router_with_kinematic_trees()
+    kin: KinematicTopology = router._kinematic_topology
+    assert router.n_inertial == 6 and router.n_kinematic == n_cells - 6
+    ds_reach: np.ndarray = kin.kin_ds_reach
+    # 12 trees: 6 of five reaches (two headwater streams that join) and 6 of one reach
+    outlets: np.ndarray = np.flatnonzero(ds_reach == -1)
+    assert outlets.size == 12
+    assert kin.part_offsets.tolist() == [0, *(outlets + 1).tolist()]
+    assert sorted(np.diff(kin.part_offsets).tolist()) == [1] * 6 + [5] * 6
+    # every reach drains into a later reach of its own tree
+    has_ds: np.ndarray = ds_reach >= 0
+    part_of_reach: np.ndarray = (
+        np.searchsorted(kin.part_offsets, np.arange(ds_reach.size), side="right") - 1
+    )
+    assert (ds_reach[has_ds] > np.flatnonzero(has_ds)).all()
+    assert (part_of_reach[ds_reach[has_ds]] == part_of_reach[has_ds]).all()
+    # in a tree the headwaters come first, then the reaches below confluences
+    n_upstream: np.ndarray = np.bincount(ds_reach[has_ds], minlength=ds_reach.size)
+    assert n_upstream.max() == 2
+    for start, end in zip(kin.part_offsets[:-1], kin.part_offsets[1:]):
+        assert (np.diff((n_upstream[start:end] > 0).astype(int)) >= 0).all()
+    # every outlet drains into a reach of the main river
+    assert sorted(router._kin_to_inertial.tolist()) == outlets.tolist()
+    assert kin.reaches_to_waterbody.size == 0
+
+
+def test_router_with_kinematic_trees_does_not_depend_on_threads() -> None:
+    """Four hours of routing give bit for bit the same results with 1 and with all threads.
+
+    Also with inputs and outputs in the order of the router (already_permuted), which
+    builds the momentum state in another way: the end-of-timestep discharge, which for
+    the tree outlets differs from their time-centred outflow.
+    """
+
+    def run(n_threads: int, already_permuted: bool) -> list[np.ndarray]:
+        router: LocalInertial
+        n_cells: int
+        router, n_cells = _router_with_kinematic_trees()
+        rng: np.random.Generator = np.random.default_rng(1)
+        order: np.ndarray = (
+            router.sorted_idxs if already_permuted else np.arange(n_cells)
+        )
+        discharge: np.ndarray = rng.uniform(0.0, 3.0, n_cells).astype(np.float32)
+        storage: np.ndarray = rng.uniform(0.0, 5e4, n_cells)
+        discharge, storage = discharge[order], storage[order]
+        results: list[np.ndarray] = []
+        threads_before: int = numba.get_num_threads()
+        numba.set_num_threads(n_threads)
+        try:
+            for _ in range(4):
+                sideflow: np.ndarray = rng.uniform(0.0, 4e4, n_cells).astype(np.float32)
+                evaporation: np.ndarray = rng.uniform(0.0, 50.0, n_cells).astype(
+                    np.float32
+                )
+                res: tuple = router.step(
+                    Q_prev_m3_s=discharge,
+                    river_storage_m3=storage,
+                    sideflow_m3=sideflow[order],
+                    evaporation_m3=evaporation[order],
+                    transmission_loss_m3=(evaporation * np.float32(0.5))[order],
+                    waterbody_storage_m3=np.zeros(0, dtype=np.float64),
+                    outflow_per_waterbody_m3=np.zeros(0, dtype=np.float32),
+                    retention_storage_m3=np.zeros(0, dtype=np.float32),
+                    retention_activation_threshold_m3_s=np.zeros(0, dtype=np.float32),
+                    already_permuted=already_permuted,
+                )
+                # the outputs are buffers of the router: copy
+                storage = res[1].copy()
+                discharge = res[12].copy()
+                results.extend(
+                    np.atleast_1d(res[i]).copy() for i in (0, 1, 2, 3, 4, 7, 12)
+                )
+                # back to grid order for the comparison between the output orders
+                if already_permuted:
+                    for i in range(-7, 0):
+                        if results[i].size == n_cells:
+                            grid_order: np.ndarray = np.empty_like(results[i])
+                            grid_order[router.sorted_idxs] = results[i]
+                            results[i] = grid_order
+                outlets_grid: np.ndarray = router.sorted_idxs[router._kin_to_inertial]
+                assert (results[-1][outlets_grid] != results[-7][outlets_grid]).any()
+        finally:
+            numba.set_num_threads(threads_before)
+        return results
+
+    serial: list[np.ndarray] = run(1, already_permuted=False)
+    for n_threads, already_permuted in (
+        (numba.config.NUMBA_NUM_THREADS, False),  # ty: ignore[missing-attribute]
+        (1, True),
+        (numba.config.NUMBA_NUM_THREADS, True),  # ty: ignore[missing-attribute]
+    ):
+        other: list[np.ndarray] = run(n_threads, already_permuted)
+        for a, b in zip(serial, other, strict=True):
+            np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8))
 
 
 def test_channel_bed_elevation_below_bank() -> None:
