@@ -1572,9 +1572,11 @@ class Hydrodynamics:
         simulation root of the run. The videos are written to
         `output/<run_name>/evaluate/hydrodynamics/<event>/`.
 
-        By default GEB does not store intermediate flood maps. Set
+        By default GEB does not store intermediate flood maps, and removes the
+        SFINCS simulation folders after the run. Set
         `hazards.floods.flood_map_output_interval_seconds` in the model config
-        (e.g. 3600 for hourly maps) and re-run the model first.
+        (e.g. 3600 for hourly maps) and `hazards.floods.SFINCS.keep_simulation_files`
+        to true, and re-run the model first.
 
         Args:
             run_name: Name of the simulation run to animate.
@@ -1652,7 +1654,8 @@ class Hydrodynamics:
                 f"No SFINCS simulations with per-time-step output found in {sfincs_root}"
                 + (f" for event filter '{event}'" if event is not None else "")
                 + ". Set hazards.floods.flood_map_output_interval_seconds in the model "
-                "config (e.g. 3600 for hourly maps) and re-run the model."
+                "config (e.g. 3600 for hourly maps), set "
+                "hazards.floods.SFINCS.keep_simulation_files to true, and re-run the model."
             )
         return created_animations
 

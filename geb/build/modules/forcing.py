@@ -1809,7 +1809,6 @@ class Forcing(BuildModelBase):
                 {"idxs": 250}
             ),  # chunk in spatial blocks for efficient SPEI calculation
             name="tmp_water_budget_file",
-            time_chunksize=water_budget.time.size,
             shards=None,
         ) as water_budget:
             # We set freq to None, so that the input frequency is used (no recalculating)
@@ -1850,7 +1849,6 @@ class Forcing(BuildModelBase):
             with create_temp_zarr(
                 SPEI,
                 name="tmp_spei_file",
-                time_chunksize=10,
             ) as SPEI:
                 self.set_SPEI(
                     SPEI,

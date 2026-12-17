@@ -52,6 +52,10 @@ class SFINCSConfig(BaseModel):
         ...,
         description="True, False, 'auto'. If 'auto', it will check if a GPU is available using nvidia-smi.",
     )
+    keep_simulation_files: bool = Field(
+        ...,
+        description="Whether to keep the folder of each SFINCS simulation (input files, SFINCS output and figures) after a successful run. If false, the folder is removed once the flood map has been saved; the root model, which is reused between simulations, is always kept. The folder of a failed simulation is always kept.",
+    )
 
 
 class FloodEventConfig(BaseModel):
@@ -111,7 +115,8 @@ class FloodsConfig(BaseModel):
     )
     flood_map_output_interval_seconds: int | None = Field(
         ...,
-        description="Interval in seconds to output flood maps. null means no output.",
+        ge=1,
+        description="Interval in seconds at which SFINCS writes intermediate flood maps (to sfincs_map.nc in the simulation folder). null means no intermediate maps. These maps are not saved to the output folder, and are removed with the simulation folder unless SFINCS.keep_simulation_files is true.",
     )
     grid_size_multiplier: int = Field(
         ...,

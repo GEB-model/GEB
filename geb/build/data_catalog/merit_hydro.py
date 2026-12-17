@@ -10,10 +10,15 @@ Notes:
       the pattern "elv_n30w120.tar" where the coordinates indicate the lower-left
       corner of the 30x30 group. See the MERIT Hydro documentation for details.
     - Coverage spans from S60 to N90. Some tiles are fully ocean and therefore
-      do not exist. Missing land tiles must be downloaded manually.
+      do not exist.
+    - MERIT Hydro is distributed through a password-protected Dropbox folder. The
+      password is sent by email after registering on the MERIT Hydro website, so
+      the packages must be downloaded manually. GEB then extracts the tiles it
+      needs from the packages.
 
 """
 
+import tarfile
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +30,11 @@ from rioxarray import merge
 from geb.workflows.raster import convert_nodata
 
 from .base import Adapter
+
+MERIT_HYDRO_DROPBOX_URL: str = (
+    "https://www.dropbox.com/scl/fo/fw8qrf73zhzmo6p92gbxv/AIlVRfnQVEWOyXEimsK2qKk"
+    "?rlkey=a0be5opyb2kpkf0ssbvau8y9q&dl=0"
+)
 
 # MERIT Hydro is only available over land, so not all tiles exist. This is a set of
 # all available 5x5-degree tile names which we use to report only land tiles
@@ -1192,6 +1202,7 @@ class MeritHydro(Adapter):
     _ymax: float
     _source_nodata: int | float | bool
     _target_nodata: int | float | bool
+    _information_url: str
 
     def __init__(self, variable: str, *args: Any, **kwargs: Any) -> None:
         """Initialize the adapter for a specific MERIT Hydro variable.
@@ -1381,35 +1392,136 @@ class MeritHydro(Adapter):
             y=np.round(da.y.values / half_pixel_degrees) * half_pixel_degrees,
         )
 
-    def _format_missing_tiles_error(self, missing_names: set[str]) -> str:
-        """Create a user-facing error for missing MERIT Hydro tiles.
+    def _compose_package_filename(self, lat_ll: int, lon_ll: int) -> str:
+        """Compose the 30x30-degree package (tar) filename that contains a tile.
 
         Args:
-            missing_names: Missing MERIT Hydro tile filenames.
+            lat_ll: Lower-left latitude of the 5x5-degree tile (degrees).
+            lon_ll: Lower-left longitude of the 5x5-degree tile (degrees).
 
         Returns:
-            Error message with the tile names and target cache folder.
+            Package filename like "elv_n30w120.tar".
         """
-        tile_dir: Path = self.root / self.variable
-        dir_tile_dir: Path = self.root.parent.parent / "merit_hydro_dir" / "v1" / "dir"
-        elv_tile_dir: Path = self.root.parent.parent / "merit_hydro_elv" / "v1" / "elv"
-        missing_tiles: str = "\n".join(f"  - {name}" for name in sorted(missing_names))
+        package_lat_ll: int = lat_ll // 30 * 30
+        package_lon_ll: int = lon_ll // 30 * 30
+        ns, alat = self._get_latitude_hemisphere_and_degrees(package_lat_ll)
+        ew, alon = self._get_longitude_hemisphere_and_degrees(package_lon_ll)
+        return f"{self.variable}_{ns}{alat:02d}{ew}{alon:03d}.tar"
+
+    def _find_missing_tiles(self, tiles: list[tuple[int, int]]) -> dict[str, str]:
+        """Find land tiles that are not yet available in the cache.
+
+        Args:
+            tiles: List of (lat_ll, lon_ll) tile coordinates (degrees).
+
+        Returns:
+            Mapping of missing tile filename to the package filename that contains it.
+        """
+        local_tile_dir: Path = self.root / self.variable
+        missing_tiles: dict[str, str] = {}
+        for lat_ll, lon_ll in tiles:
+            tile_name: str = self._compose_tile_filename(lat_ll, lon_ll)
+            if (
+                not (self.root / tile_name).exists()
+                and not (local_tile_dir / tile_name).exists()
+                and tile_name[:7] in available_tiles
+            ):
+                missing_tiles[tile_name] = self._compose_package_filename(
+                    lat_ll, lon_ll
+                )
+        return missing_tiles
+
+    def _extract_tiles_from_packages(self, missing_tiles: dict[str, str]) -> None:
+        """Extract missing tiles from packages the user placed in the cache folder.
+
+        Packages are looked up in the dataset root and in the variable subfolder.
+        Packages that are not (yet) present are skipped.
+
+        Args:
+            missing_tiles: Mapping of missing tile filename to its package filename.
+
+        Raises:
+            ValueError: If a package is present but does not contain a tile that
+                should be in it, for example because the package is incomplete.
+        """
+        local_tile_dir: Path = self.root / self.variable
+        package_names: set[str] = set(missing_tiles.values())
+        for package_name in sorted(package_names):
+            # accept packages in the dataset root or in the variable subfolder
+            candidate_paths: list[Path] = [
+                self.root / package_name,
+                local_tile_dir / package_name,
+            ]
+            existing_paths: list[Path] = [
+                path for path in candidate_paths if path.exists()
+            ]
+            if not existing_paths:
+                continue
+            package_path: Path = existing_paths[0]
+            needed_tile_names: set[str] = {
+                tile_name
+                for tile_name, tile_package in missing_tiles.items()
+                if tile_package == package_name
+            }
+            local_tile_dir.mkdir(parents=True, exist_ok=True)
+            print(f"Extracting MERIT Hydro tiles from {package_path}...")
+            extracted_tile_names: set[str] = set()
+            with tarfile.open(package_path, mode="r") as package:
+                for member in package:
+                    member_name: str = Path(member.name).name
+                    if not member.isreg() or member_name not in needed_tile_names:
+                        continue
+                    member_file = package.extractfile(member)
+                    assert member_file is not None
+                    # write to a temporary file first, so an interrupted extraction
+                    # never leaves a partial tile that looks complete
+                    temporary_path: Path = local_tile_dir / f"{member_name}.part"
+                    with open(temporary_path, "wb") as output_file:
+                        while chunk := member_file.read(1024 * 1024):
+                            output_file.write(chunk)
+                    temporary_path.rename(local_tile_dir / member_name)
+                    extracted_tile_names.add(member_name)
+            tiles_not_in_package: set[str] = needed_tile_names - extracted_tile_names
+            if tiles_not_in_package:
+                raise ValueError(
+                    f"MERIT Hydro package {package_path} does not contain the tiles "
+                    f"{', '.join(sorted(tiles_not_in_package))}. The package may be "
+                    "incomplete; please download it again."
+                )
+
+    def _format_download_instructions(self, missing_tiles: dict[str, str]) -> str:
+        """Create user-facing instructions to download missing MERIT Hydro packages.
+
+        Also creates the target folders, so the user can place the files directly.
+
+        Args:
+            missing_tiles: Mapping of missing tile filename to its package filename.
+
+        Returns:
+            Instructions with the registration steps and the full target path of
+            each package.
+        """
+        # create the folders up front, so the user can place the files directly
+        local_tile_dir: Path = self.root / self.variable
+        local_tile_dir.mkdir(parents=True, exist_ok=True)
+        package_list: str = "\n".join(
+            f"  - {package_name}  ->  {self.root / package_name}"
+            for package_name in sorted(set(missing_tiles.values()))
+        )
         return (
-            f"Missing MERIT Hydro {self.variable} tiles:\n"
-            f"{missing_tiles}\n\n"
-            "Download the missing MERIT Hydro tiles manually from:\n"
-            "https://global-hydrodynamics.github.io/MERIT_Hydro/\n\n"
-            "Place the files in the GEB data root cache folder:\n"
-            f"{tile_dir}\n\n"
-            "MERIT Hydro requires both flow direction (dir) and elevation (elv) tiles. "
-            "Use these folders:\n"
-            f"  dir: {dir_tile_dir}\n"
-            f"  elv: {elv_tile_dir}\n\n"
-            "For example, after setting:\n"
-            "export GEB_DATA_ROOT=/path/to/GEB/data\n"
-            "the files should be in:\n"
-            "  $GEB_DATA_ROOT/merit_hydro_dir/v1/dir/\n"
-            "  $GEB_DATA_ROOT/merit_hydro_elv/v1/elv/"
+            f"MERIT Hydro {self.variable} data is missing for this region. MERIT Hydro "
+            "requires manual download due to licensing restrictions.\n\n"
+            "1. Register via the Google Form on the MERIT Hydro website to receive the "
+            f"download password by email: {self._information_url}\n"
+            "2. Open the MERIT Hydro Dropbox folder and enter the password "
+            f"(no username needed): {MERIT_HYDRO_DROPBOX_URL}\n"
+            f"3. Download these packages from the '{self.variable}' data and save them "
+            "(do not extract them) at the following paths:\n"
+            f"{package_list}\n\n"
+            f"The folder already exists: {self.root}\n"
+            "GEB extracts the required tiles from the packages. Afterwards, the .tar "
+            "files can be removed. Already extracted GeoTIFF tiles can also be placed "
+            f"directly in: {local_tile_dir}"
         )
 
     def fetch(
@@ -1425,52 +1537,47 @@ class MeritHydro(Adapter):
     ) -> MeritHydro:
         """Ensure MERIT Hydro tiles intersecting a bbox are available locally.
 
-        The function checks for pre-staged 5x5-degree tiles in
-        ``{cache_root}/{variable}/`` or ``{cache_root}/``. Missing land tiles are
-        reported to the user; GEB does not download MERIT Hydro automatically.
+        The function checks for 5x5-degree tiles in ``{cache_root}/{variable}/``
+        or ``{cache_root}/``. Missing tiles are extracted from 30x30-degree
+        packages (tar files) in ``{cache_root}/``. If packages are missing, the
+        user is instructed to download them manually from the password-protected
+        MERIT Hydro Dropbox folder and GEB waits until they are placed.
 
         Args:
             xmin: Minimum longitude of area of interest (degrees).
             xmax: Maximum longitude of area of interest (degrees).
             ymin: Minimum latitude of area of interest (degrees).
             ymax: Maximum latitude of area of interest (degrees).
-            url: MERIT Hydro information URL.
+            url: MERIT Hydro information URL, where users register for download.
             source_nodata: Nodata value in the source GeoTIFF files.
             target_nodata: Nodata value to use in the output DataArray.
 
         Returns:
             The MeritHydro instance.
-
-        Raises:
-            FileNotFoundError: If required MERIT Hydro land tiles are missing.
         """
-        _ = url
         self._xmin = xmin
         self._xmax = xmax
         self._ymin = ymin
         self._ymax = ymax
         self._source_nodata = source_nodata
         self._target_nodata = target_nodata
+        self._information_url = url
 
         tiles: list[tuple[int, int]] = self._tiles_for_bbox(xmin, xmax, ymin, ymax)
 
-        local_tile_dir: Path = self.root / self.variable
-        missing_names: set[str] = set()
-        for lat_ll, lon_ll in tiles:
-            tile_name: str = self._compose_tile_filename(lat_ll, lon_ll)
-            if (
-                not (self.root / tile_name).exists()
-                and not (local_tile_dir / tile_name).exists()
-                and tile_name[:7] in available_tiles
-            ):
-                missing_names.add(tile_name)
+        missing_tiles: dict[str, str] = self._find_missing_tiles(tiles)
+        while missing_tiles:
+            self._extract_tiles_from_packages(missing_tiles)
+            missing_tiles = self._find_missing_tiles(tiles)
+            if missing_tiles:
+                print(
+                    f"\033[91m{self._format_download_instructions(missing_tiles)}\033[0m"
+                )
+                input(
+                    "\033[91mPress Enter after placing the files to continue...\033[0m"
+                )
 
-        if not missing_names:
-            return self
-
-        message: str = self._format_missing_tiles_error(missing_names)
-        print(message)
-        raise FileNotFoundError(message)
+        return self
 
     def read(self, **kwargs: Any) -> xr.DataArray:
         """Read and merge the MERIT Hydro tiles into a single DataArray.

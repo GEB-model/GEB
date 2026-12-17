@@ -24,6 +24,9 @@ runs:
         elif [ "${{ github.event_name }}" == "push" ]; then
            # For push, compare with previous commit (handle first commit case if needed, but assuming valid history)
            CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD)
+        elif [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+           # Manual runs always run the full test suite
+           CHANGED_FILES="(manual run)"
         else
            # Fallback or error
            echo "Unsupported event: ${{ github.event_name }}"

@@ -10,6 +10,7 @@ from typing import Any
 
 import aiohttp
 import numpy as np
+import pandas as pd
 import xarray as xr
 import zarr.storage
 from aiohttp_retry import ExponentialRetry, RetryClient
@@ -283,13 +284,13 @@ class DestinationEarth(Adapter):
             # Need to handle the split across the meridian
             # Get western hemisphere part (longitude < 0)
             west_da: xr.DataArray = da.sel(
-                time=slice(start_date, end_date),
+                time=slice(pd.Timestamp(start_date), pd.Timestamp(end_date)),
                 y=slice(buffered_bounds[3], buffered_bounds[1]),
                 x=slice(((buffered_bounds[0]) + 360) % 360, 360),
             )
             # Get eastern hemisphere part (longitude > 0)
             east_da: xr.DataArray = da.sel(
-                time=slice(start_date, end_date),
+                time=slice(pd.Timestamp(start_date), pd.Timestamp(end_date)),
                 y=slice(buffered_bounds[3], buffered_bounds[1]),
                 x=slice(0, ((buffered_bounds[2]) + 360) % 360),
             )
@@ -298,7 +299,7 @@ class DestinationEarth(Adapter):
         else:
             # Regular case - doesn't cross meridian
             da: xr.DataArray = da.sel(
-                time=slice(start_date, end_date),
+                time=slice(pd.Timestamp(start_date), pd.Timestamp(end_date)),
                 y=slice(buffered_bounds[3], buffered_bounds[1]),
                 x=slice(
                     ((buffered_bounds[0]) + 360) % 360,
