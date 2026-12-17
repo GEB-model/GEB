@@ -18,7 +18,10 @@ from geb.build.data_catalog.global_exposure_model import gem_country_name_aliase
 from geb.build.data_catalog.glopop_sg import GLOPOP_SG
 from geb.build.methods import build_method
 from geb.build.workflows.crop_calendars import donate_and_receive_crop_prices
-from geb.build.workflows.flood_protection import get_flopros_standard_per_subbasin
+from geb.build.workflows.flood_protection import (
+    get_flopros_standard_per_subbasin,
+    get_reach_geometries,
+)
 from geb.geb_types import (
     ArrayBool,
     ArrayFloat32,
@@ -2510,14 +2513,19 @@ class Agents(BuildModelBase):
         these data and the ``hydrology.routing.flood_protection`` configuration (see
         ``geb.workflows.flood_protection``).
 
-        Subbasins just outside the coarse FLOPROS coastline take the standard of the
-        nearest FLOPROS polygon (see ``get_flopros_standard_per_subbasin``, which
-        raises a ValueError if a subbasin is too far from any FLOPROS polygon).
+        A reach is looked up by its subbasin polygon, or by its river line if it has no
+        subbasin (see ``get_reach_geometries``). Subbasins just outside the coarse
+        FLOPROS coastline take the standard of the nearest FLOPROS polygon (see
+        ``get_flopros_standard_per_subbasin``, which raises a ValueError if a subbasin
+        is too far from any FLOPROS polygon).
         """
         flopros: gpd.GeoDataFrame = self.data_catalog.fetch("flopros").read()
-        subbasins: gpd.GeoDataFrame = self.geom["routing/subbasins"]
+        # Every river reach needs a standard, also the few without a subbasin polygon.
+        reach_geometries: gpd.GeoDataFrame = get_reach_geometries(
+            self.geom["routing/subbasins"], self.geom["routing/rivers"]
+        )
         protection_standards: pd.DataFrame = get_flopros_standard_per_subbasin(
-            subbasins, flopros, logger=self.logger
+            reach_geometries, flopros, logger=self.logger
         )
 
         flow_directions: xr.DataArray = self.other[
