@@ -1,3 +1,6 @@
+# dev
+- On Mac, use workqueue threading layer (opentbb does not work there).
+
 # v1.0.0
 We are very happy to release GEB v1.0.0
 
