@@ -6,6 +6,7 @@
 - Make Zenodo adapters more efficient by making less range requests.
 - SFINCS writes far fewer files: simulation folders are removed after a successful run (keep them with the new option `hazards.floods.SFINCS.keep_simulation_files`, also needed for `hydrodynamics.animate_flood`), and `sfincs_his.nc`, the `gis/` folder and figures (unless `write_figures` is true) are no longer written.
 - MERIT Hydro is now distributed through a password-protected Dropbox folder. When MERIT Hydro tiles are missing, `geb build` now explains how to get the files through Dropbox manually.
+- Security: removed the workflow that auto-approved documentation-only pull requests; all pull requests now need a review.
 
 # v1.0.0
 We are very happy to release GEB v1.0.0
