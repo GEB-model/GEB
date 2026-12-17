@@ -99,6 +99,31 @@ def get_lake_height_above_outflow(
     return height_above_outflow
 
 
+def get_construction_years(waterbody_data: pd.DataFrame) -> ArrayInt32:
+    """Get the dam construction year of each water body as a writable array.
+
+    Notes:
+        A water body without a known year (missing column or missing value) gets 0,
+        so it stays active for the whole simulation.
+
+    Args:
+        waterbody_data: Water body table, optionally with the column
+            `gdw_construction_year` (calendar year).
+
+    Returns:
+        Construction year of each water body, 0 where unknown (calendar year).
+    """
+    if "gdw_construction_year" not in waterbody_data:
+        return np.zeros(len(waterbody_data), dtype=np.int32)
+    # copy=True: pandas can return an int32 column as a read-only view, and the
+    # caller sets the years of natural lakes to 0 afterwards.
+    return (
+        waterbody_data["gdw_construction_year"]
+        .fillna(0)
+        .to_numpy(dtype=np.int32, copy=True)
+    )
+
+
 class WaterBodyVariables(Bucket):
     """Variables for the Lakes and Reservoirs module."""
 
@@ -225,14 +250,7 @@ class WaterBodies(Module):
             self.var.waterbody_outflow_linear_mapping
         ].astype(np.float32)
         self.var.waterbodies = waterbody_data
-        # Reservoirs with unknown years stay active.
-        self.var.construction_year = (
-            waterbody_data.get(
-                "gdw_construction_year", pd.Series(0, index=waterbody_data.index)
-            )
-            .fillna(0)
-            .to_numpy(dtype=np.int32)
-        )
+        self.var.construction_year = get_construction_years(waterbody_data)
         self.var.all_waterbody_ids = self.grid.var.waterbody_ids.copy()
 
         self.var.waterbody_type = waterbody_data["waterbody_type"].to_numpy(

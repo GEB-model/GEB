@@ -2,8 +2,11 @@
 
 import geopandas as gpd
 import numpy as np
+import pandas as pd
+import pytest
 
 from geb.hydrology.waterbodies import (
+    get_construction_years,
     get_lake_height_from_bottom,
     get_lake_storage_from_height_above_bottom,
 )
@@ -433,3 +436,28 @@ def test_is_flow_through_waterbody() -> None:
         is_flow_through_waterbody(np.array([1e6, 0.0]), np.array([0.0, 0.0])),
         [False, False],
     )
+
+
+@pytest.mark.parametrize(
+    "years",
+    [
+        pd.Series([1990, 2005], dtype=np.int32),
+        pd.Series([1990.0, np.nan], dtype=np.float64),
+    ],
+)
+def test_construction_years_are_writable(years: pd.Series) -> None:
+    """The years can be changed in place, also for an int32 column without gaps."""
+    construction_years: np.ndarray = get_construction_years(
+        pd.DataFrame({"gdw_construction_year": years})
+    )
+    construction_years[0] = 0
+    assert construction_years.dtype == np.int32
+    assert construction_years[1] in (2005, 0)
+
+
+def test_construction_years_missing_column() -> None:
+    """Without a construction year column every water body gets year 0."""
+    construction_years: np.ndarray = get_construction_years(
+        pd.DataFrame({"waterbody_type": [1, 2, 1]})
+    )
+    assert construction_years.tolist() == [0, 0, 0]

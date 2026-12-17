@@ -1,4 +1,7 @@
 # dev
+- Version 1.0.3: the GDW reservoir input update (`setup_waterbodies`, `setup_river_surface_profiles`, `setup_floodplains`, `setup_discharge_observations`) is registered under 1.0.3 instead of 1.0.0rc2, so inputs at 1.0.0, 1.0.1 or 1.0.2 also get it with `geb update-version`.
+- Fix: starting a model failed with "assignment destination is read-only" when the GDW construction years were stored as a whole-number column without gaps (pandas returned a read-only view). New `get_construction_years`, tested in `tests/hydrology/test_waterbodies.py`.
+- Tests: the reservoir routing test uses float32 for the hourly groundwater drainage, as the routing now does, and configures its channel mock before assigning it.
 - Build: `setup_flood_protection_standards` no longer fails on small coastal subbasins (spits, lagoon shores) that lie just outside the coarse FLOPROS coastline: they take the standard of the nearest FLOPROS polygon within 10 km. Subbasins further away still raise an error.
 - Fix: Reading FLUXNET failed with a `KeyError` for sites without a `SITE_NAME` in their BIF file (e.g. ES-LJu); the station ID is now used as the site name.
 - Build river slopes for dated GDW reservoirs so their cells can route water before construction.
