@@ -27,6 +27,7 @@ def test_waterbody_input_migration(
         "setup_river_surface_profiles",
         "setup_floodplains",
         "setup_discharge_observations",
+        "setup_flood_protection_standards",
     ]
     builder: Mock = Mock()
     methods: dict[str, dict[str, str]] = {name: {} for name in expected_methods}

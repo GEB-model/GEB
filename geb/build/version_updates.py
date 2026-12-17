@@ -21,6 +21,9 @@ VERSION_UPDATES: dict[str, list[str]] = {
         "[update-method;setup_river_surface_profiles]",
         "[update-method;setup_floodplains]",
         "[update-method;setup_discharge_observations]",
+        # Rebuilt for river reaches without a subbasin (short coastal outlets),
+        # which had no flood protection standard and stopped the spinup.
+        "[update-method;setup_flood_protection_standards]",
         "[manual] Rerun spinup and simulation to use GDW reservoirs and their construction years.",
     ],
     "1.0.2": [
