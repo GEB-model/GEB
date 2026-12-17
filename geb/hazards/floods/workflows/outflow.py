@@ -235,3 +235,38 @@ def get_river_surface_elevation(
         return None
     nearest: int = int(np.argmin(points.distance(location).to_numpy()))
     return float(points["water_surface_elevation_m"].iloc[nearest])
+
+
+def select_river_exit_point(
+    river: shapely.LineString,
+    area: shapely.Polygon | shapely.MultiPolygon,
+    minimum_length_inside: float,
+) -> shapely.Point | None:
+    """Select the point where a river leaves an area for the last time.
+
+    A river can touch the area again after it has left it, for example at the corner
+    of a grid cell. It is not inside the area there, so such a point is not an exit.
+
+    Args:
+        river: The river, oriented in the flow direction, which ends outside the area.
+        area: The area, in the CRS of the river.
+        minimum_length_inside: Minimum length of a part of the river inside the area
+            (units of the CRS). Shorter parts only touch the area and are ignored.
+
+    Returns:
+        The downstream end of the last part of the river inside the area, or None if
+            the river does not cross the area.
+    """
+    inside: list[shapely.LineString] = [
+        part
+        for part in shapely.get_parts(river.intersection(area))
+        if isinstance(part, shapely.LineString) and part.length >= minimum_length_inside
+    ]
+    if not inside:
+        return None
+    ends: list[shapely.Point] = [
+        shapely.Point(coordinate)
+        for part in inside
+        for coordinate in (part.coords[0], part.coords[-1])
+    ]
+    return max(ends, key=lambda end: shapely.line_locate_point(river, end))

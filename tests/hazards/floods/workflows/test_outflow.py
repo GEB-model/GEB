@@ -10,6 +10,7 @@ from geb.hazards.floods.workflows.outflow import (
     create_outflow_in_mask,
     find_domain_edge_cells,
     get_river_surface_elevation,
+    select_river_exit_point,
 )
 
 
@@ -229,3 +230,29 @@ def test_get_river_surface_elevation() -> None:
     location: shapely.Point = shapely.Point(240, 0)
     assert get_river_surface_elevation(profiles, 1, location) == 0.5
     assert get_river_surface_elevation(profiles, 3, location) is None
+
+
+def test_select_river_exit_point() -> None:
+    """The exit is the end of the last part of the river inside the area."""
+    area = shapely.box(0, 0, 10, 10)
+    # leaves the area at (10, 2), and flows through it again from (10, 6) to (5, 10)
+    river = shapely.LineString([(5, 2), (12, 2), (12, 6), (5, 6), (5, 12)])
+    assert select_river_exit_point(river, area, 1.0) == shapely.Point(5, 10)
+
+
+def test_select_river_exit_point_ignores_touching_corner() -> None:
+    """A corner that the river touches after it has left the area is not an exit."""
+    area = shapely.union_all([shapely.box(0, 0, 10, 10), shapely.box(10, 12, 20, 22)])
+    # leaves the area at (6, 10), and then only touches the corner at (10, 12)
+    river = shapely.LineString([(6, 5), (6, 16), (12, 10)])
+    assert river.intersects(shapely.Point(10, 12))
+    assert select_river_exit_point(river, area, 1.0) == shapely.Point(6, 10)
+
+
+def test_select_river_exit_point_river_not_in_area() -> None:
+    """A river that only touches the area, or does not reach it, has no exit."""
+    area = shapely.box(0, 0, 10, 10)
+    touching_river = shapely.LineString([(8, 12), (12, 8)])
+    distant_river = shapely.LineString([(20, 20), (30, 30)])
+    assert select_river_exit_point(touching_river, area, 1.0) is None
+    assert select_river_exit_point(distant_river, area, 1.0) is None

@@ -90,6 +90,7 @@ from .workflows.outflow import (
     create_outflow_in_mask,
     find_domain_edge_cells,
     get_river_surface_elevation,
+    select_river_exit_point,
 )
 from .workflows.utils import (
     create_hourly_hydrograph,
@@ -1140,7 +1141,8 @@ class SFINCSRootModel:
         Rivers of the adjacent subbasins in the domain also get an outflow point where
         they leave the area, when their downstream river is outside the domain, so
         that water that spills into these subbasins can leave the model. Adjacent
-        rivers that do not cross the area get no outflow point.
+        rivers that do not cross the area, or that have no outflow point in the model
+        grid, get no outflow point.
 
         Args:
             area: A GeoDataFrame defining the area to consider for outflow point calculation.
@@ -1148,7 +1150,8 @@ class SFINCSRootModel:
 
         Raises:
             ValueError: if the calculated outflow point is not a single point.
-            ValueError: if the calculated outflow point is outside of the model grid.
+            ValueError: if the calculated outflow point is outside of the model grid,
+                for rivers that are not in an adjacent subbasin.
         """
         # reset the outflow points, which may have been set in an earlier call with
         # another area
@@ -1172,6 +1175,8 @@ class SFINCSRootModel:
 
         area_union = area.union_all()
         boundary = area_union.boundary
+        # 0.000008983 degrees is approximately 1 m
+        one_meter: float = 0.000008983 if self.is_geographic else 1.0
 
         active_outflow_rivers: gpd.GeoDataFrame = self.active_rivers[
             get_outflow_subbasin_mask(self.active_rivers)  # any outflow river
@@ -1213,16 +1218,19 @@ class SFINCSRootModel:
                     # The river continues beyond the boundary. Extending it to the
                     # nearest boundary point would make the line double back on
                     # itself, so that moving "upstream" would go the wrong way
-                    # (out of the region). Instead use the last point where the river
-                    # crosses the boundary.
-                    crossing = river.intersection(boundary)
-                    if is_adjacent_river and crossing.is_empty:
-                        # the adjacent river is not in the area, so no water can
-                        # leave through it
-                        continue
-                    nearest_boundary_point = select_most_downstream_point(
-                        river, crossing
+                    # (out of the region). Instead use the point where the river
+                    # leaves the area for the last time.
+                    nearest_boundary_point = select_river_exit_point(
+                        river, area_union, minimum_length_inside=one_meter
                     )
+                    if nearest_boundary_point is None:
+                        if is_adjacent_river:
+                            # the adjacent river is not in the area, so no water can
+                            # leave through it
+                            continue
+                        nearest_boundary_point = select_most_downstream_point(
+                            river, river.intersection(boundary)
+                        )
 
                 outflow_point = nearest_boundary_point
 
@@ -1241,12 +1249,12 @@ class SFINCSRootModel:
                 # may be just outside the model grid. We therefore check if the
                 # point is outside the grid, and if so, move it 1 m upstream along the river
                 iteration_count = 0
+                is_in_model_grid: bool = True
                 while not self.mask.values[outflow_row, outflow_col]:
-                    # move outflow point 1 m upstream. 0.000008983 degrees is approximately 1 m
+                    # move outflow point 1 m upstream
                     outflow_point: Point | MultiPoint | GeometryCollection = (
                         river.interpolate(
-                            line_locate_point(river, outflow_point)
-                            - (0.000008983 if self.is_geographic else 1.0)
+                            line_locate_point(river, outflow_point) - one_meter
                         )
                     )
                     if not isinstance(outflow_point, Point):
@@ -1268,6 +1276,14 @@ class SFINCSRootModel:
                         and not self.mask.values[outflow_row, outflow_col]
                     ):
                         export_diagnostics(outflow_point)
+                        if is_adjacent_river:
+                            # the model still has the outflow of its own rivers, so
+                            # it can be built without this additional outflow
+                            self.logger.warning(
+                                f"The outflow point of river {river_idx} in an adjacent subbasin is outside of the model grid. This river gets no outflow boundary, so water that spills into its subbasin may not be able to leave the model there."
+                            )
+                            is_in_model_grid = False
+                            break
                         self.logger.error(
                             "Outflow point is still outside the model grid after 5 iterations. This is unexpected, please check the river geometries and subbasins boundary."
                         )
@@ -1278,6 +1294,9 @@ class SFINCSRootModel:
                         raise ValueError(
                             "Calculated outflow point is outside of the model grid. Please check the river geometries and subbasins boundary."
                         )
+
+                if not is_in_model_grid:
+                    continue
 
                 # sea level for rivers that flow into the ocean. For other rivers, the
                 # outflow elevation is set from the bed elevation once it is known.
@@ -1348,11 +1367,10 @@ class SFINCSRootModel:
                     )
                     or not self.mask.values[outflow_row, outflow_col]
                 ):
-                    # move outflow point 1 m upstream. 0.000008983 degrees is approximately 1 m
+                    # move outflow point 1 m upstream
                     outflow_point: Point | MultiPoint | GeometryCollection = (
                         river.interpolate(
-                            line_locate_point(river, outflow_point)
-                            - (0.000008983 if self.is_geographic else 1.0)
+                            line_locate_point(river, outflow_point) - one_meter
                         )
                     )
                     if not isinstance(outflow_point, Point):
