@@ -78,6 +78,7 @@ def read_flood_depth(
     logger: logging.Logger,
     mask: xr.DataArray | None = None,
     output_path: Path | None = None,
+    write_figures: bool = False,
 ) -> xr.DataArray:
     """Read the maximum flood depth from the SFINCS model results.
 
@@ -105,6 +106,8 @@ def read_flood_depth(
         output_path: Zarr file to write the flood depth to. Defaults to None: the
             flood depth is then written to `flood_depth_{method}.zarr` in the
             simulation folder.
+        write_figures: Whether to save a figure of the flood depth to the figures
+            folder of the model root. Defaults to False.
 
     Returns:
         The flood depth (m), read lazily from the zarr file.
@@ -195,8 +198,9 @@ def read_flood_depth(
             flood_depth_m, flood_depth_path, crs=flood_depth_m.rio.crs
         )
 
-    if flood_depth_m.size > LARGE_FLOOD_MAP_PIXELS:
-        # too large for the statistics and the figure below
+    if not write_figures or flood_depth_m.size > LARGE_FLOOD_MAP_PIXELS:
+        # the statistics need a full pass over the map, so they are only computed
+        # along with the figure, and skipped for very large maps
         return flood_depth_m
 
     print(
@@ -226,10 +230,14 @@ def read_flood_depth(
         cbar_kwargs=cbar_kwargs,
     )
 
-    ax.set_title("Maximum Water Depth over all time steps")
+    ax.set_title(f"Water depth ({method}) - {simulation_root.name}")
 
+    figures_folder: Path = model_root / "figures"
+    figures_folder.mkdir(parents=True, exist_ok=True)
     plt.savefig(
-        model_root / "flood_depth_all_time_steps.png", dpi=300, bbox_inches="tight"
+        figures_folder / f"flood_depth_{method}_{simulation_root.name}.png",
+        dpi=300,
+        bbox_inches="tight",
     )
     plt.close(fig)
     return flood_depth_m

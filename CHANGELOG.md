@@ -2,6 +2,7 @@
 - On Mac, use workqueue threading layer (opentbb does not work there).
 - Fixed temporary zarr files never being deleted from the system temporary folder (`$TMPDIR`)
 - Make Zenodo adapters more efficient by making less range requests.
+- SFINCS writes far fewer files: simulation folders are removed after a successful run (keep them with the new option `hazards.floods.SFINCS.keep_simulation_files`, also needed for `hydrodynamics.animate_flood`), and `sfincs_his.nc`, the `gis/` folder and figures (unless `write_figures` is true) are no longer written.
 
 # v1.0.0
 We are very happy to release GEB v1.0.0
