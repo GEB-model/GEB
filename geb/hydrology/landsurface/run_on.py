@@ -2,13 +2,16 @@
 
 import numpy as np
 import numpy.typing as npt
+from numba import njit, prange
 
 from geb.geb_types import (
-    ArrayBool,
     ArrayFloat32,
     ArrayInt32,
+    ArrayInt64,
     TwoDArrayFloat32,
 )
+from geb.numba_config import NUMBA_CACHE
+from geb.workflows.numba_stack_array import stack_empty
 
 # Run-on does not spread as a sheet over the land below: it flows in rills, tracks and
 # furrows that wet only part of it. Flow paths lie about 1 m apart, and a path is
@@ -23,11 +26,12 @@ RUN_ON_FLOW_PATH_WIDTH_COEFFICIENT: float = 1.13
 RUN_ON_FLOW_PATH_WIDTH_EXPONENT: float = 0.303
 
 
+@njit(cache=NUMBA_CACHE)
 def get_run_on_wetted_fraction(
-    volume_m3: npt.NDArray[np.float64],
-    cell_area_m2: npt.NDArray[np.float64],
-    hillslope_length_m: npt.NDArray[np.float64],
-) -> npt.NDArray[np.float64]:
+    volume_m3: float,
+    cell_area_m2: float,
+    hillslope_length_m: float,
+) -> float:
     """Share of the lower zone that the run-on of one hour wets.
 
     The run-on crosses the zone boundary along a contour of length A / L per cell (cell
@@ -37,104 +41,134 @@ def get_run_on_wetted_fraction(
     w = 1.13 Q^0.303 wide, so the wetted share is w / spacing, at most 1.
 
     Args:
-        volume_m3: Run-on volume per cell in one hour (m3), any shape.
-        cell_area_m2: Area of the cell (m2), broadcastable to volume_m3.
-        hillslope_length_m: Hillslope length of the cell (m), broadcastable.
+        volume_m3: Run-on volume of the cell in one hour (m3).
+        cell_area_m2: Area of the cell (m2).
+        hillslope_length_m: Hillslope length of the cell (m).
 
     Returns:
         Wetted share of the receiving zone (0-1), 0 where there is no run-on.
     """
-    contour_length_m = cell_area_m2 / hillslope_length_m
-    discharge_per_path_m3_s = (
+    contour_length_m: float = cell_area_m2 / hillslope_length_m
+    discharge_per_path_m3_s: float = (
         volume_m3 / 3600.0 / contour_length_m * RUN_ON_FLOW_PATH_SPACING_M
     )
-    width_m = RUN_ON_FLOW_PATH_WIDTH_COEFFICIENT * np.power(
+    width_m: float = RUN_ON_FLOW_PATH_WIDTH_COEFFICIENT * np.power(
         discharge_per_path_m3_s, RUN_ON_FLOW_PATH_WIDTH_EXPONENT
     )
-    return np.minimum(width_m / RUN_ON_FLOW_PATH_SPACING_M, 1.0)
+    wetted_fraction: float = width_m / RUN_ON_FLOW_PATH_SPACING_M
+    return min(wetted_fraction, 1.0)
 
 
-def get_run_on_m(
+def get_cell_land_unit_offsets(HRU_to_grid: ArrayInt32, n_grid: int) -> ArrayInt64:
+    """First land unit of every grid cell, for land units sorted by grid cell.
+
+    Args:
+        HRU_to_grid: Grid cell of each land unit, sorted (non-decreasing).
+        n_grid: Number of grid cells.
+
+    Returns:
+        Offsets (n_grid + 1): the land units of cell c are offsets[c] to offsets[c + 1].
+
+    Raises:
+        ValueError: If the land units are not sorted by grid cell.
+    """
+    if HRU_to_grid.size > 1 and (np.diff(HRU_to_grid) < 0).any():
+        raise ValueError(
+            "Run-on needs the land units sorted by grid cell (HRU_to_grid non-decreasing)"
+        )
+    return np.searchsorted(HRU_to_grid, np.arange(n_grid + 1)).astype(np.int64)
+
+
+@njit(parallel=True, cache=NUMBA_CACHE)
+def pass_run_on_to_lower_zone(
+    source_zone: int,
     runoff_m: TwoDArrayFloat32,
-    source_HRU: ArrayBool,
     zone: ArrayInt32,
-    lower_zone_of_cell: ArrayInt32,
-    HRU_to_grid: ArrayInt32,
+    cell_offsets: ArrayInt64,
     area_m2: ArrayFloat32,
     hillslope_length_m: npt.NDArray[np.float64],
     infiltration_capacity_m_per_hour: ArrayFloat32,
-) -> tuple[TwoDArrayFloat32, TwoDArrayFloat32, TwoDArrayFloat32]:
-    """Surface runoff of a hillslope zone that runs on to the next lower zone of its cell.
+    run_on_m: TwoDArrayFloat32,
+    run_on_passing_through_m: TwoDArrayFloat32,
+    runoff_to_lower_zone_m: TwoDArrayFloat32,
+) -> None:
+    """Pass the surface runoff of a hillslope zone on to the next lower zone of each cell.
 
-    The hourly runoff volume of the source land units of each grid cell goes to the
-    land units of the cell's next lower zone (lower_zone_of_cell), in proportion to
-    their area, as a depth. It flows in paths that wet only a share of that land
-    (get_run_on_wetted_fraction), so at most that share times the infiltration capacity
-    infiltrates; the rest passes through the zone in the same hour. Source land units
-    in cells without a lower zone keep their runoff.
+    First, the run-on that passed through the source zone (received from higher up in
+    the same hour) leaves it as runoff. Then the hourly runoff volume of the source land
+    units of each cell goes to the land units of the cell's next lower zone present, in
+    proportion to their area, as a depth. It flows in paths that wet only a share of
+    that land (get_run_on_wetted_fraction), so at most that share times the infiltration
+    capacity infiltrates; the rest passes through the zone in the same hour. Source land
+    units in cells without a lower zone keep their runoff. Cells are independent, so
+    they run in parallel; within a cell the sums run in land unit order.
 
     Args:
-        runoff_m: Surface runoff per land unit and hour (m), shape (HRU, 24).
-        source_HRU: Land units whose runoff runs on (the zone just computed).
+        source_zone: The zone just computed (0 at the stream).
+        runoff_m: Surface runoff per land unit and hour (m), shape (HRU, 24); the
+            run-on passing through the source zone is added to it.
         zone: Elevation zone of each land unit (0 at the stream).
-        lower_zone_of_cell: Next lower zone present in each grid cell (-1 if none).
-        HRU_to_grid: Grid cell of each land unit.
+        cell_offsets: Land units of each cell (get_cell_land_unit_offsets).
         area_m2: Area of each land unit (m2).
         hillslope_length_m: Hillslope length of each grid cell (m).
         infiltration_capacity_m_per_hour: Infiltration capacity of each land unit in an
             hour (m): saturated conductivity of the top layer plus the macropores.
-
-    Returns:
-        Per land unit and hour (m), shape (HRU, 24): the run-on that reaches the soil,
-        the run-on that passes through the zone, and the runoff that goes to the lower
-        zone.
+        run_on_m: Run-on that reaches the soil per land unit and hour (m); added to.
+        run_on_passing_through_m: Run-on that passes through per land unit and hour
+            (m); added to.
+        runoff_to_lower_zone_m: Runoff that goes to a lower zone per land unit and hour
+            (m); added to.
     """
-    n_grid: int = lower_zone_of_cell.size
-    run_on_to_soil_m = np.zeros(runoff_m.shape, dtype=np.float32)
-    run_on_passing_through_m = np.zeros(runoff_m.shape, dtype=np.float32)
-    runoff_to_lower_zone_m = np.zeros(runoff_m.shape, dtype=np.float32)
-    has_lower_zone = source_HRU & (lower_zone_of_cell[HRU_to_grid] >= 0)
-    if not has_lower_zone.any():
-        return run_on_to_soil_m, run_on_passing_through_m, runoff_to_lower_zone_m
-    volume_m3 = np.zeros((n_grid, runoff_m.shape[1]), dtype=np.float64)
-    np.add.at(
-        volume_m3,
-        HRU_to_grid[has_lower_zone],
-        runoff_m[has_lower_zone].astype(np.float64)
-        * area_m2[has_lower_zone, np.newaxis].astype(np.float64),
-    )
-    runoff_to_lower_zone_m[has_lower_zone] = runoff_m[has_lower_zone]
-    is_receiving = (
-        (lower_zone_of_cell[HRU_to_grid] >= 0)
-        & (zone == lower_zone_of_cell[HRU_to_grid])
-        & ~source_HRU
-    )
-    receiving_area_m2 = np.bincount(
-        HRU_to_grid[is_receiving],
-        weights=area_m2[is_receiving].astype(np.float64),
-        minlength=n_grid,
-    )
-    run_on_depth_per_cell_m = np.divide(
-        volume_m3,
-        receiving_area_m2[:, np.newaxis],
-        out=np.zeros_like(volume_m3),
-        where=receiving_area_m2[:, np.newaxis] > 0,
-    )
-    cell_area_m2 = np.bincount(
-        HRU_to_grid, weights=area_m2.astype(np.float64), minlength=n_grid
-    )
-    wetted_fraction = get_run_on_wetted_fraction(
-        volume_m3,
-        cell_area_m2[:, np.newaxis],
-        hillslope_length_m[:, np.newaxis],
-    )
-    run_on_depth_m = run_on_depth_per_cell_m[HRU_to_grid[is_receiving]]
-    infiltration_limit_m = wetted_fraction[
-        HRU_to_grid[is_receiving]
-    ] * infiltration_capacity_m_per_hour[is_receiving, np.newaxis].astype(np.float64)
-    infiltrating_m = np.minimum(run_on_depth_m, infiltration_limit_m)
-    run_on_to_soil_m[is_receiving] = infiltrating_m.astype(np.float32)
-    run_on_passing_through_m[is_receiving] = (run_on_depth_m - infiltrating_m).astype(
-        np.float32
-    )
-    return run_on_to_soil_m, run_on_passing_through_m, runoff_to_lower_zone_m
+    n_hours: int = runoff_m.shape[1]
+    for cell in prange(cell_offsets.size - 1):
+        start: int = cell_offsets[cell]
+        end: int = cell_offsets[cell + 1]
+        has_zone_0: bool = False
+        has_zone_1: bool = False
+        for i in range(start, end):
+            if zone[i] == source_zone:
+                for hour in range(n_hours):
+                    runoff_m[i, hour] += run_on_passing_through_m[i, hour]
+            elif zone[i] == 0:
+                has_zone_0 = True
+            elif zone[i] == 1:
+                has_zone_1 = True
+        lower_zone: int = -1
+        if source_zone == 2 and has_zone_1:
+            lower_zone = 1
+        elif source_zone >= 1 and has_zone_0:
+            lower_zone = 0
+        if lower_zone < 0:
+            continue
+
+        volume_m3: npt.NDArray[np.float64] = stack_empty(24, np.float64)
+        for hour in range(n_hours):
+            volume_m3[hour] = 0.0
+        cell_area_m2: float = 0.0
+        receiving_area_m2: float = 0.0
+        for i in range(start, end):
+            area: float = np.float64(area_m2[i])
+            cell_area_m2 += area
+            if zone[i] == source_zone:
+                for hour in range(n_hours):
+                    volume_m3[hour] += np.float64(runoff_m[i, hour]) * area
+                    runoff_to_lower_zone_m[i, hour] += runoff_m[i, hour]
+            elif zone[i] == lower_zone:
+                receiving_area_m2 += area
+
+        for hour in range(n_hours):
+            run_on_depth_m: float = volume_m3[hour] / receiving_area_m2
+            wetted_fraction: float = get_run_on_wetted_fraction(
+                volume_m3[hour], cell_area_m2, hillslope_length_m[cell]
+            )
+            for i in range(start, end):
+                if zone[i] != lower_zone:
+                    continue
+                infiltration_limit_m: float = wetted_fraction * np.float64(
+                    infiltration_capacity_m_per_hour[i]
+                )
+                infiltrating_m: float = min(run_on_depth_m, infiltration_limit_m)
+                run_on_m[i, hour] += np.float32(infiltrating_m)
+                run_on_passing_through_m[i, hour] += np.float32(
+                    run_on_depth_m - infiltrating_m
+                )

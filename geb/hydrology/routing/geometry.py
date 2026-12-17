@@ -421,8 +421,9 @@ def build_inertial_geometry(
 def compute_overbank_depth_and_top_width(
     overbank_area: np.float32,
     bankfull_width_m: np.float32,
-    floodplain_areas: ArrayFloat32,
-    floodplain_widths: ArrayFloat32,
+    floodplain_areas: TwoDArrayFloat32,
+    floodplain_widths: TwoDArrayFloat32,
+    row: int | np.uintp,
     floodplain_side_slope_m_per_m: np.float32,
 ) -> tuple[np.float32, np.float32]:
     """Calculates overbank inundation depth and free-surface top width from overbank area.
@@ -438,8 +439,9 @@ def compute_overbank_depth_and_top_width(
     Args:
         overbank_area: Overbank cross-sectional storage area (m²).
         bankfull_width_m: Bankfull channel width at datum level (meters).
-        floodplain_areas: Cumulative cross-sectional areas at the 10 depth levels (m²).
-        floodplain_widths: Top widths at the 10 depth levels (meters).
+        floodplain_areas: Table (reach, level) of cumulative cross-sectional areas at the 10 depth levels (m²).
+        floodplain_widths: Table (reach, level) of top widths at the 10 depth levels (meters).
+        row: Row of the reach in the floodplain tables.
         floodplain_side_slope_m_per_m: Valley side-slope ratio z (m/m horizontal:vertical).
 
     Returns:
@@ -450,7 +452,7 @@ def compute_overbank_depth_and_top_width(
 
     # interval k between level k - 1 (the bank top for k = 0) and level k
     k: int = 0
-    while k < NUM_FLOODPLAIN_LEVELS and overbank_area >= floodplain_areas[k]:
+    while k < NUM_FLOODPLAIN_LEVELS and overbank_area >= floodplain_areas[row, k]:
         k += 1
 
     if k < NUM_FLOODPLAIN_LEVELS:
@@ -459,15 +461,16 @@ def compute_overbank_depth_and_top_width(
             h_prev: np.float32 = np.float32(0.0)
             w_bot: np.float32 = bankfull_width_m
         else:
-            a_prev = floodplain_areas[k - 1]
+            a_prev = floodplain_areas[row, k - 1]
             h_prev = FLOODPLAIN_PROFILE_DEPTHS_ARR[k - 1]
-            w_bot = floodplain_widths[k - 1]
-        w_top: np.float32 = floodplain_widths[k]
+            w_bot = floodplain_widths[row, k - 1]
+        w_top: np.float32 = floodplain_widths[row, k]
         dh_k: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[k] - h_prev
         s: np.float32 = (w_top - w_bot) / (np.float32(2.0) * dh_k)
         # rate of the dead storage within the interval (m² per m of depth)
         dead_rate: np.float32 = max(
-            (floodplain_areas[k] - a_prev) / dh_k - np.float32(0.5) * (w_bot + w_top),
+            (floodplain_areas[row, k] - a_prev) / dh_k
+            - np.float32(0.5) * (w_bot + w_top),
             np.float32(0.0),
         )
         da: np.float32 = overbank_area - a_prev
@@ -480,9 +483,9 @@ def compute_overbank_depth_and_top_width(
         return h_prev + delta_h, w_bot + np.float32(2.0) * s * delta_h
 
     # Extreme flood exceeding the deepest level
-    a_9: np.float32 = floodplain_areas[NUM_FLOODPLAIN_LEVELS - 1]
+    a_9: np.float32 = floodplain_areas[row, NUM_FLOODPLAIN_LEVELS - 1]
     da = overbank_area - a_9
-    w_9: np.float32 = floodplain_widths[NUM_FLOODPLAIN_LEVELS - 1]
+    w_9: np.float32 = floodplain_widths[row, NUM_FLOODPLAIN_LEVELS - 1]
     z: np.float32 = max(floodplain_side_slope_m_per_m, np.float32(0.0))
     disc = w_9 * w_9 + np.float32(4.0) * z * da
     delta_h = np.float32(2.0) * da / (w_9 + np.sqrt(max(disc, np.float32(0.0))))
@@ -495,7 +498,8 @@ def compute_overbank_depth_and_top_width(
 def compute_top_width_from_overbank_depth(
     overbank_depth_m: np.float32,
     bankfull_width_m: np.float32,
-    floodplain_widths: ArrayFloat32,
+    floodplain_widths: TwoDArrayFloat32,
+    row: int | np.uintp,
     side_slope_z: np.float32,
 ) -> np.float32:
     """Calculates channel top width at a given inundation depth above bankfull.
@@ -503,7 +507,8 @@ def compute_top_width_from_overbank_depth(
     Args:
         overbank_depth_m: Inundation depth above bankfull elevation (meters).
         bankfull_width_m: Bankfull channel width (meters).
-        floodplain_widths: 10-point cross-sectional widths at fixed depth levels (meters).
+        floodplain_widths: Table (reach, level) of 10-point cross-sectional widths at fixed depth levels (meters).
+        row: Row of the reach in the floodplain tables.
         side_slope_z: Valley side-slope ratio z (m/m horizontal:vertical).
 
     Returns:
@@ -515,7 +520,7 @@ def compute_top_width_from_overbank_depth(
     first_profile_depth_m: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[0]
     if overbank_depth_m <= first_profile_depth_m:
         frac: np.float32 = overbank_depth_m / first_profile_depth_m
-        return bankfull_width_m + frac * (floodplain_widths[0] - bankfull_width_m)
+        return bankfull_width_m + frac * (floodplain_widths[row, 0] - bankfull_width_m)
 
     for k in range(1, NUM_FLOODPLAIN_LEVELS):
         d_k: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[k]
@@ -524,8 +529,8 @@ def compute_top_width_from_overbank_depth(
             frac = (overbank_depth_m - previous_profile_depth_m) / (
                 d_k - previous_profile_depth_m
             )
-            return floodplain_widths[k - 1] + frac * (
-                floodplain_widths[k] - floodplain_widths[k - 1]
+            return floodplain_widths[row, k - 1] + frac * (
+                floodplain_widths[row, k] - floodplain_widths[row, k - 1]
             )
 
     deepest_profile_depth_m: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[
@@ -533,15 +538,19 @@ def compute_top_width_from_overbank_depth(
     ]
     extra_h: np.float32 = overbank_depth_m - deepest_profile_depth_m
     z: np.float32 = max(side_slope_z, np.float32(0.0))
-    return floodplain_widths[NUM_FLOODPLAIN_LEVELS - 1] + np.float32(2.0) * z * extra_h
+    return (
+        floodplain_widths[row, NUM_FLOODPLAIN_LEVELS - 1]
+        + np.float32(2.0) * z * extra_h
+    )
 
 
 @njit(inline="always", cache=NUMBA_CACHE)
 def compute_overbank_area_from_depth(
     overbank_depth_m: np.float32,
     bankfull_width_m: np.float32,
-    floodplain_areas: ArrayFloat32,
-    floodplain_widths: ArrayFloat32,
+    floodplain_areas: TwoDArrayFloat32,
+    floodplain_widths: TwoDArrayFloat32,
+    row: int | np.uintp,
     side_slope_z: np.float32,
 ) -> np.float32:
     """Calculates cross-sectional area above bankfull level at a given depth above bankfull.
@@ -555,8 +564,9 @@ def compute_overbank_area_from_depth(
     Args:
         overbank_depth_m: Water depth above bankfull level (meters).
         bankfull_width_m: Bankfull channel width (meters).
-        floodplain_areas: Cumulative cross-sectional areas at the 10 depth levels (m²).
-        floodplain_widths: Top widths at the 10 depth levels (meters).
+        floodplain_areas: Table (reach, level) of cumulative cross-sectional areas at the 10 depth levels (m²).
+        floodplain_widths: Table (reach, level) of top widths at the 10 depth levels (meters).
+        row: Row of the reach in the floodplain tables.
         side_slope_z: Valley side-slope ratio z (m/m horizontal:vertical).
 
     Returns:
@@ -569,6 +579,7 @@ def compute_overbank_area_from_depth(
         overbank_depth_m=overbank_depth_m,
         bankfull_width_m=bankfull_width_m,
         floodplain_widths=floodplain_widths,
+        row=row,
         side_slope_z=side_slope_z,
     )
 
@@ -579,13 +590,13 @@ def compute_overbank_area_from_depth(
                 h_prev: np.float32 = np.float32(0.0)
                 w_bot: np.float32 = bankfull_width_m
             else:
-                a_prev = floodplain_areas[k - 1]
+                a_prev = floodplain_areas[row, k - 1]
                 h_prev = FLOODPLAIN_PROFILE_DEPTHS_ARR[k - 1]
-                w_bot = floodplain_widths[k - 1]
+                w_bot = floodplain_widths[row, k - 1]
             dh_k: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[k] - h_prev
             dead_rate: np.float32 = max(
-                (floodplain_areas[k] - a_prev) / dh_k
-                - np.float32(0.5) * (w_bot + floodplain_widths[k]),
+                (floodplain_areas[row, k] - a_prev) / dh_k
+                - np.float32(0.5) * (w_bot + floodplain_widths[row, k]),
                 np.float32(0.0),
             )
             delta_h: np.float32 = overbank_depth_m - h_prev
@@ -598,8 +609,8 @@ def compute_overbank_area_from_depth(
     deepest_profile_depth_m: np.float32 = FLOODPLAIN_PROFILE_DEPTHS_ARR[
         NUM_FLOODPLAIN_LEVELS - 1
     ]
-    return floodplain_areas[NUM_FLOODPLAIN_LEVELS - 1] + np.float32(0.5) * (
-        floodplain_widths[NUM_FLOODPLAIN_LEVELS - 1] + top_width
+    return floodplain_areas[row, NUM_FLOODPLAIN_LEVELS - 1] + np.float32(0.5) * (
+        floodplain_widths[row, NUM_FLOODPLAIN_LEVELS - 1] + top_width
     ) * (overbank_depth_m - deepest_profile_depth_m)
 
 
@@ -609,8 +620,9 @@ def compute_floodplain_flow_section(
     bankfull_depth_m: np.float32,
     levee_depth_m: np.float32,
     bankfull_width_m: np.float32,
-    floodplain_areas: ArrayFloat32,
-    floodplain_widths: ArrayFloat32,
+    floodplain_areas: TwoDArrayFloat32,
+    floodplain_widths: TwoDArrayFloat32,
+    row: int | np.uintp,
     side_slope_z: np.float32,
 ) -> tuple[np.float32, np.float32]:
     """Calculates the flow area and wetted perimeter of the floodplain part of a section.
@@ -628,9 +640,10 @@ def compute_floodplain_flow_section(
         bankfull_depth_m: Channel depth when full to the top of its banks (meters).
         levee_depth_m: Depth from channel bed to levee crest (meters); equals bankfull_depth_m without levees.
         bankfull_width_m: Bankfull channel width (meters).
-        floodplain_areas: Cumulative cross-sectional areas of the width profile at the
+        floodplain_areas: Table (reach, level) of cumulative cross-sectional areas of the width profile at the
             10 depth levels (m²), without dead storage.
-        floodplain_widths: Top widths at the 10 depth levels (meters).
+        floodplain_widths: Table (reach, level) of top widths at the 10 depth levels (meters).
+        row: Row of the reach in the floodplain tables.
         side_slope_z: Valley side-slope ratio z (m/m horizontal:vertical).
 
     Returns:
@@ -647,12 +660,14 @@ def compute_floodplain_flow_section(
         bankfull_width_m=bankfull_width_m,
         floodplain_areas=floodplain_areas,
         floodplain_widths=floodplain_widths,
+        row=row,
         side_slope_z=side_slope_z,
     ) - compute_overbank_area_from_depth(
         overbank_depth_m=crest_above_bankfull,
         bankfull_width_m=bankfull_width_m,
         floodplain_areas=floodplain_areas,
         floodplain_widths=floodplain_widths,
+        row=row,
         side_slope_z=side_slope_z,
     )
     area: np.float32 = max(
@@ -665,6 +680,7 @@ def compute_floodplain_flow_section(
             overbank_depth_m=depth_above_bankfull,
             bankfull_width_m=bankfull_width_m,
             floodplain_widths=floodplain_widths,
+            row=row,
             side_slope_z=side_slope_z,
         )
         - bankfull_width_m,
@@ -703,7 +719,8 @@ def compute_top_width_from_depth(
     bankfull_depth_m: np.float32,
     bankfull_width_m: np.float32,
     shape_exponent: np.float32,
-    floodplain_widths: ArrayFloat32,
+    floodplain_widths: TwoDArrayFloat32,
+    row: int | np.uintp,
     side_slope_z: np.float32,
     levee_depth_m: np.float32,
 ) -> np.float32:
@@ -721,7 +738,8 @@ def compute_top_width_from_depth(
         bankfull_depth_m: Bankfull channel depth before floodplain spilling occurs (meters).
         bankfull_width_m: Main channel bankfull width (meters).
         shape_exponent: Channel cross-sectional shape exponent (dimensionless).
-        floodplain_widths: 10-point cross-sectional top widths at fixed depth levels (meters).
+        floodplain_widths: Table (reach, level) of 10-point cross-sectional top widths at fixed depth levels (meters).
+        row: Row of the reach in the floodplain tables.
         side_slope_z: Valley side-slope ratio z (m/m horizontal:vertical).
         levee_depth_m: Depth from channel bed to levee crest (meters); equals bankfull_depth_m without levees.
 
@@ -747,6 +765,7 @@ def compute_top_width_from_depth(
         overbank_depth_m=water_depth_m - bankfull_depth_m,
         bankfull_width_m=bankfull_width_m,
         floodplain_widths=floodplain_widths,
+        row=row,
         side_slope_z=side_slope_z,
     )
 

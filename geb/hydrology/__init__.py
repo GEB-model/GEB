@@ -468,8 +468,11 @@ class Hydrology(Data, Module):
                 discharge_m3_s_per_substep=self.routing.var.discharge_m3_s_per_substep
             )
 
-        if __debug__:
+        # the storage is checked in the water balance and can be reported (water balance
+        # and water circle reports), also when the checks are off
+        if __debug__ or "current_storage" in self.local_variables_to_report:
             current_storage: np.float64 = self.get_current_storage()
+        if __debug__:
             influx += over_abstraction_m3
             influx += total_inflow_m3
 

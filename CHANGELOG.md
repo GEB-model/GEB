@@ -1,4 +1,8 @@
 # dev
+- River surface: the river surface of the model grid is no longer smoothed. The smoothing moved river levels by metres around weirs and barrages, which put the groundwater stream level above the land in many lowland cells and placed channel beds and bank tops at the wrong level. Channels are still sized on a slope without these steps (`routing/river_slope_m_per_m`). `setup_river_surface` is merged into `setup_river_surface_profiles`. Also fixed the profiles where a tributary joins, which could raise a river by metres over many kilometres.
+- Groundwater: beside embanked rivers, river water that seeps into a full aquifer now leaves it at the land surface within the hour, instead of raising heads far above the land. Groundwater drainage and riverbed seepage are solved together every hour, and a full aquifer stores water by compression. MODFLOW now converges at a head change of 1 cm (was 1 mm), which is faster.
+- Snow: wet snow packs stay at 0 °C (rounding made about a fifth of them act as dry snow), rain on cold snow refreezes in the same hour, and sublimation uses the latent heat of sublimation.
+- Performance (Rhine-Meuse): routing is several times faster with unchanged results, and the land surface is about 3.5x faster with results changing at rounding level (fast-math flags `contract`, `arcp`, `reassoc`). Reporting values at many points is faster.
 
 # v1.0.1
 - On Mac, use workqueue threading layer (opentbb does not work there).

@@ -10,9 +10,12 @@ from geb.geb_types import (
     ArrayFloat32,
     ArrayFloat64,
     ArrayInt32,
+    ArrayInt64,
     TwoDArrayInt32,
+    TwoDArrayInt64,
 )
 from geb.numba_config import NUMBA_CACHE
+from geb.workflows.numba_thread_team import new_ranges
 
 __all__: list[str] = [
     "BOUNDARY_INTERNAL",
@@ -20,14 +23,21 @@ __all__: list[str] = [
     "BOUNDARY_OCEAN",
     "BOUNDARY_PIT",
     "InertialTopology",
+    "KINEMATIC_TREE_PARTS",
     "KinematicTopology",
     "RetentionCoupling",
     "RetentionLinks",
     "RoutingTopology",
+    "TeamRanges",
+    "TeamSchedule",
     "WaterbodyCoupling",
     "WaterbodyLinks",
     "build_routing_topology",
+    "build_team_schedule",
+    "check_kinematic_tree_parts",
     "compute_retention_routing",
+    "new_team_ranges",
+    "order_kinematic_trees",
 ]
 
 # Downstream boundary classification codes for hydrodynamic inertial reaches.
@@ -43,13 +53,20 @@ BOUNDARY_PIT: int = 2
 BOUNDARY_OCEAN: int = 3
 """Coastal terminal sink discharging into the ocean at sea level (0.0 m datum)."""
 
+# Number of parts into which the trees of kinematic reaches are divided for the
+# parallel kinematic step: several parts per thread, so that the threads get about
+# the same number of reaches whatever the number of threads.
+KINEMATIC_TREE_PARTS: int = 256
+
 
 class KinematicTopology(NamedTuple):
     """Encapsulates static topology and routing parameters for kinematic reaches.
 
     Attributes:
         n_kinematic: Number of reaches routed with kinematic wave.
-        n_kin_headwater: Number of kinematic headwater reaches (solvable in parallel).
+        part_offsets: Offsets of the parts of the parallel kinematic step: contiguous
+            ranges of whole trees of reaches (see order_kinematic_trees).
+        reaches_to_waterbody: Kinematic reaches that drain into a waterbody, ascending.
         kin_ds_reach: Downstream kinematic reach index per kinematic reach (-1 if none).
         kin_inflow_m3_s: Buffer accumulating upstream inflow discharges into kinematic reaches (m³/s).
         kin_ds_waterbody_id: Downstream waterbody ID per kinematic reach (-1 if none).
@@ -70,7 +87,8 @@ class KinematicTopology(NamedTuple):
     """
 
     n_kinematic: int
-    n_kin_headwater: int
+    part_offsets: ArrayInt32
+    reaches_to_waterbody: ArrayInt32
     kin_ds_reach: ArrayInt32
     kin_inflow_m3_s: ArrayFloat32
     kin_ds_waterbody_id: ArrayInt32
@@ -222,10 +240,128 @@ def get_downstream_bed_elevation(
     return ds_bed_elevation, interface_bed_elev_max
 
 
+def order_kinematic_trees(
+    ds_reach: ArrayInt32, n_parts: int
+) -> tuple[ArrayInt32, ArrayInt32]:
+    """Orders the kinematic reaches tree by tree and divides the trees into parts.
+
+    The kinematic reaches form many small trees, each draining into a local inertial
+    reach, a waterbody or out of the domain. Reaches of different trees do not exchange
+    water within the kinematic step, so parts made of whole trees can be routed at the
+    same time. With the trees stored one after the other, every part is one contiguous
+    range of reaches and the threads do not write to the same cache lines.
+
+    The trees are ordered by their outlet reach and the reaches of a tree keep their
+    order. The order of any two reaches of one tree, and of any two outlets, is therefore
+    the same as in the given order: sums over upstream reaches and over outlets (in
+    ascending index) add the same numbers in the same order.
+
+    Notes:
+        The topological order is not checked here: check_kinematic_tree_parts checks
+        it (and the parts) on the reordered reaches.
+
+    Args:
+        ds_reach: Downstream kinematic reach per kinematic reach (-1 if none); reaches
+            in topological order (downstream reach at a higher index).
+        n_parts: Largest number of parts.
+
+    Returns:
+        The new order (old index of every new position) and the offsets of the parts in
+        the new order (first reach of every part, then the number of reaches).
+
+    Raises:
+        ValueError: If n_parts is below 1.
+    """
+    if n_parts < 1:
+        raise ValueError(f"n_parts must be at least 1, but is {n_parts}.")
+    n: int = ds_reach.size
+    if n == 0:
+        return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
+    root: ArrayInt32 = _kinematic_tree_roots(ds_reach.astype(np.int32))
+    # stable sort: the reaches of a tree keep their order
+    order: ArrayInt32 = np.argsort(root, kind="stable").astype(np.int32)
+    sorted_root: ArrayInt32 = root[order]
+    tree_start: ArrayInt32 = np.flatnonzero(
+        np.concatenate(([True], sorted_root[1:] != sorted_root[:-1]))
+    ).astype(np.int32)
+    # cut between trees, at about equal numbers of reaches
+    targets: ArrayInt64 = (np.arange(1, n_parts) * (n / n_parts)).astype(np.int64)
+    cuts: ArrayInt32 = tree_start[
+        np.minimum(np.searchsorted(tree_start, targets), tree_start.size - 1)
+    ]
+    offsets: ArrayInt32 = np.unique(np.concatenate(([0], cuts, [n]))).astype(np.int32)
+    return order, offsets
+
+
+@njit(cache=NUMBA_CACHE)
+def _kinematic_tree_roots(ds_reach: ArrayInt32) -> ArrayInt32:
+    """Outlet reach of the tree of every kinematic reach.
+
+    Args:
+        ds_reach: Downstream kinematic reach per reach (-1 if none), topologically
+            ordered.
+
+    Returns:
+        Index of the most downstream kinematic reach of the tree of each reach.
+    """
+    n: int = ds_reach.size
+    root: ArrayInt32 = np.arange(n).astype(np.int32)
+    for i in range(n - 1, -1, -1):
+        if ds_reach[i] >= 0:
+            root[i] = root[ds_reach[i]]
+    return root
+
+
+def check_kinematic_tree_parts(
+    ds_reach: ArrayInt32,
+    part_offsets: ArrayInt32,
+    retention_basin_id: ArrayInt32,
+) -> None:
+    """Checks that the parts of the kinematic step can be routed at the same time.
+
+    The parallel kinematic step (_run_kinematic_step) gives every part to one thread.
+    That is only correct if no water moves between parts within the step.
+
+    Args:
+        ds_reach: Downstream kinematic reach per kinematic reach (-1 if none).
+        part_offsets: Offsets of the parts (see order_kinematic_trees).
+        retention_basin_id: Retention basin per kinematic reach (-1 if none).
+
+    Raises:
+        ValueError: If the parts do not cover all reaches, if a reach drains into a
+            reach before it or in another part, or if a retention basin is linked to
+            more than one kinematic reach.
+    """
+    n: int = ds_reach.size
+    if (
+        part_offsets.size < 1
+        or part_offsets[0] != 0
+        or part_offsets[-1] != n
+        or (np.diff(part_offsets) <= 0).any()
+    ):
+        raise ValueError("The parts of the kinematic step do not cover all reaches.")
+    reaches_with_ds: ArrayInt32 = np.flatnonzero(ds_reach >= 0).astype(np.int32)
+    ds_of_reaches: ArrayInt32 = ds_reach[reaches_with_ds]
+    if (ds_of_reaches <= reaches_with_ds).any() or (ds_of_reaches >= n).any():
+        raise ValueError("Kinematic reaches are not in topological order.")
+    part_of_reach: ArrayInt32 = (
+        np.searchsorted(part_offsets, np.arange(n), side="right") - 1
+    ).astype(np.int32)
+    if (part_of_reach[ds_of_reaches] != part_of_reach[reaches_with_ds]).any():
+        raise ValueError(
+            "The parts of the kinematic step do not hold whole trees of reaches."
+        )
+    basins: ArrayInt32 = retention_basin_id[retention_basin_id >= 0]
+    if np.unique(basins).size != basins.size:
+        raise ValueError(
+            "A retention basin is linked to more than one kinematic reach."
+        )
+
+
 def build_routing_topology(
     n_kinematic: int,
     n_inertial: int,
-    n_kin_headwater: int,
+    kin_part_offsets: ArrayInt32,
     upstream_matrix: TwoDArrayInt32,
     ds_node: ArrayInt32,
     bed_elevation_perm: ArrayFloat32,
@@ -256,7 +392,8 @@ def build_routing_topology(
     Args:
         n_kinematic: Number of kinematic reaches.
         n_inertial: Number of local inertial hydrodynamic reaches.
-        n_kin_headwater: Number of independent headwater reaches in the kinematic subdomain.
+        kin_part_offsets: Offsets of the parts of the parallel kinematic step: ranges of
+            whole trees of kinematic reaches (see order_kinematic_trees).
         upstream_matrix: Upstream connectivity matrix in permuted order.
         ds_node: Downstream node index array in permuted order.
         bed_elevation_perm: River reach bed elevations in permuted order (meters).
@@ -286,10 +423,6 @@ def build_routing_topology(
         raise ValueError("n_kinematic must be non-negative.")
     if n_inertial < 0:
         raise ValueError("n_inertial must be non-negative.")
-    if n_kin_headwater < 0 or n_kin_headwater > n_kinematic:
-        raise ValueError(
-            f"n_kin_headwater ({n_kin_headwater}) must be between 0 and n_kinematic ({n_kinematic})."
-        )
     if np.any(river_length_perm <= 0.0):
         raise ValueError("River channel lengths must be strictly positive.")
 
@@ -489,6 +622,16 @@ def build_routing_topology(
             elif 0 <= ds < n_kinematic:
                 kin_ds_reach[i] = ds
     kin_inflow_m3_s: ArrayFloat32 = np.zeros(n_kinematic, dtype=np.float32)
+    # The kinematic step routes the parts at the same time: no water may move between
+    # them within the step.
+    check_kinematic_tree_parts(
+        ds_reach=kin_ds_reach,
+        part_offsets=kin_part_offsets,
+        retention_basin_id=retention_node_id_perm[:n_kinematic],
+    )
+    kin_reaches_to_waterbody: ArrayInt32 = np.flatnonzero(kin_ds_wb_id != -1).astype(
+        np.int32
+    )
 
     # Step 9: Build CSR graph for upstream kinematic reaches feeding inertial reaches.
     # At the kinematic-inertial domain boundary, upstream kinematic reaches supply lateral
@@ -565,7 +708,8 @@ def build_routing_topology(
 
     kinematic_topology: KinematicTopology = KinematicTopology(
         n_kinematic=n_kinematic,
-        n_kin_headwater=n_kin_headwater,
+        part_offsets=kin_part_offsets.astype(np.int32),
+        reaches_to_waterbody=kin_reaches_to_waterbody,
         kin_ds_reach=kin_ds_reach,
         kin_inflow_m3_s=kin_inflow_m3_s,
         kin_ds_waterbody_id=kin_ds_wb_id,
@@ -594,6 +738,310 @@ def build_routing_topology(
         inertial_boundary_outflow_k=inertial_boundary_outflow_k,
         retention_links=retention_links,
         waterbody_links=waterbody_links,
+    )
+
+
+class TeamSchedule(NamedTuple):
+    """Work tables of the thread team of the local inertial substep kernel.
+
+    Each table lets the threads of the team share the work of one serial loop of the
+    substep while every value is computed exactly as in that serial loop, so the
+    result does not depend on the number of threads.
+
+    Attributes:
+        confluence_chain_ds_k: Per inertial reach, the downstream confluence reach
+            that limits the outflow of this (confluence) reach earlier in the
+            confluence order, or -1. The confluence limiter of a reach uses its own
+            outflow, so such a reach first recomputes the limit of that downstream
+            confluence (and of its downstream confluence, and so on).
+        max_confluence_chain_length: Length of the longest such chain.
+        waterbody_group_offsets: Offsets of the waterbody groups in
+            waterbody_group_wb_id (number of groups + 1).
+        waterbody_group_wb_id: Waterbodies of each group. A group holds the
+            waterbodies that release into the same reach, in the order of their
+            first outflow link (a waterbody releases through its first link only);
+            each other waterbody is a group of its own. The groups are in the order
+            of their home reach: the reach that receives the releases, otherwise
+            the first reach flowing into the waterbody (reach 0 if none).
+        waterbody_group_target_k: Reach that receives the releases of each group
+            (-1 if none).
+        waterbody_group_reach_offsets: Per reach, the first waterbody group whose
+            home reach it is (number of reaches + 1). The thread that handles
+            reaches a to b handles groups waterbody_group_reach_offsets[a] to
+            waterbody_group_reach_offsets[b], so every group has one thread, for
+            any division of the reaches.
+        waterbody_inflow_offsets: Offsets of the reaches flowing into each
+            waterbody in waterbody_inflow_reach_k (number of waterbodies + 1).
+        waterbody_inflow_reach_k: Reaches flowing into each waterbody, in link order.
+        retention_link_order: Retention links in the order of their reach, so that
+            the links of one thread lie close together in the network. Every link
+            has its own reach and its own basin (build_team_schedule checks this),
+            so the links can be routed by any thread in any order.
+        retention_link_confluence: Per retention link, the index (in
+            confluence_reach_k) of the confluence directly downstream of the reach
+            of the link, or -1 if there is none. The inflow limit of that confluence
+            is applied to the reach by the thread that routes the link, just before
+            the link, so that the limits and the retention links can run in one
+            phase.
+        is_retention_reach: Per reach, whether it has a retention link. The
+            confluence limits skip these reaches (see retention_link_confluence).
+    """
+
+    confluence_chain_ds_k: ArrayInt32
+    max_confluence_chain_length: int
+    waterbody_group_offsets: ArrayInt32
+    waterbody_group_wb_id: ArrayInt32
+    waterbody_group_target_k: ArrayInt32
+    waterbody_group_reach_offsets: ArrayInt32
+    waterbody_inflow_offsets: ArrayInt32
+    waterbody_inflow_reach_k: ArrayInt32
+    retention_link_order: ArrayInt32
+    retention_link_confluence: ArrayInt32
+    is_retention_reach: ArrayBool
+
+
+class TeamRanges(NamedTuple):
+    """Shares of the threads of the team in each phase of a substep.
+
+    Each array has shape (2, number of threads + 1): thread t handles items
+    bounds[p, t] to bounds[p, t + 1] in the substeps of parity p (see new_ranges).
+    The kernel moves the bounds towards equal busy times while it runs, each phase
+    by itself, and leaves the latest bounds in row 0, so that the next call starts
+    balanced. The results do not depend on the bounds.
+
+    Attributes:
+        momentum: Bounds over the reaches in the momentum phase.
+        confluence: Bounds over the confluences.
+        retention: Bounds over the retention links (in retention_link_order).
+        continuity: Bounds over the reaches in the continuity phase.
+    """
+
+    momentum: TwoDArrayInt64
+    confluence: TwoDArrayInt64
+    retention: TwoDArrayInt64
+    continuity: TwoDArrayInt64
+
+
+def _offsets_from_groups(groups: list[list[int]]) -> tuple[ArrayInt32, ArrayInt32]:
+    """Flattens a list of groups into offsets and members.
+
+    Args:
+        groups: Members of each group.
+
+    Returns:
+        Offsets (number of groups + 1) and the concatenated members.
+    """
+    offsets: ArrayInt32 = np.zeros(len(groups) + 1, dtype=np.int32)
+    offsets[1:] = np.cumsum([len(group) for group in groups])
+    members: ArrayInt32 = np.array(
+        [member for group in groups for member in group], dtype=np.int32
+    )
+    return offsets, members
+
+
+def build_team_schedule(
+    topology: InertialTopology,
+    waterbody_links: WaterbodyLinks,
+    retention_links: RetentionLinks,
+    n_waterbodies: int,
+    n_retention_basins: int,
+) -> TeamSchedule:
+    """Builds the work tables of the thread team of the local inertial substep kernel.
+
+    Args:
+        topology: Connectivity of the inertial reaches.
+        waterbody_links: Links between inertial reaches and waterbodies.
+        retention_links: Links between inertial reaches and retention basins.
+        n_waterbodies: Number of waterbodies.
+        n_retention_basins: Number of retention basins.
+
+    Returns:
+        The work tables.
+
+    Raises:
+        ValueError: If a link refers to a reach, waterbody or retention basin that
+            does not exist, if a retention basin is linked to more than one inertial
+            reach, or if an inertial reach is linked to more than one retention
+            basin.
+    """
+    n_inertial: int = topology.ds_inertial_k.size
+    for name, reaches in (
+        ("lake_outflow_target_k", waterbody_links.lake_outflow_target_k),
+        ("inertial_wb_ds_k", waterbody_links.inertial_wb_ds_k),
+        ("inertial_retention_k", retention_links.inertial_retention_k),
+    ):
+        if reaches.size and (reaches.min() < 0 or reaches.max() >= n_inertial):
+            raise ValueError(f"{name} refers to a reach outside 0..{n_inertial - 1}.")
+    for name, waterbodies in (
+        ("lake_outflow_wb_id", waterbody_links.lake_outflow_wb_id),
+        ("inertial_wb_ds_id", waterbody_links.inertial_wb_ds_id),
+    ):
+        if waterbodies.size and (
+            waterbodies.min() < 0 or waterbodies.max() >= n_waterbodies
+        ):
+            raise ValueError(
+                f"{name} refers to a waterbody outside 0..{n_waterbodies - 1}."
+            )
+    basin_of_link: ArrayInt32 = retention_links.inertial_retention_id
+    if basin_of_link.size and (
+        basin_of_link.min() < 0 or basin_of_link.max() >= n_retention_basins
+    ):
+        raise ValueError(
+            "inertial_retention_id refers to a retention basin outside "
+            f"0..{n_retention_basins - 1}."
+        )
+    # The threads route the retention links independently of each other, which is
+    # only correct when no two links share a basin or a reach.
+    if np.unique(basin_of_link).size != basin_of_link.size:
+        raise ValueError("A retention basin is linked to more than one inertial reach.")
+    reach_of_link: ArrayInt32 = retention_links.inertial_retention_k
+    if np.unique(reach_of_link).size != reach_of_link.size:
+        raise ValueError(
+            "An inertial reach is linked to more than one retention basin."
+        )
+
+    # Confluences: the limiter of confluence d scales the outflow of its upstream
+    # reaches. When such an upstream reach is itself a confluence that comes later
+    # in the confluence order, its own limiter sees the scaled outflow.
+    confluence_reach_k: ArrayInt32 = topology.confluence_reach_k
+    position: ArrayInt32 = np.full(n_inertial, -1, dtype=np.int32)
+    position[confluence_reach_k] = np.arange(confluence_reach_k.size, dtype=np.int32)
+    confluence_chain_ds_k: ArrayInt32 = np.full(n_inertial, -1, dtype=np.int32)
+    # Index of the confluence directly downstream of each reach (-1 if none).
+    downstream_confluence: ArrayInt32 = np.full(n_inertial, -1, dtype=np.int32)
+    for downstream_position, downstream_k in enumerate(confluence_reach_k):
+        upstream_reach_k: int = int(topology.inertial_up_reach_idx[downstream_k])
+        upstream_reaches: list[int]
+        if upstream_reach_k >= 0:
+            upstream_reaches = [upstream_reach_k]
+        elif upstream_reach_k < -1:
+            upstream_reaches = topology.inertial_up_indices[
+                -upstream_reach_k - 2 : topology.inertial_up_offsets[downstream_k + 1]
+            ].tolist()
+        else:
+            upstream_reaches = []
+        for reach_k in upstream_reaches:
+            downstream_confluence[reach_k] = downstream_position
+            if position[reach_k] > downstream_position:
+                confluence_chain_ds_k[reach_k] = downstream_k
+    # Chain lengths in confluence order: the downstream confluence comes first.
+    chain_length: ArrayInt32 = np.zeros(n_inertial, dtype=np.int32)
+    for reach_k in confluence_reach_k:
+        chain_downstream_k: int = int(confluence_chain_ds_k[reach_k])
+        if chain_downstream_k >= 0:
+            chain_length[reach_k] = chain_length[chain_downstream_k] + 1
+    max_confluence_chain_length: int = int(chain_length.max(initial=0))
+
+    # Waterbodies release through their first outflow link only (the release is
+    # then used up); group them by the reach that receives the release.
+    first_link_of_waterbody: dict[int, int] = {}
+    for link_idx, wb_id in enumerate(waterbody_links.lake_outflow_wb_id.tolist()):
+        first_link_of_waterbody.setdefault(wb_id, link_idx)
+    waterbodies_per_target: dict[int, list[int]] = {}
+    for link_idx in sorted(first_link_of_waterbody.values()):
+        target_k: int = int(waterbody_links.lake_outflow_target_k[link_idx])
+        waterbodies_per_target.setdefault(target_k, []).append(
+            int(waterbody_links.lake_outflow_wb_id[link_idx])
+        )
+    waterbody_groups: list[list[int]] = list(waterbodies_per_target.values())
+    group_targets: list[int] = list(waterbodies_per_target.keys())
+    for wb_id in range(n_waterbodies):
+        if wb_id not in first_link_of_waterbody:
+            waterbody_groups.append([wb_id])
+            group_targets.append(-1)
+
+    # Reaches flowing into each waterbody, in link order.
+    inflow_order: ArrayInt32 = np.argsort(
+        waterbody_links.inertial_wb_ds_id, kind="stable"
+    ).astype(np.int32)
+    waterbody_inflow_offsets: ArrayInt32 = np.zeros(n_waterbodies + 1, dtype=np.int32)
+    waterbody_inflow_offsets[1:] = np.cumsum(
+        np.bincount(waterbody_links.inertial_wb_ds_id, minlength=n_waterbodies)
+    )
+    waterbody_inflow_reach_k: ArrayInt32 = waterbody_links.inertial_wb_ds_k[
+        inflow_order
+    ].astype(np.int32)
+
+    # The groups in the order of their home reach, so that the thread of a range of
+    # reaches has the waterbodies that release into or receive from these reaches.
+    group_home_reaches: list[int] = []
+    for group, target_k in zip(waterbody_groups, group_targets):
+        first_inflow: int = int(waterbody_inflow_offsets[group[0]])
+        if target_k >= 0:
+            group_home_reaches.append(target_k)
+        elif waterbody_inflow_offsets[group[0] + 1] > first_inflow:
+            group_home_reaches.append(int(waterbody_inflow_reach_k[first_inflow]))
+        else:
+            group_home_reaches.append(0)
+    group_order: list[int] = sorted(
+        range(len(waterbody_groups)), key=group_home_reaches.__getitem__
+    )
+    waterbody_group_offsets: ArrayInt32
+    waterbody_group_wb_id: ArrayInt32
+    waterbody_group_offsets, waterbody_group_wb_id = _offsets_from_groups(
+        [waterbody_groups[group_idx] for group_idx in group_order]
+    )
+    waterbody_group_reach_offsets: ArrayInt32 = np.searchsorted(
+        np.array([group_home_reaches[group_idx] for group_idx in group_order]),
+        np.arange(n_inertial + 1),
+    ).astype(np.int32)
+
+    # The retention links in the order of their reach (the reaches are in stream
+    # order), so that the links of one thread lie close together in the network.
+    retention_link_order: ArrayInt32 = np.argsort(reach_of_link, kind="stable").astype(
+        np.int32
+    )
+    # The confluence limit on the reach of a link is applied with the link.
+    is_retention_reach: ArrayBool = np.zeros(n_inertial, dtype=np.bool_)
+    is_retention_reach[reach_of_link] = True
+    retention_link_confluence: ArrayInt32 = downstream_confluence[reach_of_link].astype(
+        np.int32
+    )
+
+    return TeamSchedule(
+        confluence_chain_ds_k=confluence_chain_ds_k,
+        max_confluence_chain_length=max_confluence_chain_length,
+        waterbody_group_offsets=waterbody_group_offsets,
+        waterbody_group_wb_id=waterbody_group_wb_id,
+        waterbody_group_target_k=np.array(
+            [group_targets[group_idx] for group_idx in group_order], dtype=np.int32
+        ),
+        waterbody_group_reach_offsets=waterbody_group_reach_offsets,
+        waterbody_inflow_offsets=waterbody_inflow_offsets,
+        waterbody_inflow_reach_k=waterbody_inflow_reach_k,
+        retention_link_order=retention_link_order,
+        retention_link_confluence=retention_link_confluence,
+        is_retention_reach=is_retention_reach,
+    )
+
+
+def new_team_ranges(
+    topology: InertialTopology, schedule: TeamSchedule, n_threads: int
+) -> TeamRanges:
+    """Creates the shares of a team of n_threads threads, all equal.
+
+    Keep the result with the schedule and pass it to every call of
+    run_inertial_substeps: the kernel balances the shares while it runs.
+
+    Args:
+        topology: Connectivity of the inertial reaches.
+        schedule: Work tables of the team, from build_team_schedule.
+        n_threads: Number of threads of the team.
+
+    Returns:
+        The shares.
+
+    Raises:
+        ValueError: If n_threads is below 1.
+    """
+    if n_threads < 1:
+        raise ValueError(f"A thread team needs at least 1 thread, got {n_threads}.")
+    n_inertial: int = topology.ds_inertial_k.size
+    return TeamRanges(
+        momentum=new_ranges(n_inertial, n_threads),
+        confluence=new_ranges(topology.confluence_reach_k.size, n_threads),
+        retention=new_ranges(schedule.retention_link_order.size, n_threads),
+        continuity=new_ranges(n_inertial, n_threads),
     )
 
 
