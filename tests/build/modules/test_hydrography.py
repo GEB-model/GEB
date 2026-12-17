@@ -19,6 +19,7 @@ from geb.build.modules.hydrography import (
     _downstream_segment,
     _extract_1sec_subgrid,
     _flooded_subpixels,
+    _permanent_waterbody_ids,
     _segment_network,
     _shared_flood_from_rivers,
     _upstream_segments,
@@ -31,6 +32,23 @@ from geb.build.modules.hydrography import (
     river_cell_surface_elevation,
 )
 from geb.hydrology.routing.river_surface import width_profile_areas_m2
+from geb.hydrology.waterbodies import LAKE, OFF, RESERVOIR
+
+
+def test_permanent_waterbody_ids() -> None:
+    """Keep slopes for disabled waterbodies and reservoirs before construction."""
+    waterbodies: pd.DataFrame = pd.DataFrame(
+        {
+            "waterbody_id": [1, 2, 3, 4, 5],
+            "waterbody_type": [LAKE, RESERVOIR, RESERVOIR, OFF, RESERVOIR],
+            "gdw_construction_year": [1990, 1990, np.nan, 0, 0],
+        }
+    )
+    assert _permanent_waterbody_ids(waterbodies).tolist() == [1, 3, 5]
+    legacy: pd.DataFrame = waterbodies.drop(columns="gdw_construction_year")
+    assert _permanent_waterbody_ids(legacy).tolist() == [1, 2, 3, 5]
+    with pytest.raises(KeyError, match="waterbody_type"):
+        _permanent_waterbody_ids(legacy.drop(columns="waterbody_type"))
 
 
 def test_calculate_stream_length_high_res_diagonal() -> None:
@@ -537,7 +555,7 @@ def test_setup_floodplains_method() -> None:
     mock_model.grid = {
         "idxs_outflow": idxs_outflow,
         "routing/river_ids": river_ids,
-        "routing/dem_water_surface_elevation_m": xr.DataArray(
+        "routing/river_surface_elevation_m": xr.DataArray(
             np.array([[np.nan, 4.0], [np.nan, 2.0]], dtype=np.float32),
             coords=cell_area.coords,
             dims=cell_area.dims,

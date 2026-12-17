@@ -16,12 +16,11 @@ def test_waterbody_input_migration(
     Args:
         monkeypatch: Fixture for fixing the target package version.
     """
-    monkeypatch.setattr(version_updates, "__version__", "1.0.0rc2")
+    monkeypatch.setattr(version_updates, "__version__", "1.0.1")
     expected_methods: list[str] = [
         "setup_waterbodies",
         "setup_river_surface_profiles",
         "setup_floodplains",
-        "setup_river_surface",
         "setup_discharge_observations",
     ]
     builder: Mock = Mock()

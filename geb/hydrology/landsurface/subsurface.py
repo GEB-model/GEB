@@ -231,11 +231,11 @@ class LandSurfaceSubsurface:
         """
         land_use_type = self.HRU.var.land_use_type
         is_cropland = self.HRU.var.land_owners != -1
-        topsoil_thickness_m = self.HRU.var.soil_layer_height_m[:, :3]
-        topsoil_clay_percentage = (
+        topsoil_thickness_m: TwoDArrayFloat32 = self.HRU.var.soil_layer_height_m[:, :3]
+        topsoil_clay_percentage: ArrayFloat32 = (
             self.HRU.var.clay_percentage[:, :3] * topsoil_thickness_m
         ).sum(axis=1) / topsoil_thickness_m.sum(axis=1)
-        topsoil_bulk_density_kg_per_dm3 = (
+        topsoil_bulk_density_kg_per_dm3: ArrayFloat32 = (
             self.HRU.var.bulk_density_kg_per_dm3[:, :3] * topsoil_thickness_m
         ).sum(axis=1) / topsoil_thickness_m.sum(axis=1)
         # Every farmer-owned land unit counts as arable (LUT2 in Jarvis et al., 2013).

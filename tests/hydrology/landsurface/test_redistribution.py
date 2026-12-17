@@ -1,6 +1,7 @@
 """Tests for the Ross soil water redistribution scheme in the GEB land surface hydrology module."""
 
 from pathlib import Path
+from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -10,9 +11,10 @@ from geb.hydrology.landsurface.constants import N_SOIL_LAYERS, REGOLITH_LAYER_IN
 from geb.hydrology.landsurface.redistribution import (
     calculate_capillary_rise_and_percolation_parameters,
     calculate_saturated_matric_flux_potential,
-    distribute_soil_water_ross,
+    distribute_soil_water_ross as distribute_soil_water_ross_with_soil_constants,
     fill_soil_below_water_table,
     set_hillslope_interflow,
+    set_redistribution_soil_constants,
 )
 
 from ...testconfig import output_folder
@@ -22,6 +24,108 @@ output_folder_ross_scenarios.mkdir(exist_ok=True, parents=True)
 
 output_folder_redistribution: Path = output_folder / "redistribution"
 output_folder_redistribution.mkdir(exist_ok=True, parents=True)
+
+
+def get_redistribution_soil_constants(
+    soil_layer_height_m: np.ndarray,
+    lambda_: np.ndarray,
+    water_content_specific_retention_m: np.ndarray,
+    water_content_residual_m: np.ndarray,
+    water_content_saturated_m: np.ndarray,
+    interflow_structural_depth_m: np.float32,
+) -> dict[str, np.ndarray]:
+    """The soil constants of distribute_soil_water_ross, as the land surface model sets them.
+
+    Args:
+        soil_layer_height_m: Thickness per layer (m).
+        lambda_: Brooks-Corey pore size distribution index per layer (-).
+        water_content_specific_retention_m: Specific retention per layer (m).
+        water_content_residual_m: Residual water content per layer (m).
+        water_content_saturated_m: Water content at saturation per layer (m).
+        interflow_structural_depth_m: e-folding depth of the soil structure (m).
+
+    Returns:
+        The five constant arrays, by argument name of distribute_soil_water_ross.
+    """
+    constants: dict[str, np.ndarray] = {
+        name: np.full(N_SOIL_LAYERS, np.nan, dtype=np.float32)
+        for name in (
+            "structure_decay_at_layer_centre",
+            "structure_decay_at_layer_bottom",
+            "pore_size_index",
+            "inverse_lambda",
+            "retention_saturation",
+        )
+    }
+    set_redistribution_soil_constants(
+        soil_layer_height_m=soil_layer_height_m,
+        lambda_=lambda_,
+        water_content_specific_retention_m=water_content_specific_retention_m,
+        water_content_residual_m=water_content_residual_m,
+        water_content_saturated_m=water_content_saturated_m,
+        interflow_structural_depth_m=interflow_structural_depth_m,
+        **constants,
+    )
+    return constants
+
+
+def distribute_soil_water_ross(
+    *, interflow_structural_depth_m: np.float32, **kwargs: Any
+) -> tuple[np.float32, ...]:
+    """Run distribute_soil_water_ross with the soil constants of the given soil.
+
+    Args:
+        interflow_structural_depth_m: e-folding depth of the soil structure (m).
+        **kwargs: The other arguments of distribute_soil_water_ross.
+
+    Returns:
+        The results of distribute_soil_water_ross.
+    """
+    return distribute_soil_water_ross_with_soil_constants(
+        **kwargs,
+        **get_redistribution_soil_constants(
+            soil_layer_height_m=kwargs["soil_layer_height"],
+            lambda_=kwargs["lambda_"],
+            water_content_specific_retention_m=kwargs[
+                "water_content_specific_retention_m"
+            ],
+            water_content_residual_m=kwargs["water_content_residual_m"],
+            water_content_saturated_m=kwargs["water_content_saturated_m"],
+            interflow_structural_depth_m=interflow_structural_depth_m,
+        ),
+    )
+
+
+def test_set_redistribution_soil_constants() -> None:
+    """The soil constants follow from the layer depths, lambda and the retention."""
+    height = np.array([0.05, 0.10, 0.15, 0.30, 0.40, 1.00, 2.00], dtype=np.float32)
+    assert height.size == N_SOIL_LAYERS
+    lambda_ = np.linspace(0.2, 0.5, N_SOIL_LAYERS, dtype=np.float32)
+    residual = (0.05 * height).astype(np.float32)
+    saturated = (0.45 * height).astype(np.float32)
+    retention = (0.25 * height).astype(np.float32)
+    constants = get_redistribution_soil_constants(
+        soil_layer_height_m=height,
+        lambda_=lambda_,
+        water_content_specific_retention_m=retention,
+        water_content_residual_m=residual,
+        water_content_saturated_m=saturated,
+        interflow_structural_depth_m=np.float32(2.0),
+    )
+    bottom_m = np.cumsum(height.astype(np.float64))
+    centre_m = bottom_m - 0.5 * height
+    np.testing.assert_allclose(
+        constants["structure_decay_at_layer_centre"], np.exp(-centre_m / 2.0), rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        constants["structure_decay_at_layer_bottom"], np.exp(-bottom_m / 2.0), rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        constants["pore_size_index"], 3.0 + 2.0 / lambda_, rtol=1e-6
+    )
+    np.testing.assert_allclose(constants["inverse_lambda"], 1.0 / lambda_, rtol=1e-6)
+    # (0.25 - 0.05) / (0.45 - 0.05)
+    np.testing.assert_allclose(constants["retention_saturation"], 0.5, rtol=1e-5)
 
 
 def test_distribute_soil_water_ross_basic() -> None:
@@ -2309,7 +2413,10 @@ def _hillslope_interflow(
         height,
         np.full(N_SOIL_LAYERS, conductivity, dtype=np.float32),
         np.float32(structural_conductivity_m_per_s),
-        np.float32(2.0),
+        # structure decay at the layer centres, structural depth 2 m
+        np.exp(
+            -(np.cumsum(height) - np.float32(0.5) * height) / np.float32(2.0)
+        ).astype(np.float32),
         np.float32(slope),
         np.float32(200.0),
         np.float32(100.0),  # water table far below the soil
@@ -2508,7 +2615,8 @@ def test_field_drains_take_perched_water_above_drain_depth() -> None:
             height,
             np.full(N_SOIL_LAYERS, conductivity, dtype=np.float32),
             np.float32(0.0),
-            np.float32(2.0),
+            # structure decay at the layer centres (no structure here)
+            np.ones(N_SOIL_LAYERS, dtype=np.float32),
             np.float32(0.01),
             np.float32(200.0),
             np.float32(100.0),

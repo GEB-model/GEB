@@ -1,3 +1,18 @@
+# dev
+- Build river slopes for dated GDW reservoirs so their cells can route water before construction.
+- River surface: the river surface of the model grid is no longer smoothed. The smoothing moved river levels by metres around weirs and barrages, which put the groundwater stream level above the land in many lowland cells and placed channel beds and bank tops at the wrong level. Channels are still sized on a slope without these steps (`routing/river_slope_m_per_m`). `setup_river_surface` is merged into `setup_river_surface_profiles`. Also fixed the profiles where a tributary joins, which could raise a river by metres over many kilometres.
+- Groundwater: beside embanked rivers, river water that seeps into a full aquifer now leaves it at the land surface within the hour, instead of raising heads far above the land. Groundwater drainage and riverbed seepage are solved together every hour, and a full aquifer stores water by compression. MODFLOW now converges at a head change of 1 cm (was 1 mm), which is faster.
+- Snow: wet snow packs stay at 0 °C (rounding made about a fifth of them act as dry snow), rain on cold snow refreezes in the same hour, and sublimation uses the latent heat of sublimation.
+- Performance (Rhine-Meuse): routing is several times faster with unchanged results, and the land surface is about 3.5x faster with results changing at rounding level (fast-math flags `contract`, `arcp`, `reassoc`). Reporting values at many points is faster.
+
+# v1.0.1
+- On Mac, use workqueue threading layer (opentbb does not work there).
+- Fixed temporary zarr files never being deleted from the system temporary folder (`$TMPDIR`)
+- Make Zenodo adapters more efficient by making less range requests.
+- SFINCS writes far fewer files: simulation folders are removed after a successful run (keep them with the new option `hazards.floods.SFINCS.keep_simulation_files`, also needed for `hydrodynamics.animate_flood`), and `sfincs_his.nc`, the `gis/` folder and figures (unless `write_figures` is true) are no longer written.
+- MERIT Hydro is now distributed through a password-protected Dropbox folder. When MERIT Hydro tiles are missing, `geb build` now explains how to get the files through Dropbox manually.
+- Security: removed the workflow that auto-approved documentation-only pull requests; all pull requests now need a review.
+
 # v1.0.0rc2
 - Repair invalid karst polygons before dissolving them in the equal-area grid, including geometry from older caches.
 - Reduce DEM memory use for regional floodplain builds by reading only the overlapping window.

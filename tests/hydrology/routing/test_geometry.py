@@ -70,9 +70,16 @@ class DummyGrid:
     def load2d(self, *args: Any, **kwargs: Any) -> np.ndarray:
         """Mock loading 2D raster data.
 
+        Args:
+            *args: The file to load first; "dummy_slope" for the river slope.
+            **kwargs: Ignored.
+
         Returns:
-            Dummy 2D float32 array.
+            Dummy 2D float32 array: the minimum river slope for the river slope,
+            zeros for every other file.
         """
+        if args and args[0] == "dummy_slope":
+            return np.full(self.n, 1e-4, dtype=np.float32)
         return np.zeros(self.n, dtype=np.float32)
 
     def load3d(self, path: Any, *args: Any, **kwargs: Any) -> np.ndarray:
@@ -215,8 +222,9 @@ def test_compute_overbank_depth_and_top_width() -> None:
     h, w = compute_overbank_depth_and_top_width(
         overbank_area=np.float32(20.0),
         bankfull_width_m=bankfull_width_m,
-        floodplain_areas=areas,
-        floodplain_widths=widths,
+        floodplain_areas=areas[np.newaxis],
+        floodplain_widths=widths[np.newaxis],
+        row=0,
         floodplain_side_slope_m_per_m=np.float32(2.0),
     )
     assert np.isclose(h, expected_h, atol=1e-3)
@@ -228,8 +236,9 @@ def test_compute_overbank_depth_and_top_width() -> None:
     h, w = compute_overbank_depth_and_top_width(
         overbank_area=np.float32(20.0),
         bankfull_width_m=bankfull_width_m,
-        floodplain_areas=areas,
-        floodplain_widths=widths,
+        floodplain_areas=areas[np.newaxis],
+        floodplain_widths=widths[np.newaxis],
+        row=0,
         floodplain_side_slope_m_per_m=np.float32(2.0),
     )
     assert np.isclose(w, 50.0 + 4.0 * expected_h, atol=0.2)
@@ -238,8 +247,9 @@ def test_compute_overbank_depth_and_top_width() -> None:
     h_zero, _ = compute_overbank_depth_and_top_width(
         overbank_area=np.float32(0.0),
         bankfull_width_m=bankfull_width_m,
-        floodplain_areas=areas,
-        floodplain_widths=widths,
+        floodplain_areas=areas[np.newaxis],
+        floodplain_widths=widths[np.newaxis],
+        row=0,
         floodplain_side_slope_m_per_m=np.float32(2.0),
     )
     assert h_zero == 0.0
@@ -250,8 +260,9 @@ def test_compute_overbank_depth_and_top_width() -> None:
     h, w = compute_overbank_depth_and_top_width(
         overbank_area=np.float32(20.0),
         bankfull_width_m=bankfull_width_m,
-        floodplain_areas=areas,
-        floodplain_widths=widths,
+        floodplain_areas=areas[np.newaxis],
+        floodplain_widths=widths[np.newaxis],
+        row=0,
         floodplain_side_slope_m_per_m=np.float32(4.0),
     )
     assert np.isclose(h, expected_h, atol=1e-3)
@@ -641,8 +652,8 @@ class DummyModel:
                 "routing/floodplain_profile_widths_m": "dummy",
                 "routing/floodplain_storage_areas_m2_per_m": "dummy_storage",
                 "routing/floodplain_side_slope_m_per_m": "dummy",
-                "routing/dem_water_surface_elevation_m": "dummy",
                 "routing/river_surface_elevation_m": "dummy",
+                "routing/river_slope_m_per_m": "dummy_slope",
             }
         }
         self.grid = DummyGrid()
@@ -1085,6 +1096,8 @@ def test_routing_set_router_estimates_width_from_simulated_q2(
         var = DummyGridVar()
 
         def load2d(self, *args: Any, **kwargs: Any) -> np.ndarray:
+            if args and args[0] == "dummy_slope":
+                return np.full(2, 1e-4, dtype=np.float32)
             return np.zeros(2, dtype=np.float32)
 
         def load3d(self, path: Any, *args: Any, **kwargs: Any) -> np.ndarray:
@@ -2479,7 +2492,12 @@ def test_compute_overbank_depth_and_top_width_10_point_profile() -> None:
 
     # Zero or negative area -> inbank
     h_zero, w_zero = compute_overbank_depth_and_top_width(
-        np.float32(0.0), bankfull_width_m, areas, fp_widths, side_slope_z
+        np.float32(0.0),
+        bankfull_width_m,
+        areas[np.newaxis],
+        fp_widths[np.newaxis],
+        0,
+        side_slope_z,
     )
     assert h_zero == 0.0
     assert w_zero == bankfull_width_m
@@ -2487,7 +2505,12 @@ def test_compute_overbank_depth_and_top_width_10_point_profile() -> None:
     # Exactly at each depth level k, depth must be depths[k] and top width fp_widths[k]
     for k in range(10):
         h_k, w_k = compute_overbank_depth_and_top_width(
-            areas[k], bankfull_width_m, areas, fp_widths, side_slope_z
+            areas[k],
+            bankfull_width_m,
+            areas[np.newaxis],
+            fp_widths[np.newaxis],
+            0,
+            side_slope_z,
         )
         assert np.isclose(h_k, depths[k], rtol=1e-5)
         assert np.isclose(w_k, fp_widths[k], rtol=1e-5)
@@ -2495,7 +2518,12 @@ def test_compute_overbank_depth_and_top_width_10_point_profile() -> None:
     # Shallow overbank flow between 0 and level 0 (e.g. h in (0, 0.1))
     mid_area_0 = areas[0] * np.float32(0.5)
     h_mid_0, w_mid_0 = compute_overbank_depth_and_top_width(
-        mid_area_0, bankfull_width_m, areas, fp_widths, side_slope_z
+        mid_area_0,
+        bankfull_width_m,
+        areas[np.newaxis],
+        fp_widths[np.newaxis],
+        0,
+        side_slope_z,
     )
     assert 0.0 < h_mid_0 < depths[0]
     assert bankfull_width_m < w_mid_0 < fp_widths[0]
@@ -2503,7 +2531,12 @@ def test_compute_overbank_depth_and_top_width_10_point_profile() -> None:
     # Extreme flood beyond 5.0m
     extreme_area = areas[9] + np.float32(100.0)
     h_ext, w_ext = compute_overbank_depth_and_top_width(
-        extreme_area, bankfull_width_m, areas, fp_widths, side_slope_z
+        extreme_area,
+        bankfull_width_m,
+        areas[np.newaxis],
+        fp_widths[np.newaxis],
+        0,
+        side_slope_z,
     )
     assert h_ext > 5.0
     assert w_ext > fp_widths[9]
@@ -2935,7 +2968,8 @@ def test_compute_top_width_from_depth() -> None:
         levee_depth_m=bankfull_depth,
         bankfull_width_m=bankfull_width,
         shape_exponent=shape_exponent,
-        floodplain_widths=fp_widths,
+        floodplain_widths=fp_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
     ) == np.float32(0.0)
     assert compute_top_width_from_depth(
@@ -2944,7 +2978,8 @@ def test_compute_top_width_from_depth() -> None:
         levee_depth_m=bankfull_depth,
         bankfull_width_m=bankfull_width,
         shape_exponent=shape_exponent,
-        floodplain_widths=fp_widths,
+        floodplain_widths=fp_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
     ) == np.float32(0.0)
 
@@ -2955,7 +2990,8 @@ def test_compute_top_width_from_depth() -> None:
         levee_depth_m=bankfull_depth,
         bankfull_width_m=bankfull_width,
         shape_exponent=shape_exponent,
-        floodplain_widths=fp_widths,
+        floodplain_widths=fp_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
     )
     # 20.0 * (0.25 ** 0.5) = 10.0
@@ -2968,7 +3004,8 @@ def test_compute_top_width_from_depth() -> None:
         levee_depth_m=bankfull_depth,
         bankfull_width_m=bankfull_width,
         shape_exponent=shape_exponent,
-        floodplain_widths=fp_widths,
+        floodplain_widths=fp_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
     )
     assert np.isclose(float(w_overbank), 30.0, rtol=1e-5)
@@ -3143,7 +3180,8 @@ def test_compute_cross_section_and_top_width_with_levees() -> None:
         bankfull_depth_m=bankfull_depth_m,
         bankfull_width_m=bankfull_width_m,
         shape_exponent=shape_exponent,
-        floodplain_widths=floodplain_widths,
+        floodplain_widths=floodplain_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
         levee_depth_m=levee_depth_m,
     )
@@ -3174,7 +3212,8 @@ def test_compute_cross_section_and_top_width_with_levees() -> None:
         bankfull_depth_m=bankfull_depth_m,
         bankfull_width_m=bankfull_width_m,
         shape_exponent=shape_exponent,
-        floodplain_widths=floodplain_widths,
+        floodplain_widths=floodplain_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
         levee_depth_m=levee_depth_m,
     )
@@ -3208,7 +3247,8 @@ def test_compute_cross_section_and_top_width_with_levees() -> None:
         bankfull_depth_m=bankfull_depth_m,
         bankfull_width_m=bankfull_width_m,
         shape_exponent=shape_exponent,
-        floodplain_widths=floodplain_widths,
+        floodplain_widths=floodplain_widths[np.newaxis],
+        row=0,
         side_slope_z=side_slope_z,
         levee_depth_m=levee_depth_m,
     )
@@ -3277,13 +3317,23 @@ def test_compute_overbank_area_from_depth_inverts_profile_lookup() -> None:
     widths: ArrayFloat32 = geom.geom_floodplain_widths[0]
 
     assert compute_overbank_area_from_depth(
-        np.float32(0.0), np.float32(50.0), areas, widths, np.float32(2.0)
+        np.float32(0.0),
+        np.float32(50.0),
+        areas[np.newaxis],
+        widths[np.newaxis],
+        0,
+        np.float32(2.0),
     ) == np.float32(0.0)
     # Exactly at the 1.0 m profile level the area equals the precomputed cumulative area
     assert np.isclose(
         float(
             compute_overbank_area_from_depth(
-                np.float32(1.0), np.float32(50.0), areas, widths, np.float32(2.0)
+                np.float32(1.0),
+                np.float32(50.0),
+                areas[np.newaxis],
+                widths[np.newaxis],
+                0,
+                np.float32(2.0),
             )
         ),
         float(areas[FLOODPLAIN_PROFILE_DEPTHS.index(1.0)]),
@@ -3291,13 +3341,19 @@ def test_compute_overbank_area_from_depth_inverts_profile_lookup() -> None:
     )
     for depth in [0.05, 0.3, 1.7, 3.0, 4.5, 6.0, 9.0, 12.0]:
         area: np.float32 = compute_overbank_area_from_depth(
-            np.float32(depth), np.float32(50.0), areas, widths, np.float32(2.0)
+            np.float32(depth),
+            np.float32(50.0),
+            areas[np.newaxis],
+            widths[np.newaxis],
+            0,
+            np.float32(2.0),
         )
         depth_back, _ = compute_overbank_depth_and_top_width(
             overbank_area=area,
             bankfull_width_m=np.float32(50.0),
-            floodplain_areas=areas,
-            floodplain_widths=widths,
+            floodplain_areas=areas[np.newaxis],
+            floodplain_widths=widths[np.newaxis],
+            row=0,
             floodplain_side_slope_m_per_m=np.float32(2.0),
         )
         assert np.isclose(float(depth_back), depth, rtol=1e-4)
@@ -3343,8 +3399,9 @@ def test_levee_overtopping_fills_protected_floodplain_from_natural_ground() -> N
         compute_overbank_area_from_depth(
             np.float32(levee_depth_m - bankfull_depth_m),
             np.float32(50.0),
-            leveed.geom_floodplain_areas[0],
-            leveed.geom_floodplain_widths[0],
+            leveed.geom_floodplain_areas,
+            leveed.geom_floodplain_widths,
+            0,
             np.float32(2.0),
         )
     )
@@ -3527,8 +3584,9 @@ def test_floodplain_flow_section() -> None:
             bankfull_depth_m=np.float32(2.0),
             levee_depth_m=np.float32(levee_depth_m),
             bankfull_width_m=bankfull_width,
-            floodplain_areas=areas,
-            floodplain_widths=widths,
+            floodplain_areas=areas[np.newaxis],
+            floodplain_widths=widths[np.newaxis],
+            row=0,
             side_slope_z=np.float32(0.0),
         )
         return float(area), float(perimeter)
@@ -3759,25 +3817,6 @@ def test_shift_floodplain_profile_starts_at_the_bank_top() -> None:
     assert np.array_equal(shifted[1], profile[1])
 
 
-def test_shift_floodplain_profile_below_the_elevation_model_surface() -> None:
-    """A bank top below the surface of the elevation model reads the profile lower.
-
-    Where the smoothed river surface lies below a step of the elevation model, the
-    profile (measured from the elevation model) starts above the bank top: levels
-    below the lowest profile level keep its lowest width.
-    """
-    from geb.hydrology.routing.geometry import FLOODPLAIN_PROFILE_DEPTHS
-    from geb.hydrology.routing.river_surface import shift_floodplain_profile
-
-    depths = np.array(FLOODPLAIN_PROFILE_DEPTHS, dtype=np.float32)
-    profile = np.array([100.0 + 10.0 * depths], dtype=np.float32)
-    shifted = shift_floodplain_profile(
-        profile, np.array([5.0], dtype=np.float32), np.array([-1.0], dtype=np.float32)
-    )
-    expected = 100.0 + 10.0 * np.maximum(depths - 1.0, depths[0])
-    assert np.allclose(shifted[0], expected)
-
-
 def _smooth_chain(surface: np.ndarray, length_m: float = 1000.0) -> np.ndarray:
     from geb.hydrology.routing.river_surface import (
         get_smoothed_river_surface,
@@ -3804,7 +3843,6 @@ def _smooth_chain(surface: np.ndarray, length_m: float = 1000.0) -> np.ndarray:
         length,
         np.arange(n, 0, -1).astype(np.float32),
         np.ones(n, dtype=np.bool_),
-        np.zeros(n, dtype=np.bool_),
         np.float32(5.0),
         np.float32(50_000.0),
         np.float32(5e-6),
@@ -3832,6 +3870,136 @@ def test_get_smoothed_river_surface_keeps_steep_rivers() -> None:
     surface[20:25] = surface[20]  # a short flat stretch
     smoothed = _smooth_chain(surface)
     assert np.abs(smoothed - surface).max() < 3.0
+
+
+def test_get_river_slope_leaves_out_steps() -> None:
+    """A barrage is a step in the level, not in the slope of the river."""
+    from geb.hydrology.routing.river_surface import (
+        MINIMUM_KINEMATIC_SLOPE_M_PER_M,
+        get_river_slope,
+    )
+
+    n = 120
+    # a river falling 5e-4 on 1 km cells (cell 0 is the outlet), with a pool: flat for
+    # 12 cells above a barrage of 6 m
+    surface = (np.arange(n) * 0.5).astype(np.float32)
+    surface[60:72] = surface[71]
+    downstream = np.arange(-1, n - 1, dtype=np.int32)
+    is_river = np.ones(n, dtype=np.bool_)
+    is_river[-1] = False  # a headwater cell without a river
+    slope = get_river_slope(
+        compressed_seq=np.arange(n, dtype=np.int32),
+        compressed_ds=downstream,
+        water_surface_m=surface,
+        river_length_m=np.full(n, 1000.0, dtype=np.float32),
+        upstream_area_m2=np.arange(n, 0, -1).astype(np.float32),
+        is_river_cell=is_river,
+    )
+    # the level falls 6 m in one cell (6e-3) and nothing in the pool; the river slope
+    # stays near 5e-4 in both
+    assert surface[60] - surface[59] == pytest.approx(6.0)
+    assert slope[60] < 1.5e-3
+    assert slope[61:72].min() > 2e-4
+    np.testing.assert_allclose(slope[1:40], 5e-4, rtol=0.05)
+    np.testing.assert_allclose(slope[90:-1], 5e-4, rtol=0.05)
+    # the outlet has no downstream cell; cells without a river have no river slope
+    assert slope[0] == MINIMUM_KINEMATIC_SLOPE_M_PER_M
+    assert np.isnan(slope[-1])
+    assert (slope[:-1] >= MINIMUM_KINEMATIC_SLOPE_M_PER_M).all()
+
+    # a lake in the middle of the river: no river slope in the lake, a positive
+    # slope in the river cells above and below it
+    with_lake = is_river.copy()
+    with_lake[50:55] = False
+    lake_slope = get_river_slope(
+        compressed_seq=np.arange(n, dtype=np.int32),
+        compressed_ds=downstream,
+        water_surface_m=surface,
+        river_length_m=np.full(n, 1000.0, dtype=np.float32),
+        upstream_area_m2=np.arange(n, 0, -1).astype(np.float32),
+        is_river_cell=with_lake,
+    )
+    assert np.isnan(lake_slope[50:55]).all()
+    assert (lake_slope[with_lake] >= MINIMUM_KINEMATIC_SLOPE_M_PER_M).all()
+
+    # a surface that rises downstream, or is missing, is an error of the build
+    rising = surface.copy()
+    rising[30] = rising[31] + 1.0
+    missing = surface.copy()
+    missing[40] = np.nan
+    for bad_surface, message in ((rising, "rises"), (missing, "not finite")):
+        with pytest.raises(ValueError, match=message):
+            get_river_slope(
+                compressed_seq=np.arange(n, dtype=np.int32),
+                compressed_ds=downstream,
+                water_surface_m=bad_surface,
+                river_length_m=np.full(n, 1000.0, dtype=np.float32),
+                upstream_area_m2=np.arange(n, 0, -1).astype(np.float32),
+                is_river_cell=is_river,
+            )
+
+
+def test_place_channels_below_bank_top_uses_profile_bank_height() -> None:
+    """The bank top of a resolved channel is the bank top of its floodplain profile."""
+    from geb.hydrology.routing.river_surface import (
+        place_channels_below_bank_top,
+        width_profile_areas_m2,
+    )
+
+    depths = np.array(FLOODPLAIN_PROFILE_DEPTHS, dtype=np.float32)
+    # 100 m wide up to 2 m above the river surface, a 1000 m wide valley above;
+    # the second cell is a gorge that never widens; the third is not resolved
+    valley = np.where(depths <= 2.0, 100.0, 1000.0).astype(np.float32)
+    gorge = np.full(depths.size, 100.0, dtype=np.float32)
+    widths = np.stack([valley, gorge, valley])
+    is_resolved, bank_height, shifted_widths, dead_storage = (
+        place_channels_below_bank_top(
+            profile_widths_m=widths,
+            storage_areas_m2_per_m=width_profile_areas_m2(widths),
+            side_slope_m_per_m=np.full(3, 2.0, dtype=np.float32),
+            channel_width_m=np.full(3, 100.0, dtype=np.float32),
+            is_resolved_channel=np.array([True, True, False]),
+        )
+    )
+    assert is_resolved.tolist() == [True, False, False]
+    # the valley (2 x 100 m) is reached between the last 100 m level and the next
+    level_below = float(depths[depths <= 2.0].max())
+    level_above = float(depths[depths > 2.0].min())
+    assert level_below < bank_height[0] < level_above
+    assert bank_height[1] == 0.0 and bank_height[2] == 0.0
+    # above the bank top the floodplain is the valley; unshifted where there is none
+    assert shifted_widths[0, 0] >= 200.0
+    np.testing.assert_allclose(shifted_widths[1:], widths[1:])
+    np.testing.assert_allclose(dead_storage, 0.0, atol=1e-2)
+
+
+def test_with_river_slope_needs_the_build_slope() -> None:
+    """River cells take the slope of the build; a river cell without one is an error."""
+    from geb.hydrology.routing import Routing
+
+    def routing_with_build_slope(build_slope: list[float]) -> Routing:
+        routing: Routing = Routing.__new__(Routing)
+        routing.model = DummyModel()  # ty:ignore[invalid-assignment]
+        routing.grid = DummyGrid(3)  # ty:ignore[invalid-assignment]
+        routing.grid.load2d = lambda _: np.array(  # ty:ignore[invalid-assignment]
+            build_slope, dtype=np.float32
+        )
+        return routing
+
+    fall_of_surface = np.full(3, 5e-2, dtype=np.float32)
+    slope = routing_with_build_slope([np.nan, 3e-4, 2e-3])._with_river_slope(
+        slope_m_per_m=fall_of_surface, is_river_cell=np.array([False, True, True])
+    )
+    np.testing.assert_allclose(slope, [5e-2, 3e-4, 2e-3])
+    # a missing, zero or negative slope of a river cell is not a river slope
+    for bad_slope in (np.nan, 0.0, -1e-4):
+        with pytest.raises(
+            ValueError, match="1 river cells .* setup_river_surface_profiles"
+        ):
+            routing_with_build_slope([5e-4, bad_slope, 2e-3])._with_river_slope(
+                slope_m_per_m=fall_of_surface,
+                is_river_cell=np.array([True, True, True]),
+            )
 
 
 def test_get_observed_bankfull_width_m() -> None:
@@ -4113,7 +4281,12 @@ def test_dead_storage_adds_to_volume_not_to_flow() -> None:
     def storage(depth: float) -> float:
         return float(
             compute_overbank_area_from_depth(
-                np.float32(depth), np.float32(50.0), areas, widths_g, z
+                np.float32(depth),
+                np.float32(50.0),
+                areas[np.newaxis],
+                widths_g[np.newaxis],
+                0,
+                z,
             )
         )
 
@@ -4122,8 +4295,9 @@ def test_dead_storage_adds_to_volume_not_to_flow() -> None:
             compute_overbank_area_from_depth(
                 np.float32(depth),
                 np.float32(50.0),
-                plain.geom_floodplain_areas[0],
-                widths_g,
+                plain.geom_floodplain_areas[0][np.newaxis],
+                widths_g[np.newaxis],
+                0,
                 z,
             )
         )
@@ -4139,10 +4313,15 @@ def test_dead_storage_adds_to_volume_not_to_flow() -> None:
     # volume <-> stage round trip, also across the step
     for depth in (0.05, 0.3, 1.1, 1.25, 1.45, 2.0, 6.0, 12.0):
         area = compute_overbank_area_from_depth(
-            np.float32(depth), np.float32(50.0), areas, widths_g, z
+            np.float32(depth),
+            np.float32(50.0),
+            areas[np.newaxis],
+            widths_g[np.newaxis],
+            0,
+            z,
         )
         depth_back, top_width = compute_overbank_depth_and_top_width(
-            area, np.float32(50.0), areas, widths_g, z
+            area, np.float32(50.0), areas[np.newaxis], widths_g[np.newaxis], 0, z
         )
         assert float(depth_back) == pytest.approx(depth, rel=1e-4)
         # the top width follows the width profile
@@ -4153,7 +4332,8 @@ def test_dead_storage_adds_to_volume_not_to_flow() -> None:
                     np.float32(4.0),
                     np.float32(50.0),
                     np.float32(0.5),
-                    widths_g,
+                    widths_g[np.newaxis],
+                    0,
                     z,
                     np.float32(4.0),
                 )
@@ -4187,8 +4367,9 @@ def test_dead_storage_adds_to_volume_not_to_flow() -> None:
             bankfull_depth_m=np.float32(4.0),
             levee_depth_m=np.float32(4.0),
             bankfull_width_m=np.float32(50.0),
-            floodplain_areas=g.geom_floodplain_flow_areas[0],
-            floodplain_widths=g.geom_floodplain_widths[0],
+            floodplain_areas=g.geom_floodplain_flow_areas,
+            floodplain_widths=g.geom_floodplain_widths,
+            row=0,
             side_slope_z=z,
         )
         return float(area), float(perimeter)
@@ -4249,6 +4430,31 @@ def test_shift_floodplain_dead_storage() -> None:
             storage_areas_m2_per_m=storage - 10.0,
             profile_widths_m=widths,
             shift_m=np.zeros(3, dtype=np.float32),
+        )
+
+
+@pytest.mark.parametrize("invalid_shift_m", [-0.5, np.nan])
+def test_shift_floodplain_refuses_bank_top_below_water_surface(
+    invalid_shift_m: float,
+) -> None:
+    """A bank top below the water surface (negative or missing shift) is an error."""
+    from geb.hydrology.routing.river_surface import (
+        shift_floodplain_dead_storage,
+        shift_floodplain_profile,
+        width_profile_areas_m2,
+    )
+
+    widths: np.ndarray = np.array(
+        [[100.0 + 20.0 * d for d in FLOODPLAIN_PROFILE_DEPTHS]] * 2, dtype=np.float32
+    )
+    shift_m: np.ndarray = np.array([0.0, invalid_shift_m], dtype=np.float32)
+    with pytest.raises(ValueError, match="bank top must not lie below"):
+        shift_floodplain_profile(widths, np.full(2, 5.0, dtype=np.float32), shift_m)
+    with pytest.raises(ValueError, match="bank top must not lie below"):
+        shift_floodplain_dead_storage(
+            storage_areas_m2_per_m=width_profile_areas_m2(widths).astype(np.float32),
+            profile_widths_m=widths,
+            shift_m=shift_m,
         )
 
 

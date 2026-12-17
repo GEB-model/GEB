@@ -95,7 +95,34 @@ TBB_VERSION: str = "2023.1.0"
 
 
 def load_numba_threading_layer() -> None:
-    """Load TBB shared library, a very efficient threading layer for parallelizing CPU-bound tasks in Numba-compiled functions.
+    """Set up the threading layer that numba uses to run parallel functions.
+
+    On Linux and Windows this loads the TBB shared library, a very efficient threading
+    layer for parallelizing CPU-bound tasks in Numba-compiled functions. On macOS the
+    built-in workqueue threading layer is used.
+
+    Notes:
+        The numba wheels for macOS do not include the bridge module between numba and
+        TBB (`numba.np.ufunc.tbbpool`), and the official TBB binaries for macOS are
+        only built for Intel processors, so TBB cannot be used there. The OpenMP
+        layer of numba needs a separate libomp, which clashes with the libomp copies
+        bundled by other packages (such as pykdtree and scikit-learn) and aborts the
+        process. The workqueue layer is part of numba itself, but it is not
+        thread-safe: running parallel numba functions from several Python threads at
+        the same time, or nesting parallel functions, aborts the process.
+
+    """
+    if platform.system() == "Darwin":
+        config.THREADING_LAYER = "workqueue"  # ty:ignore[missing-attribute]
+        _test_numba_threading_layer("workqueue")
+        return
+
+    load_tbb_library()
+    _test_numba_threading_layer("tbb")
+
+
+def load_tbb_library() -> None:
+    """Download (if needed) and load the TBB shared library, and make numba use it.
 
     Raises:
         RuntimeError: If the platform is not supported.
@@ -112,12 +139,8 @@ def load_numba_threading_layer() -> None:
         tbb_platform: str = "win"
         tbb_file: Path = Path("redist") / "intel64" / "vc14" / "tbb12.dll"
         tbb_compressed_file: str = f"{tbb_platform}.zip"
-    elif platform.system() == "Darwin":
-        tbb_platform: str = "mac"
-        tbb_file: Path = Path("lib") / "libtbb.12.dylib"
-        tbb_compressed_file: str = f"{tbb_platform}.tgz"
     else:
-        raise RuntimeError(f"Unsupported platform: {platform.system()}")
+        raise RuntimeError(f"Unsupported platform for TBB: {platform.system()}")
 
     tbb_path: Path = bin_path / tbb_platform
     tbb_library: Path = tbb_path / tbb_uncompressed_folder / tbb_file
@@ -166,19 +189,41 @@ def load_numba_threading_layer() -> None:
 
     _check_tbb_version_compatible()
 
+
+def _test_numba_threading_layer(expected_threading_layer: str) -> None:
+    """Run a small parallel numba function and check which threading layer was used.
+
+    Numba only starts its threading layer when the first parallel function runs, so a
+    misconfigured layer only shows up by running one.
+
+    Args:
+        expected_threading_layer: Name of the threading layer numba should use, for
+            example "tbb" or "workqueue".
+
+    Raises:
+        RuntimeError: If numba uses a different threading layer than expected.
+
+    """
+
     @njit(parallel=True, cache=NUMBA_CACHE)
     def test_threading_layer() -> npt.NDArray[np.int32]:
+        """Fill an array in parallel to make numba start its threading layer.
+
+        Returns:
+            Array with the values 0 to 9.
+
+        """
         array = np.zeros(10, dtype=np.int32)
-        """Test function to check if TBB is loaded correctly."""
         for i in prange(10):
             array[i] = i
         return array
 
     test_threading_layer()
 
-    assert threading_layer() == "tbb", (
-        f"Expected threading layer to be 'tbb', but got {threading_layer()}"
-    )
+    if threading_layer() != expected_threading_layer:
+        raise RuntimeError(
+            f"Expected threading layer to be '{expected_threading_layer}', but got {threading_layer()}"
+        )
 
 
 if __debug__:
@@ -193,13 +238,7 @@ if __debug__:
 os.environ["NUMBA_ENABLE_AVX"] = "0"  # Enable AVX instructions
 # os.environ["NUMBA_PARALLEL_DIAGNOSTICS"] = "4"
 
-if platform.system() == "Darwin":
-    print(
-        "On Mac OS X, we disable the multi-threading layer by default due to compatibility issues."
-    )
-    os.environ["NUMBA_NUM_THREADS"] = "1"
-else:
-    load_numba_threading_layer()
+load_numba_threading_layer()
 
 # xarray uses bottleneck for some operations to speed up computations
 # however, some implementations are numerically unstable, so we disable it

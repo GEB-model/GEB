@@ -68,12 +68,14 @@ Besides the static extent comparison, GEB can render the flooding over time as a
 geb evaluate hydrodynamics.animate_flood --run-name default
 ```
 
-By default GEB does not store intermediate flood maps. To make a video this setting needs to be enabled, set the output interval in your floods model config and re-run the model first (e.g. every hour):
+By default GEB does not store intermediate flood maps, and removes the SFINCS simulation folders after the run. To make a video, set the output interval in your floods model config (e.g. every hour), keep the simulation folders, and re-run the model first:
 
 ```yaml
 hazards:
   floods:
     flood_map_output_interval_seconds: 3600
+    SFINCS:
+      keep_simulation_files: true
 ```
 
 One animation is created per SFINCS model and event, and written to output/evaluate/hydrodynamics/{event_name}/. The main options are:

@@ -625,6 +625,12 @@ class Floods(Module):
                     raise ValueError(
                         "Either 'export_max_intensity' or 'export_final_intensity' must be True."
                     )
+
+                # The flood map is now saved in the output folder, so the
+                # simulation folder is no longer needed. It is only removed after
+                # success, so that the files of a failed run can be inspected.
+                if not self.config["SFINCS"]["keep_simulation_files"]:
+                    sfincs_simulation.cleanup()
             else:
                 self.model.logger.warning(
                     "No subbasins exceeded bankfull thresholds. Creating dummy empty flood map."
@@ -716,10 +722,6 @@ class Floods(Module):
                 [coastal_subbasins, low_elevation_coastal_zone_mask],
                 ignore_index=False,
             )
-            coastal_subbasins.to_file(
-                "temp_coastal_subbasins.geojson", driver="GeoJSON"
-            )
-
             model_name = "coastal_region"
 
             # load location and offset for coastal water level forcing
@@ -953,7 +955,9 @@ class Floods(Module):
                     invert=False,
                 )
 
-            write_zarr(
+            # Continue with the saved map, which no longer depends on the
+            # (lazily read) flood maps in the simulation folders.
+            flood_depth_return_period = write_zarr(
                 flood_depth_return_period,
                 self.model.output_folder / "flood_maps" / f"{return_period}.zarr",
                 crs=flood_depth_return_period.rio.crs,
@@ -1010,7 +1014,8 @@ class Floods(Module):
                 )
                 plt.close(fig)
 
-            # simulation.cleanup()
+            if not self.config["SFINCS"]["keep_simulation_files"]:
+                simulation.cleanup()
 
     def save_discharge(self, discharge_m3_s_per_substep: TwoDArrayFloat32) -> None:
         """Saves the current discharge for the current timestep.

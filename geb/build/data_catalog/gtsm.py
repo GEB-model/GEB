@@ -285,10 +285,12 @@ class GTSM_timeseries(Adapter):
                         da = da.astype(np.float32)
                         da.attrs["_FillValue"] = np.nan
 
+                        # written inside temp_dir, so that these intermediate
+                        # files are removed together with the downloaded data
                         zarr_das.append(
                             write_zarr(
                                 da,
-                                path=None,
+                                path=temp_dir_path / f"{nc_file.stem}.zarr",
                                 crs=4326,
                                 compression_level=1,
                                 filters=gtsm_filters,
