@@ -1,4 +1,6 @@
 # dev
+
+# v1.0.1
 - On Mac, use workqueue threading layer (opentbb does not work there).
 - Fixed temporary zarr files never being deleted from the system temporary folder (`$TMPDIR`)
 - Make Zenodo adapters more efficient by making less range requests.
