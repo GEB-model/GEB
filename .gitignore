@@ -25,6 +25,7 @@ ssh_script
 /model/
 ._.DS_Store
 .claude
+.pixi/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

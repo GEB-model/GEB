@@ -94,31 +94,79 @@ else:
 TBB_VERSION: str = "2023.1.0"
 
 
+MACOS_WORKQUEUE_WARNING: str = (
+    "GEB is using numba's workqueue threading layer, because this numba has no TBB "
+    "threading layer (the numba wheels from PyPI for macOS do not include it). On "
+    "macOS, GEB runs several times slower with workqueue than with TBB. We recommend "
+    "installing GEB with pixi (run `pixi install` in the GEB repository), which "
+    "installs numba with TBB from conda-forge. See "
+    "https://docs.geb.sh/getting_started/installation/"
+)
+
+
 def load_numba_threading_layer() -> None:
     """Set up the threading layer that numba uses to run parallel functions.
 
-    On Linux and Windows this loads the TBB shared library, a very efficient threading
-    layer for parallelizing CPU-bound tasks in Numba-compiled functions. On macOS the
-    built-in workqueue threading layer is used.
+    GEB uses TBB, a very efficient threading layer for parallelizing CPU-bound tasks
+    in Numba-compiled functions. On Linux and Windows this downloads (if needed) and
+    loads the TBB shared library. On macOS, TBB is used when numba has its TBB
+    threading layer (as in the conda-forge numba that the pixi environment
+    installs); otherwise GEB falls back to the slower workqueue layer and warns.
 
     Notes:
-        The numba wheels for macOS do not include the bridge module between numba and
-        TBB (`numba.np.ufunc.tbbpool`), and the official TBB binaries for macOS are
-        only built for Intel processors, so TBB cannot be used there. The OpenMP
-        layer of numba needs a separate libomp, which clashes with the libomp copies
-        bundled by other packages (such as pykdtree and scikit-learn) and aborts the
-        process. The workqueue layer is part of numba itself, but it is not
-        thread-safe: running parallel numba functions from several Python threads at
-        the same time, or nesting parallel functions, aborts the process.
+        The numba wheels from PyPI for macOS do not include the bridge module between
+        numba and TBB (`numba.np.ufunc.tbbpool`), and PyPI has no TBB for macOS. The
+        conda-forge numba for macOS includes the bridge and links to the TBB library
+        of the conda environment. The workqueue layer is part of numba itself, but it
+        is not thread-safe: running parallel numba functions from several Python
+        threads at the same time, or nesting parallel functions, aborts the process.
 
     """
     if platform.system() == "Darwin":
-        config.THREADING_LAYER = "workqueue"  # ty:ignore[missing-attribute]
-        _test_numba_threading_layer("workqueue")
+        macos_threading_layer: str = select_macos_threading_layer(
+            tbb_threading_layer_available=numba_tbb_threading_layer_available()
+        )
+        config.THREADING_LAYER = macos_threading_layer  # ty:ignore[missing-attribute]
+        _test_numba_threading_layer(macos_threading_layer)
         return
 
     load_tbb_library()
     _test_numba_threading_layer("tbb")
+
+
+def numba_tbb_threading_layer_available() -> bool:
+    """Check whether numba can load its TBB threading layer.
+
+    Notes:
+        Importing `numba.np.ufunc.tbbpool` also loads the TBB shared library it links
+        to, so this fails both when numba was built without TBB (the PyPI wheels for
+        macOS) and when the TBB library itself is missing.
+
+    Returns:
+        True if numba's TBB threading layer can be loaded, otherwise False.
+
+    """
+    try:
+        import numba.np.ufunc.tbbpool  # noqa: F401  # ty:ignore[import-not-found]
+    except ImportError:
+        return False
+    return True
+
+
+def select_macos_threading_layer(tbb_threading_layer_available: bool) -> str:
+    """Choose the numba threading layer on macOS, and warn when TBB is unavailable.
+
+    Args:
+        tbb_threading_layer_available: Whether numba can load its TBB threading layer.
+
+    Returns:
+        "tbb" when available, otherwise "workqueue".
+
+    """
+    if tbb_threading_layer_available:
+        return "tbb"
+    warnings.warn(MACOS_WORKQUEUE_WARNING, UserWarning, stacklevel=2)
+    return "workqueue"
 
 
 def load_tbb_library() -> None:
