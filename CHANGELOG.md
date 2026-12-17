@@ -1,4 +1,5 @@
 # dev
+- Fix: spinup stopped with "no bankfull return period for rivers" when all cells of a river were removed (inside a lake or pruned as a starved channel) and no other river was connected to it (e.g. a short coastal river below a lake). The return period is now read from the river's cells before waterbodies are removed. Tested in `tests/hydrology/routing/test_geometry.py`.
 - Version 1.0.3: the GDW reservoir input update (`setup_waterbodies`, `setup_river_surface_profiles`, `setup_floodplains`, `setup_discharge_observations`) is registered under 1.0.3 instead of 1.0.0rc2, so inputs at 1.0.0, 1.0.1 or 1.0.2 also get it with `geb update-version`.
 - Fix: starting a model failed with "assignment destination is read-only" when the GDW construction years were stored as a whole-number column without gaps (pandas returned a read-only view). New `get_construction_years`, tested in `tests/hydrology/test_waterbodies.py`.
 - Tests: the reservoir routing test uses float32 for the hourly groundwater drainage, as the routing now does, and configures its channel mock before assigning it.

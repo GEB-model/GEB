@@ -4052,7 +4052,7 @@ def test_get_bankfull_return_period_per_river() -> None:
     var: RoutingVariables = RoutingVariables()
     # river 1: cells 0 and 1 (outlet: cell 1); river 2: cells 2 and 3 (outlet: cell 3);
     # river 3 has no cells and receives rivers 1 and 2
-    var.river_ids = np.array([1, 1, 2, 2, -1], dtype=np.int32)
+    var.river_ids_no_waterbodies_removed = np.array([1, 1, 2, 2, -1], dtype=np.int32)
     var.rivers = gpd.GeoDataFrame(
         {"downstream_ID": [3, 3, -1], "uparea_m2": [20.0, 40.0, 70.0]},
         index=[1, 2, 3],
@@ -4063,6 +4063,36 @@ def test_get_bankfull_return_period_per_river() -> None:
     assert return_period[1] == pytest.approx(2.5)
     assert return_period[2] == pytest.approx(1.9)
     assert return_period[3] == pytest.approx(1.9)
+
+
+def test_get_bankfull_return_period_per_river_with_removed_cells() -> None:
+    """A river whose cells are all removed (inside a lake or pruned as starved) keeps the return period of its build cells.
+
+    Regression test: a short coastal river below a lake (Europe_007, river 21022906)
+    had no cells left, no river flowing into it and no river downstream, so it had no
+    return period and the model stopped.
+    """
+    from geb.hydrology.routing import Routing, RoutingVariables
+
+    routing: Routing = Routing.__new__(Routing)
+    routing.grid = DummyGrid(3)  # ty:ignore[invalid-assignment]
+    routing.grid.var.upstream_area = np.array([10.0, 20.0, 5.0], dtype=np.float32)
+    routing.grid.load2d = lambda _: np.array(  # ty:ignore[invalid-assignment]
+        [3.0, 3.2, np.nan], dtype=np.float32
+    )
+    routing.model = DummyModel()  # ty:ignore[invalid-assignment]
+    routing.model.files = {"grid": {"routing/bankfull_return_period_years": None}}
+    var: RoutingVariables = RoutingVariables()
+    # both cells of the isolated river 1 were removed for the simulation
+    var.river_ids = np.array([-1, -1, -1], dtype=np.int32)
+    var.river_ids_no_waterbodies_removed = np.array([1, 1, -1], dtype=np.int32)
+    var.rivers = gpd.GeoDataFrame(
+        {"downstream_ID": [-1], "uparea_m2": [20.0]}, index=[1]
+    )
+    routing.var = var
+
+    return_period = routing.channels.get_bankfull_return_period_per_river()
+    assert return_period[1] == pytest.approx(3.2)
 
 
 def test_flood_slope_is_the_slope_at_the_annual_peaks() -> None:

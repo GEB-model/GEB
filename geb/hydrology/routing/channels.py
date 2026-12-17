@@ -474,8 +474,14 @@ class Channels:
 
         The value at the most downstream cell of the river: the area-weighted mean of
         its whole upstream catchment (build method setup_bankfull_return_period). A
-        river without cells in the grid (below the model or inside a lake) takes the
-        value of the largest river flowing into it.
+        river without cells in the grid (below the model) takes the value of the
+        largest river flowing into it, or else of the river it flows into.
+
+        Notes:
+            The river cells are taken before waterbodies and starved channels are
+            removed (river_ids_no_waterbodies_removed): the build gives every river
+            cell a return period, and a river whose cells are all removed (e.g. a
+            short coastal river below a lake) has no other river to take it from.
 
         Returns:
             Return period per river ID (years).
@@ -483,10 +489,11 @@ class Channels:
         return_period_cells: ArrayFloat32 = self.routing.grid.load2d(
             self.routing.model.files["grid"]["routing/bankfull_return_period_years"]
         )
-        is_river: ArrayBool = self.routing.var.river_ids != -1
+        river_ids: ArrayInt32 = self.routing.var.river_ids_no_waterbodies_removed
+        is_river: ArrayBool = river_ids != -1
         cells: pd.DataFrame = pd.DataFrame(
             {
-                "river_id": self.routing.var.river_ids[is_river],
+                "river_id": river_ids[is_river],
                 "upstream_area": self.routing.grid.var.upstream_area[is_river],
                 "return_period": return_period_cells[is_river],
             }
