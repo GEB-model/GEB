@@ -294,3 +294,87 @@ def test_solve_soil_enthalpy_column_tiny_snow_stays_stable() -> None:
 
     assert np.all(np.isfinite(new_enthalpies_J_per_m2))
     assert np.sum(new_enthalpies_J_per_m2) > np.float32(-1.0e7)
+
+
+def solve_with_thin_snow_at_zero(
+    air_temperature_C: float, shortwave_radiation_W_per_m2: float
+) -> tuple[np.float32, np.float32]:
+    """Solve one hour for 2 mm of snow at 0 °C (enthalpy 0) on soil at 2 °C.
+
+    Args:
+        air_temperature_C: Air temperature (°C).
+        shortwave_radiation_W_per_m2: Incoming shortwave radiation (W/m2).
+
+    Returns:
+        Snow enthalpy after the hour (J/m2) and the snow's heat capacity (J/m2/K).
+    """
+    layer_thickness_m = np.array([0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4], dtype=np.float32)
+    porosity = np.full(N_SOIL_LAYERS, 0.4, dtype=np.float32)
+    water_content_m = np.float32(0.2) * layer_thickness_m
+    solid_heat_capacity_J_per_m2_K = np.float32(2.0e6) * layer_thickness_m
+    soil_enthalpy_J_per_m2 = np.float32(2.0) * (
+        solid_heat_capacity_J_per_m2_K
+        + water_content_m * np.float32(VOLUMETRIC_HEAT_CAPACITY_WATER_J_PER_M3_K)
+    )
+    snow_water_equivalent_m = np.array([0.002, 0.0], dtype=np.float64)
+    snow_enthalpy_J_per_m2 = np.zeros(2, dtype=np.float32)
+    solve_soil_enthalpy_column(
+        soil_enthalpies_J_per_m2=soil_enthalpy_J_per_m2,
+        layer_thicknesses_m=layer_thickness_m,
+        thermal_conductivity_dry_soil_W_per_m_K=np.full(
+            N_SOIL_LAYERS, 0.25, dtype=np.float32
+        ),
+        solid_heat_capacities_J_per_m2_K=solid_heat_capacity_J_per_m2_K,
+        thermal_conductivity_saturated_unfrozen_W_per_m_K=np.full(
+            N_SOIL_LAYERS, 1.5, dtype=np.float32
+        ),
+        thermal_conductivity_saturated_frozen_W_per_m_K=np.full(
+            N_SOIL_LAYERS, 2.0, dtype=np.float32
+        ),
+        water_content_saturated_m=porosity * layer_thickness_m,
+        sand_percentage=np.full(N_SOIL_LAYERS, 50.0, dtype=np.float32),
+        water_content_m=water_content_m,
+        shortwave_radiation_W_per_m2=np.float32(shortwave_radiation_W_per_m2),
+        # Clear-sky longwave of a cold sky (W/m2).
+        longwave_radiation_W_per_m2=np.float32(180.0),
+        air_temperature_K=np.float32(air_temperature_C + 273.15),
+        wind_speed_10m_m_per_s=np.float32(2.0),
+        surface_pressure_pa=np.float32(101325.0),
+        timestep_seconds=np.float32(3600.0),
+        deep_soil_temperature_C=np.float32(2.0),
+        soil_emissivity=np.float32(0.95),
+        soil_albedo=np.float32(0.2),
+        leaf_area_index=np.float32(0.0),
+        snow_water_equivalent_m=snow_water_equivalent_m,
+        snow_enthalpy_J_per_m2=snow_enthalpy_J_per_m2,
+        snow_density_kg_per_m3=np.full(
+            2, FRESH_SNOW_DENSITY_KG_PER_M3, dtype=np.float32
+        ),
+        topwater_m=np.float32(0.0),
+        snow_albedo=np.float32(0.9),
+    )
+    snow_heat_capacity_J_per_m2_K = get_snow_enthalpy_from_temperature(
+        snow_water_equivalent_m[0], np.float32(-1.0)
+    )
+    return snow_enthalpy_J_per_m2[0], -snow_heat_capacity_J_per_m2_K
+
+
+def test_thin_snow_at_zero_cools_no_further_than_the_air() -> None:
+    """Snow at 0 °C that loses heat on a cold night cools as frozen snow.
+
+    Solved at a fixed 0 °C, it lost heat at the 0 °C rate all hour and cooled to
+    about -130 °C (Europe_011 spinup, 1994-02-08, crashed on this).
+    """
+    snow_enthalpy_J_per_m2, heat_capacity_J_per_m2_K = solve_with_thin_snow_at_zero(
+        air_temperature_C=-20.0, shortwave_radiation_W_per_m2=0.0
+    )
+    snow_temperature_C: np.float32 = snow_enthalpy_J_per_m2 / heat_capacity_J_per_m2_K
+    assert np.float32(-30.0) < snow_temperature_C < np.float32(0.0)
+
+
+def test_thin_snow_at_zero_still_melts_in_the_sun() -> None:
+    """Snow at 0 °C that gains heat keeps it as melt energy (positive enthalpy)."""
+    snow_enthalpy_J_per_m2, _ = solve_with_thin_snow_at_zero(
+        air_temperature_C=-5.0, shortwave_radiation_W_per_m2=800.0
+    )
+    assert snow_enthalpy_J_per_m2 > np.float32(0.0)

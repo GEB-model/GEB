@@ -208,6 +208,8 @@ class Fluxnet(Adapter):
             )
 
         stations = stations.drop("zip_path", axis=1)
-        stations["site_name"] = [site_names[str(s)] for s in stations.index]
+        # Some sites (e.g. ES-LJu) have no SITE_NAME in their BIF file; the site name
+        # is only a label, so fall back to the station ID.
+        stations["site_name"] = [site_names.get(str(s), str(s)) for s in stations.index]
         stations["igbp"] = [igbp_classes[str(s)] for s in stations.index]
         return stations, timeseries

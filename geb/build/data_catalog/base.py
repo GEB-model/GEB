@@ -1,7 +1,10 @@
 """Base class for data adapters in the GEB data catalog."""
 
+import fcntl
 import logging
 import os
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -131,6 +134,30 @@ class Adapter:
                 f"Data not found at {self.path}, downloading and/or processing may take a while..."
             )
         return is_ready
+
+    @contextmanager
+    def fetch_lock(self) -> Generator[None, None, None]:
+        """Hold an exclusive lock on this dataset while it is downloaded and processed.
+
+        Notes:
+            Several builds (for example parallel Slurm jobs of different regions)
+            can share one global cache. Without a lock, they download and extract
+            the same archive into the same folder at the same time and read each
+            other's partial files. The lock is a POSIX record lock (fcntl), which
+            also holds across the nodes of a cluster file system such as GPFS.
+            Callers must check again whether the data is ready after taking the
+            lock, because another process may have finished it in the meantime.
+
+        Yields:
+            None, while the lock is held.
+        """
+        lock_path: Path = self.root / ".fetch.lock"
+        with open(lock_path, "a") as lock_file:
+            fcntl.lockf(lock_file, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.lockf(lock_file, fcntl.LOCK_UN)
 
     def fetch(self, *args: Any, **kwargs: Any) -> Adapter:
         """Process the data after downloading.

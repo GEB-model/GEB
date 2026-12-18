@@ -1,5 +1,6 @@
 """Data adapter for the Harmonized World Soil Database v2.0 (HWSD v2)."""
 
+import os
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -70,8 +71,15 @@ class HWSD2(Adapter):
         Returns:
             The adapter instance.
         """
-        if not self.is_ready:
-            from access_parser import AccessParser
+        if self.is_ready:
+            return self
+        from access_parser import AccessParser
+
+        # Parallel builds share the global cache: take turns and write the table,
+        # which marks the data as ready, with an atomic rename as the last step.
+        with self.fetch_lock():
+            if self.path.exists():
+                return self
 
             self.root.mkdir(parents=True, exist_ok=True)
             for archive in ("HWSD2_RASTER.zip", "HWSD2_DB.zip"):
@@ -91,9 +99,13 @@ class HWSD2(Adapter):
                     for column in ("HWSD2_SMU_ID", "SHARE", "DRAINAGE", "LAYER")
                 }
             )
-            get_poorly_drained_share_per_mapping_unit(layers).to_frame().to_parquet(
-                self.path
+            temporary_path: Path = self.path.with_name(
+                f".{self.path.name}.{os.getpid()}.tmp"
             )
+            get_poorly_drained_share_per_mapping_unit(layers).to_frame().to_parquet(
+                temporary_path
+            )
+            os.replace(temporary_path, self.path)
             (self.root / "HWSD2.mdb").unlink()
         return self
 

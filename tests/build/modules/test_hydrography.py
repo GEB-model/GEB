@@ -19,6 +19,7 @@ from geb.build.modules.hydrography import (
     _downstream_segment,
     _extract_1sec_subgrid,
     _flooded_subpixels,
+    _permanent_waterbody_ids,
     _segment_network,
     _shared_flood_from_rivers,
     _upstream_segments,
@@ -31,6 +32,23 @@ from geb.build.modules.hydrography import (
     river_cell_surface_elevation,
 )
 from geb.hydrology.routing.river_surface import width_profile_areas_m2
+from geb.hydrology.waterbodies import LAKE, OFF, RESERVOIR
+
+
+def test_permanent_waterbody_ids() -> None:
+    """Keep slopes for disabled waterbodies and reservoirs before construction."""
+    waterbodies: pd.DataFrame = pd.DataFrame(
+        {
+            "waterbody_id": [1, 2, 3, 4, 5],
+            "waterbody_type": [LAKE, RESERVOIR, RESERVOIR, OFF, RESERVOIR],
+            "gdw_construction_year": [1990, 1990, np.nan, 0, 0],
+        }
+    )
+    assert _permanent_waterbody_ids(waterbodies).tolist() == [1, 3, 5]
+    legacy: pd.DataFrame = waterbodies.drop(columns="gdw_construction_year")
+    assert _permanent_waterbody_ids(legacy).tolist() == [1, 2, 3, 5]
+    with pytest.raises(KeyError, match="waterbody_type"):
+        _permanent_waterbody_ids(legacy.drop(columns="waterbody_type"))
 
 
 def test_calculate_stream_length_high_res_diagonal() -> None:
@@ -1050,3 +1068,98 @@ def test_get_SWORD_river_widths_drops_the_pixel_floor() -> None:
     np.testing.assert_array_equal(
         widths, [[120.0, np.nan, np.nan], [48.0, np.nan, np.nan]]
     )
+
+
+def test_extract_dem_subgrid_loads_only_selected_chunks() -> None:
+    """Leave DEM chunks outside the selected region unread."""
+    import dask.array as da
+    from dask import delayed
+
+    def unavailable_block() -> np.ndarray:
+        """Represent an out-of-region DEM chunk that must not be read.
+
+        Raises:
+            RuntimeError: If the calculation reads outside the selected window.
+        """
+        raise RuntimeError("Out-of-region DEM chunk was read")
+
+    available: da.Array = da.ones((10, 10), chunks=(10, 10), dtype=np.float32)
+    unavailable: da.Array = da.from_delayed(
+        delayed(unavailable_block)(), shape=(10, 10), dtype=np.float32
+    )
+    source: xr.DataArray = xr.DataArray(
+        da.block([[available, unavailable], [unavailable, unavailable]]),
+        dims=("y", "x"),
+        coords={"y": -np.arange(20), "x": np.arange(20)},
+    )
+    target: xr.DataArray = xr.DataArray(
+        np.zeros((2, 2), dtype=np.float32),
+        dims=("y", "x"),
+        coords={"y": [-1, -4], "x": [1, 4]},
+    )
+    result: np.ndarray = _extract_1sec_subgrid(source, target)
+    np.testing.assert_array_equal(result, np.ones((6, 6), dtype=np.float32))
+
+
+def test_gdw_checks_after_grid_and_residence_filters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only keep GDW additions that survive the build and have an active cell.
+
+    Args:
+        monkeypatch: Replace the external data catalog with three reservoirs.
+        tmp_path: Temporary build report folder.
+    """
+    from shapely.geometry import box
+
+    mask: xr.DataArray = xr.DataArray(
+        [[False, True], [False, False]],
+        dims=("y", "x"),
+        coords={"x": [0, 1], "y": [1, 0]},
+    ).rio.write_crs(4326)
+    reservoirs: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        {
+            "waterbody_id": [1, 2, 3],
+            "waterbody_type": [RESERVOIR] * 3,
+            "volume_total": [86400.0, 86400.0, 86399.0],
+            "average_area": [100.0] * 3,
+            "average_discharge": [1.0] * 3,
+            "catchment_area_m2": [np.nan] * 3,
+        },
+        geometry=[
+            box(-0.2, 0.8, 0.2, 1.2),
+            box(0.8, 0.8, 1.2, 1.2),
+            box(-0.2, -0.2, 0.2, 0.2),
+        ],
+        crs=4326,
+    )
+    checks: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        {
+            "waterbody_id": pd.array([1, 2, 3], dtype="Int64"),
+            "addition_reason": ["added"] * 3,
+            "match_method": ["gdw_polygon"] * 3,
+        },
+        geometry=reservoirs.geometry,
+    )
+    monkeypatch.setattr(
+        "geb.build.modules.hydrography.load_and_enrich_waterbodies",
+        MagicMock(return_value=(reservoirs, checks)),
+    )
+    builder: MagicMock = MagicMock(
+        report_dir=tmp_path, logger=logging.getLogger(__name__)
+    )
+    builder.grid = {
+        "mask": mask,
+        "routing/upstream_area_m2": xr.ones_like(mask, dtype=np.float32),
+        "routing/river_ids": xr.ones_like(mask, dtype=np.int32),
+        "routing/upstream_area_n_cells": xr.ones_like(mask, dtype=np.int32),
+        "landsurface/elevation_min_m": xr.ones_like(mask, dtype=np.float32),
+    }
+    builder.other = {
+        "drainage/original_d8_elevation": xr.ones_like(mask, dtype=np.float32)
+    }
+    Hydrography.setup_waterbodies(builder)
+    report: pd.DataFrame = pd.read_csv(tmp_path / "waterbodies" / "gdw_checks.csv")
+    assert report.addition_reason.tolist() == ["added", "filtered_out", "filtered_out"]
+    assert report.waterbody_id.dropna().tolist() == [1]
+    assert builder.set_geom.call_args.args[0].waterbody_id.tolist() == [1]

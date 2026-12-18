@@ -18,6 +18,10 @@ from geb.build.data_catalog.global_exposure_model import gem_country_name_aliase
 from geb.build.data_catalog.glopop_sg import GLOPOP_SG
 from geb.build.methods import build_method
 from geb.build.workflows.crop_calendars import donate_and_receive_crop_prices
+from geb.build.workflows.flood_protection import (
+    get_flopros_standard_per_subbasin,
+    get_reach_geometries,
+)
 from geb.geb_types import (
     ArrayBool,
     ArrayFloat32,
@@ -2509,35 +2513,20 @@ class Agents(BuildModelBase):
         these data and the ``hydrology.routing.flood_protection`` configuration (see
         ``geb.workflows.flood_protection``).
 
-        Raises:
-            ValueError: If any river subbasin has no FLOPROS protection standard.
+        A reach is looked up by its subbasin polygon, or by its river line if it has no
+        subbasin (see ``get_reach_geometries``). Subbasins just outside the coarse
+        FLOPROS coastline take the standard of the nearest FLOPROS polygon (see
+        ``get_flopros_standard_per_subbasin``, which raises a ValueError if a subbasin
+        is too far from any FLOPROS polygon).
         """
         flopros: gpd.GeoDataFrame = self.data_catalog.fetch("flopros").read()
-        subbasins: gpd.GeoDataFrame = self.geom["routing/subbasins"]
-        if flopros.crs != subbasins.crs:
-            flopros = flopros.to_crs(subbasins.crs)
-
-        # Protection standard per subbasin; take the highest standard if a subbasin
-        # intersects multiple FLOPROS regions
-        subbasins_with_flopros: gpd.GeoDataFrame = gpd.sjoin(
-            subbasins, flopros, how="left", predicate="intersects"
-        ).reset_index()
-        protection_standards: pd.DataFrame = (
-            subbasins_with_flopros.groupby("COMID")["flood_protection_standard"]
-            .max()
-            .round()
-            .rename("flopros_standard")
-            .to_frame()
+        # Every river reach needs a standard, also the few without a subbasin polygon.
+        reach_geometries: gpd.GeoDataFrame = get_reach_geometries(
+            self.geom["routing/subbasins"], self.geom["routing/rivers"]
         )
-        missing_comids: pd.Index = protection_standards.index[
-            protection_standards["flopros_standard"].isna()
-        ]
-        if len(missing_comids) > 0:
-            raise ValueError(
-                f"{len(missing_comids)} river subbasins do not intersect any FLOPROS "
-                f"polygon with a protection standard (e.g. COMIDs {list(missing_comids[:10])}). "
-                "FLOPROS data is unavailable for (part of) this region."
-            )
+        protection_standards: pd.DataFrame = get_flopros_standard_per_subbasin(
+            reach_geometries, flopros, logger=self.logger
+        )
 
         flow_directions: xr.DataArray = self.other[
             "drainage/original_d8_flow_directions"

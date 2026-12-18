@@ -1,9 +1,8 @@
 """Data adapter for SWORD data."""
 
-import shutil
+import os
 import sqlite3
 import tempfile
-import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -33,62 +32,60 @@ class Sword(Adapter):
         self.version: str = version
 
     def fetch(self, url: str) -> Adapter:
-        """Process SWORD zip file to extract and convert to parquet.
+        """Process SWORD zip file to extract and convert to a single indexed GeoPackage.
+
+        Notes:
+            Parallel builds that share the global cache take turns through a file
+            lock, and all intermediate files are private to the process that holds
+            it. The final file is written next to its destination and then renamed,
+            so other processes never see a partially written file.
 
         Args:
             url: The URL to download the SWORD zip file from.
 
         Returns:
-            The adapter instance with the processed parquet file.
+            The adapter instance with the processed GeoPackage file.
         """
-        if not self.is_ready:
-            download_path: Path = self.root / url.split(sep="/")[-1]
-            fetch_and_save(url=url, file_path=download_path, logger=self.logger)
+        if self.is_ready:
+            return self
+        with self.fetch_lock():
+            # Another process may have finished the data while we waited.
+            if self.path.exists():
+                return self
+            with tempfile.TemporaryDirectory(
+                dir=self.root, prefix=".sword-"
+            ) as work_folder_name:
+                work_folder: Path = Path(work_folder_name)
+                download_path: Path = work_folder / url.split(sep="/")[-1]
+                fetch_and_save(url=url, file_path=download_path, logger=self.logger)
 
-            uncompressed_file: Path = download_path.with_suffix(suffix="")
-            with zipfile.ZipFile(file=download_path, mode="r") as zip_ref:
-                zip_ref.extractall(uncompressed_file)
+                uncompressed_folder: Path = work_folder / "extracted"
+                with zipfile.ZipFile(file=download_path, mode="r") as zip_ref:
+                    zip_ref.extractall(uncompressed_folder)
+                download_path.unlink()  # free disk space before merging
 
-            download_path.unlink()  # remove zip file
+                gdfs: list[gpd.GeoDataFrame] = []
+                for continent in ("sa", "na", "oc", "eu", "af", "as"):
+                    reaches: Path = (
+                        uncompressed_folder
+                        / "gpkg"
+                        / f"{continent}_sword_reaches_{self.version}.gpkg"
+                    )
+                    gdfs.append(gpd.read_file(reaches))
 
-            gdfs: list[gpd.GeoDataFrame] = []
-            downloaded_files: list[Path] = []
-            for continent in ("sa", "na", "oc", "eu", "af", "as"):
-                reaches: Path = (
-                    self.root
-                    / f"SWORD_{self.version}_gpkg"
-                    / "gpkg"
-                    / f"{continent}_sword_reaches_{self.version}.gpkg"
+                SWORD = pd.concat(gdfs, ignore_index=True)
+                # On the same file system as the destination, so the rename below is atomic.
+                temporary_path: Path = work_folder / "sword.gpkg"
+                SWORD.to_file(temporary_path)
+
+                # Create an index on the reach ID for fast lookups.
+                connection: sqlite3.Connection = sqlite3.connect(temporary_path)
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_reach_id ON sword (reach_id);"
                 )
+                connection.commit()
+                connection.close()
 
-                gdfs.append(gpd.read_file(reaches))
-
-            SWORD = pd.concat(gdfs, ignore_index=True)
-            temp_path = Path(tempfile.gettempdir()) / "sword.gpkg"
-            SWORD.to_file(temp_path)
-
-            time.sleep(5)  # wait a bit to ensure all file handles are closed
-
-            # Connect to the temporary GPKG
-            conn = sqlite3.connect(temp_path)
-            cursor = conn.cursor()
-
-            # Create an index on COMID
-            cursor.execute("""
-                CREATE INDEX IF NOT EXISTS idx_reach_id
-                ON sword (reach_id);
-            """)
-
-            conn.commit()
-            conn.close()
-
-            # Move the temporary file to the final path
-            shutil.move(temp_path, self.path)
-
-            time.sleep(5)  # wait a bit to ensure all file handles are closed
-
-            shutil.rmtree(
-                path=uncompressed_file, ignore_errors=True
-            )  # remove uncompressed folder
+                os.replace(temporary_path, self.path)
 
         return self
