@@ -2521,11 +2521,13 @@ class SFINCSRootModel:
     def has_completed_simulation(self, simulation_name: str) -> bool:
         """Checks whether a simulation of this root model has finished successfully.
 
-        A simulation is considered finished when its `sfincs_map.nc` can be opened
-        and contains at least one maximum water level (`zsmax` for subgrid models,
-        `hmax` otherwise) output step. SFINCS only writes the maximum at the end of
-        the simulation (`dtmaxout` is set very large), so a simulation that was
-        interrupted has no maximum output step, or a file that cannot be opened.
+        A simulation is considered finished when its `sfincs.log` reports that the
+        simulation finished and ends with the closing message of SFINCS, and its
+        `sfincs_map.nc` can be opened and contains at least one maximum water level
+        (`zsmax` for subgrid models, `hmax` otherwise) output step. The log is
+        needed because SFINCS already writes `sfincs_map.nc` with one maximum output
+        step at the start of a simulation, so the map file of an interrupted
+        simulation looks complete.
 
         The root model must be read (see `read`).
 
@@ -2535,7 +2537,26 @@ class SFINCSRootModel:
         Returns:
             True if the simulation has finished, False otherwise.
         """
-        map_path: Path = self.get_simulation_path(simulation_name) / "sfincs_map.nc"
+        simulation_path: Path = self.get_simulation_path(simulation_name)
+        log_path: Path = simulation_path / "sfincs.log"
+        if not log_path.is_file():
+            return False
+        log_lines: list[str] = [
+            line.strip()
+            for line in log_path.read_text(errors="replace").splitlines()
+            if line.strip()
+        ]
+        if (
+            not log_lines
+            or "Closing off SFINCS" not in log_lines[-1]
+            or not any("Simulation finished" in line for line in log_lines)
+        ):
+            self.logger.info(
+                f"SFINCS simulation in {simulation_path} did not finish: {log_path} does not end with the closing message of SFINCS."
+            )
+            return False
+
+        map_path: Path = simulation_path / "sfincs_map.nc"
         if not map_path.is_file():
             return False
         variable: str = "zsmax" if self.is_subgrid else "hmax"

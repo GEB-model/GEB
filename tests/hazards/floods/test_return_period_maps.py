@@ -33,6 +33,7 @@ def make_floods(output_folder: Path) -> Floods:
     floods.config = {
         "return_periods": RETURN_PERIODS,
         "minimum_flood_depth": 0.05,
+        "flood_map_resolution": "subgrid",
         "p_value_threshold": 0.05,
         "selection_strategy": "first_significant",
         "fixed_shape": 0.0,
@@ -184,15 +185,22 @@ def test_return_period_maps_hash(tmp_path: Path) -> None:
     for changed in changed_inputs:
         assert floods._get_return_period_maps_hash(**(kwargs | changed)) != reference
 
+    floods.config["flood_map_resolution"] = "dem"
+    dem_resolution_hash: str | None = floods._get_return_period_maps_hash(**kwargs)
+    assert dem_resolution_hash != reference
+
     floods.config["hydrograph_shape"]["window_days"] = 5.0
-    assert floods._get_return_period_maps_hash(**kwargs) != reference
+    assert floods._get_return_period_maps_hash(**kwargs) not in (
+        reference,
+        dem_resolution_hash,
+    )
 
 
 @pytest.mark.parametrize("subgrid", [True, False])
 def test_has_completed_simulation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subgrid: bool
 ) -> None:
-    """Test that only simulations with a maximum water level output count as finished.
+    """Test that only simulations with a closed log and maximum water level output count as finished.
 
     Args:
         tmp_path: Temporary folder for the SFINCS root model.
@@ -205,22 +213,48 @@ def test_has_completed_simulation(
     )
     variable: str = "zsmax" if subgrid else "hmax"
 
-    def write_map_file(simulation_name: str, n_timemax: int, var: str) -> None:
+    progress_log: str = (
+        "---------- Starting simulation -----------\n\n"
+        "   0% complete,       - s remaining ...\n"
+        "  50% complete,    23.1 s remaining ...\n"
+    )
+    finished_log: str = progress_log + (
+        " 100% complete,     0.0 s remaining ...\n\n"
+        "---------- Simulation finished -----------\n\n"
+        " Total time                   :     59.835\n\n"
+        " Average time step (s)  :      4.556\n\n"
+        "----------- Closing off SFINCS -----------\n"
+    )
+
+    def write_simulation(
+        simulation_name: str, n_timemax: int, var: str, log: str | None
+    ) -> None:
         folder: Path = root_model.get_simulation_path(simulation_name)
         folder.mkdir(parents=True)
         xr.Dataset(
             {var: (("timemax", "n", "m"), np.ones((n_timemax, 2, 3)))}
         ).to_netcdf(folder / "sfincs_map.nc", unlimited_dims=["timemax"])
+        if log is not None:
+            (folder / "sfincs.log").write_text(log)
 
-    write_map_file("finished", 1, variable)
-    write_map_file("interrupted", 0, variable)
-    write_map_file("other_variable", 1, "other")
+    write_simulation("finished", 1, variable, finished_log)
+    write_simulation("interrupted", 0, variable, progress_log)
+    # SFINCS writes a maximum output step at the start, so an interrupted
+    # simulation can have a complete looking map file
+    write_simulation("interrupted_with_map", 1, variable, progress_log)
+    write_simulation("no_log", 1, variable, None)
+    write_simulation("empty_log", 1, variable, "")
+    write_simulation("other_variable", 1, "other", finished_log)
     corrupt_folder: Path = root_model.get_simulation_path("corrupt")
     corrupt_folder.mkdir(parents=True)
     (corrupt_folder / "sfincs_map.nc").write_bytes(b"not a netcdf file")
+    (corrupt_folder / "sfincs.log").write_text(finished_log)
 
     assert root_model.has_completed_simulation("finished")
     assert not root_model.has_completed_simulation("interrupted")
+    assert not root_model.has_completed_simulation("interrupted_with_map")
+    assert not root_model.has_completed_simulation("no_log")
+    assert not root_model.has_completed_simulation("empty_log")
     assert not root_model.has_completed_simulation("other_variable")
     assert not root_model.has_completed_simulation("corrupt")
     assert not root_model.has_completed_simulation("missing")

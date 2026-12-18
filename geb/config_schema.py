@@ -135,7 +135,7 @@ class FloodsConfig(BaseModel):
     )
     reuse_floodmaps: bool = Field(
         ...,
-        description="Only used by estimate_return_periods. If true, SFINCS return period simulations that already finished (i.e., with a complete sfincs_map.nc in the 'simulations' folder of the SFINCS model) are not run again: their maximum flood depth is read from sfincs_map.nc. This allows continuing an interrupted run. The inputs of the reused simulations cannot be verified, so no hash is written for return period maps that use them, and with overwrite 'auto' such maps are regenerated (but again from reused simulations if reuse_floodmaps is true). SFINCS models that are rebuilt remove their simulations, so these are never reused.",
+        description="Only used by estimate_return_periods. If true, SFINCS return period simulations that already finished (i.e., with a sfincs.log that ends with the closing message of SFINCS and a sfincs_map.nc with the maximum water level in the 'simulations' folder of the SFINCS model; simulations that were interrupted are run again) are not run again: their maximum flood depth is read from sfincs_map.nc. This allows continuing an interrupted run. The inputs of the reused simulations cannot be verified, so no hash is written for return period maps that use them, and with overwrite 'auto' such maps are regenerated (but again from reused simulations if reuse_floodmaps is true). SFINCS models that are rebuilt remove their simulations, so these are never reused.",
     )
     coastal_only: bool = Field(
         ..., description="Whether to simulate coastal floods only."
