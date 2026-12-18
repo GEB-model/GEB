@@ -2339,6 +2339,59 @@ def test_kinematic_overland_flowing_into_downstream_inertial_reach() -> None:
         assert np.all(storage >= 0.0)
 
 
+def test_non_finite_kinematic_discharge_error_describes_the_reach() -> None:
+    """A non-finite kinematic discharge raises an error that names the reach and its inputs.
+
+    Such failures can occur only after many simulated years, so the error message must
+    be enough to find the cause. A reach without water stays finite (dry shortcut); a
+    wet reach with a broken storage coefficient gives NaN.
+    """
+    ldd = np.array([[2], [2], [5]], dtype=np.uint8)
+    mask = np.ones((3, 1), dtype=bool)
+    river_network = create_river_network(ldd, mask, transform=Affine.identity())
+    rivers_gdf = gpd.GeoDataFrame(
+        {
+            "downstream_ID": np.array([2, -1], dtype=np.int32),
+            "slope": np.array([0.05, 0.01], dtype=np.float32),
+        },
+        index=[1, 2],
+    )
+    router = _make_local_inertial(
+        dt=3600,
+        river_network=river_network,
+        river_length=np.full(3, 1000.0, dtype=np.float32),
+        river_width=np.full(3, 20.0, dtype=np.float32),
+        river_ids=np.array([-1, 1, 2], dtype=np.int32),
+        use_kinematic=np.array([True, False, False], dtype=bool),
+        rivers_gdf=rivers_gdf,
+        bankfull_river_elevation_m=np.array([150.0, 100.0, 0.0], dtype=np.float32),
+    )
+    step_arguments: dict = dict(
+        Q_prev_m3_s=np.zeros(3, dtype=np.float32),
+        river_storage_m3=np.zeros(3, dtype=np.float64),
+        evaporation_m3=np.zeros(3, dtype=np.float32),
+        transmission_loss_m3=np.zeros(3, dtype=np.float32),
+        waterbody_storage_m3=np.zeros(0, dtype=np.float64),
+        outflow_per_waterbody_m3=np.zeros(0, dtype=np.float32),
+        retention_storage_m3=np.zeros(0, dtype=np.float32),
+        retention_activation_threshold_m3_s=np.zeros(0, dtype=np.float32),
+    )
+    router._kinematic_topology.river_storage_alpha[0] = np.float32(np.nan)
+
+    # dry reach: the broken coefficient is not used
+    router.step(sideflow_m3=np.zeros(3, dtype=np.float32), **step_arguments)
+
+    with pytest.raises(ValueError, match="Non-finite") as error:
+        router.step(
+            sideflow_m3=np.array([3600.0, 0.0, 0.0], dtype=np.float32),
+            **step_arguments,
+        )
+    message: str = str(error.value)
+    assert "kinematic reach 0" in message
+    assert "alpha nan" in message
+    assert "sideflow 3600.0 m3" in message
+
+
 def test_alternating_kinematic_inertial_network() -> None:
     """Test complex mixed topology: Kinematic -> Inertial -> Kinematic -> Inertial."""
     n_cells = 4
