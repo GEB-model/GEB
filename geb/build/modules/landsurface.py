@@ -29,6 +29,7 @@ from geb.workflows.raster import (
     resample_chunked,
     resample_like,
 )
+from geb.workflows.river_network import HAND_NODATA, height_above_nearest_drain
 
 from ..workflows.soilgrids import process_soilgrids
 from .base import BuildModelBase
@@ -954,10 +955,14 @@ class LandSurface(BuildModelBase):
         is_stream: np.ndarray = (
             flow_raster.upstream_area("km2") > channel_initiation_area_km2
         )
-        height: np.ndarray = flow_raster.hand(is_stream, elevation).astype(np.float32)
+        height: np.ndarray = height_above_nearest_drain(
+            flow_raster, is_stream, elevation
+        ).astype(np.float32)
         # Pixels outside the model domain get NaN; small negative heights from the
         # depression filling are set to 0 (the pixel lies at stream level).
-        height = np.where(outside | (height == nodata), np.nan, np.maximum(height, 0.0))
+        height = np.where(
+            outside | (height == HAND_NODATA), np.nan, np.maximum(height, 0.0)
+        )
         height_da: xr.DataArray = self.full_like(
             elevation_da, fill_value=np.nan, nodata=np.nan, dtype=np.float32
         )

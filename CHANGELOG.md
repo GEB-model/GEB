@@ -3,6 +3,7 @@
 - Groundwater: beside embanked rivers, river water that seeps into a full aquifer now leaves it at the land surface within the hour, instead of raising heads far above the land. Groundwater drainage and riverbed seepage are solved together every hour, and a full aquifer stores water by compression. MODFLOW now converges at a head change of 1 cm (was 1 mm), which is faster.
 - Snow: wet snow packs stay at 0 °C (rounding made about a fifth of them act as dry snow), rain on cold snow refreezes in the same hour, and sublimation uses the latent heat of sublimation.
 - Performance (macOS): GEB uses numba's TBB threading layer on macOS when numba has it, as in the new pixi environment (`pixi.toml`; `pixi install`), which takes numba and TBB from conda-forge on macOS and everything else from PyPI.
+- Performance (build): `setup_elevation_zones` is much faster. The height above the nearest drain (HAND) is now computed with a compiled function (`geb.workflows.river_network.height_above_nearest_drain`) instead of pyflwdir's `FlwdirRaster.hand`, which is a plain Python loop (about 200x faster, identical results). This also speeds up the hydrography build steps and the SFINCS flood plain selection.
 - Performance (Rhine-Meuse): routing is several times faster with unchanged results, and the land surface is about 3.5x faster with results changing at rounding level (fast-math flags `contract`, `arcp`, `reassoc`). Reporting values at many points is faster.
 
 # v1.0.1

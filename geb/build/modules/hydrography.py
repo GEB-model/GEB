@@ -70,7 +70,10 @@ from geb.workflows.raster import (
     rasterize_like,
     snap_to_grid,
 )
-from geb.workflows.river_network import propagate_downstream
+from geb.workflows.river_network import (
+    height_above_nearest_drain,
+    propagate_downstream,
+)
 from geb.workflows.river_profiles import (
     estimate_river_surface_profiles,
     line_vertex_distances_m,
@@ -291,7 +294,7 @@ def _flooded_area_per_outflow(
         area (m2).
     """
     hand_3sec = np.maximum(
-        flow_raster_high_res.hand(drain=drain_high_res, elevtn=elev_3sec),
+        height_above_nearest_drain(flow_raster_high_res, drain_high_res, elev_3sec),
         np.float32(0.0),
     )
     drain_elev_1sec = np.repeat(np.repeat(elev_3sec - hand_3sec, 3, axis=0), 3, axis=1)
@@ -2288,8 +2291,8 @@ class Hydrography(BuildModelBase):
         height_above_nearest_drainage_m = self.full_like(
             elevation_min, fill_value=np.nan, nodata=np.nan, dtype=np.float32
         )
-        height_above_nearest_drainage_m.values = flow_raster.hand(
-            (COMID_IDs_raster != -1).values, elevation_min.values
+        height_above_nearest_drainage_m.values = height_above_nearest_drain(
+            flow_raster, (COMID_IDs_raster != -1).values, elevation_min.values
         ).astype(np.float32)
         height_above_nearest_drainage_m.values[
             height_above_nearest_drainage_m.values == -9999.0

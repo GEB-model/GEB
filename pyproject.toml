@@ -43,7 +43,7 @@ dependencies = [
     "openpyxl>=3.1.2",
     "pandas>=3.0.0",
     "pyarrow>=17.0.0",
-    "pyflwdir>=0.5.11",
+    "pyflwdir>=0.5.11",  # when a release includes Deltares/pyflwdir#146, raise this and remove geb.workflows.river_network.height_above_nearest_drain
     "pyogrio>=0.9.0",
     "pyresample>=1.32.0",
     "pytest",

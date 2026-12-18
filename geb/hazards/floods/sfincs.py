@@ -75,6 +75,7 @@ from geb.workflows.raster import (
     pad_xy,
     rasterize_like,
 )
+from geb.workflows.river_network import height_above_nearest_drain
 from geb.workflows.river_profiles import (
     estimate_river_surface_profiles,
     river_bed_profiles,
@@ -1352,8 +1353,8 @@ class SFINCSRootModel:
         height_above_nearest_drainage = xr.full_like(
             self.elevation, np.nan, dtype=np.float32
         )
-        height_above_nearest_drainage.values = flow_raster.hand(
-            drain=drainage_cells.values, elevtn=elevation
+        height_above_nearest_drainage.values = height_above_nearest_drain(
+            flow_raster, drainage_cells.values, elevation
         )
         height_above_nearest_drainage = xr.where(
             height_above_nearest_drainage != -9999.0,  # -9999 is the NaN value for HAND
