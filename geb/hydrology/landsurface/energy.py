@@ -1114,126 +1114,155 @@ def solve_soil_enthalpy_column(
         derivative_net_radiation_W_per_m2_K + derivative_sensible_heat_W_per_m2_K
     )
 
-    # Tridiagonal system matrix and rhs.
-    # Top layer
-    conductance_to_layer_below = thermal_conductances_between_layer_centers_W_per_m2_K[
-        0
-    ]
-    alpha_0 = dT_dH_linearized[0]
-    beta_0 = beta_linearized[0]
-    alpha_1 = dT_dH_linearized[1]
-    beta_1 = beta_linearized[1]
-
-    init_enthalpy_0 = (
-        snow_enthalpy_J_per_m2[0]
-        if n_active_snow_layers > 0
-        else soil_enthalpies_J_per_m2[0]
-    )
-    main_diagonal_b[0] = (
-        inv_dt
-        + (surface_thermal_conductance_W_per_m2_K + conductance_to_layer_below)
-        * alpha_0
-    )
-    upper_diagonal_c[0] = -conductance_to_layer_below * alpha_1
-    rhs_vector_d[0] = (
-        inv_dt * init_enthalpy_0
-        + flux_star_W_per_m2
-        - (surface_thermal_conductance_W_per_m2_K + conductance_to_layer_below) * beta_0
-        + conductance_to_layer_below * beta_1
-    )
-
-    # Intermediate layers
-    for layer_idx in range(1, n_total_layers - 1):
-        conductance_to_layer_above = (
-            thermal_conductances_between_layer_centers_W_per_m2_K[layer_idx - 1]
-        )
+    # Snow at 0 °C (enthalpy >= 0) holds no liquid water, as positive enthalpy melts at
+    # once. It is first solved at a fixed 0 °C, so energy it gains goes into melt. If it
+    # loses energy instead, it is solved again as frozen snow; at a fixed 0 °C a thin
+    # layer would keep losing heat without cooling down, far below the air temperature.
+    for _ in range(2):
+        # Tridiagonal system matrix and rhs.
+        # Top layer
         conductance_to_layer_below = (
-            thermal_conductances_between_layer_centers_W_per_m2_K[layer_idx]
+            thermal_conductances_between_layer_centers_W_per_m2_K[0]
+        )
+        alpha_0 = dT_dH_linearized[0]
+        beta_0 = beta_linearized[0]
+        alpha_1 = dT_dH_linearized[1]
+        beta_1 = beta_linearized[1]
+
+        init_enthalpy_0 = (
+            snow_enthalpy_J_per_m2[0]
+            if n_active_snow_layers > 0
+            else soil_enthalpies_J_per_m2[0]
+        )
+        main_diagonal_b[0] = (
+            inv_dt
+            + (surface_thermal_conductance_W_per_m2_K + conductance_to_layer_below)
+            * alpha_0
+        )
+        upper_diagonal_c[0] = -conductance_to_layer_below * alpha_1
+        rhs_vector_d[0] = (
+            inv_dt * init_enthalpy_0
+            + flux_star_W_per_m2
+            - (surface_thermal_conductance_W_per_m2_K + conductance_to_layer_below)
+            * beta_0
+            + conductance_to_layer_below * beta_1
         )
 
-        beta_im1 = beta_linearized[layer_idx - 1]
-        alpha_i = dT_dH_linearized[layer_idx]
-        beta_i = beta_linearized[layer_idx]
-        alpha_ip1 = dT_dH_linearized[layer_idx + 1]
-        beta_ip1 = beta_linearized[layer_idx + 1]
+        # Intermediate layers
+        for layer_idx in range(1, n_total_layers - 1):
+            conductance_to_layer_above = (
+                thermal_conductances_between_layer_centers_W_per_m2_K[layer_idx - 1]
+            )
+            conductance_to_layer_below = (
+                thermal_conductances_between_layer_centers_W_per_m2_K[layer_idx]
+            )
 
-        init_enthalpy_i = (
-            snow_enthalpy_J_per_m2[layer_idx]
-            if layer_idx < n_active_snow_layers
-            else soil_enthalpies_J_per_m2[layer_idx - n_active_snow_layers]
+            beta_im1 = beta_linearized[layer_idx - 1]
+            alpha_i = dT_dH_linearized[layer_idx]
+            beta_i = beta_linearized[layer_idx]
+            alpha_ip1 = dT_dH_linearized[layer_idx + 1]
+            beta_ip1 = beta_linearized[layer_idx + 1]
+
+            init_enthalpy_i = (
+                snow_enthalpy_J_per_m2[layer_idx]
+                if layer_idx < n_active_snow_layers
+                else soil_enthalpies_J_per_m2[layer_idx - n_active_snow_layers]
+            )
+            main_diagonal_b[layer_idx] = (
+                inv_dt
+                + (conductance_to_layer_above + conductance_to_layer_below) * alpha_i
+            )
+            upper_diagonal_c[layer_idx] = -conductance_to_layer_below * alpha_ip1
+            rhs_vector_d[layer_idx] = (
+                inv_dt * init_enthalpy_i
+                - (conductance_to_layer_above + conductance_to_layer_below) * beta_i
+                + conductance_to_layer_above * beta_im1
+                + conductance_to_layer_below * beta_ip1
+            )
+
+        # Bottom layer (Dirichlet boundary).
+        last_idx = n_total_layers - 1
+        conductance_to_layer_above = (
+            thermal_conductances_between_layer_centers_W_per_m2_K[last_idx - 1]
         )
-        main_diagonal_b[layer_idx] = (
-            inv_dt + (conductance_to_layer_above + conductance_to_layer_below) * alpha_i
-        )
-        upper_diagonal_c[layer_idx] = -conductance_to_layer_below * alpha_ip1
-        rhs_vector_d[layer_idx] = (
-            inv_dt * init_enthalpy_i
-            - (conductance_to_layer_above + conductance_to_layer_below) * beta_i
-            + conductance_to_layer_above * beta_im1
-            + conductance_to_layer_below * beta_ip1
+        conductance_to_deep_soil_boundary_W_per_m2_K = lambda_bottom_layer_W_per_m_K / (
+            np.float32(0.5)
+            * max(layer_thicknesses_m[N_SOIL_LAYERS - 1], np.float32(1e-6))
         )
 
-    # Bottom layer (Dirichlet boundary).
-    last_idx = n_total_layers - 1
-    conductance_to_layer_above = thermal_conductances_between_layer_centers_W_per_m2_K[
-        last_idx - 1
-    ]
-    conductance_to_deep_soil_boundary_W_per_m2_K = lambda_bottom_layer_W_per_m_K / (
-        np.float32(0.5) * max(layer_thicknesses_m[N_SOIL_LAYERS - 1], np.float32(1e-6))
-    )
+        alpha_last = dT_dH_linearized[last_idx]
+        beta_last = beta_linearized[last_idx]
+        beta_above = beta_linearized[last_idx - 1]
 
-    alpha_last = dT_dH_linearized[last_idx]
-    beta_last = beta_linearized[last_idx]
-    beta_above = beta_linearized[last_idx - 1]
-
-    init_enthalpy_last = soil_enthalpies_J_per_m2[N_SOIL_LAYERS - 1]
-    main_diagonal_b[last_idx] = (
-        inv_dt
-        + (conductance_to_layer_above + conductance_to_deep_soil_boundary_W_per_m2_K)
-        * alpha_last
-    )
-    upper_diagonal_c[last_idx] = np.float32(0.0)
-    rhs_vector_d[last_idx] = (
-        inv_dt * init_enthalpy_last
-        + conductance_to_deep_soil_boundary_W_per_m2_K * deep_soil_temperature_C
-        - (conductance_to_layer_above + conductance_to_deep_soil_boundary_W_per_m2_K)
-        * beta_last
-        + conductance_to_layer_above * beta_above
-    )
-
-    # Thomas algorithm forward sweep and back substitution.
-    # Scratch memory optimization:
-    # 1. upper_diagonal_c is overwritten in-place to store the forward substitution coefficients c'.
-    # 2. rhs_vector_d is overwritten in-place to store d' and the back-substituted enthalpy solutions.
-    # 3. Subdiagonal element a[i] = -conductance * dT_dH is evaluated on the fly in a CPU register (lower_diagonal_sub_a),
-    #    eliminating the need to allocate and write into a dedicated lower_diagonal_a stack array.
-    if main_diagonal_b[0] == np.float32(0.0):
-        upper_diagonal_c[0] = np.float32(0.0)
-        rhs_vector_d[0] = np.float32(0.0)
-    else:
-        upper_diagonal_c[0] = upper_diagonal_c[0] / main_diagonal_b[0]
-        rhs_vector_d[0] = rhs_vector_d[0] / main_diagonal_b[0]
-
-    for layer_idx in range(1, n_total_layers):
-        lower_diagonal_sub_a: np.float32 = (
-            -thermal_conductances_between_layer_centers_W_per_m2_K[layer_idx - 1]
-            * dT_dH_linearized[layer_idx - 1]
+        init_enthalpy_last = soil_enthalpies_J_per_m2[N_SOIL_LAYERS - 1]
+        main_diagonal_b[last_idx] = (
+            inv_dt
+            + (
+                conductance_to_layer_above
+                + conductance_to_deep_soil_boundary_W_per_m2_K
+            )
+            * alpha_last
         )
-        denominator = (
-            main_diagonal_b[layer_idx]
-            - lower_diagonal_sub_a * upper_diagonal_c[layer_idx - 1]
+        upper_diagonal_c[last_idx] = np.float32(0.0)
+        rhs_vector_d[last_idx] = (
+            inv_dt * init_enthalpy_last
+            + conductance_to_deep_soil_boundary_W_per_m2_K * deep_soil_temperature_C
+            - (
+                conductance_to_layer_above
+                + conductance_to_deep_soil_boundary_W_per_m2_K
+            )
+            * beta_last
+            + conductance_to_layer_above * beta_above
         )
-        if layer_idx < n_total_layers - 1:
-            upper_diagonal_c[layer_idx] = upper_diagonal_c[layer_idx] / denominator
-        rhs_vector_d[layer_idx] = (
-            rhs_vector_d[layer_idx] - lower_diagonal_sub_a * rhs_vector_d[layer_idx - 1]
-        ) / denominator
 
-    for layer_idx in range(n_total_layers - 2, -1, -1):
-        rhs_vector_d[layer_idx] = (
-            rhs_vector_d[layer_idx]
-            - upper_diagonal_c[layer_idx] * rhs_vector_d[layer_idx + 1]
-        )
+        # Thomas algorithm forward sweep and back substitution.
+        # Scratch memory optimization:
+        # 1. upper_diagonal_c is overwritten in-place to store the forward substitution coefficients c'.
+        # 2. rhs_vector_d is overwritten in-place to store d' and the back-substituted enthalpy solutions.
+        # 3. Subdiagonal element a[i] = -conductance * dT_dH is evaluated on the fly in a CPU register (lower_diagonal_sub_a),
+        #    eliminating the need to allocate and write into a dedicated lower_diagonal_a stack array.
+        if main_diagonal_b[0] == np.float32(0.0):
+            upper_diagonal_c[0] = np.float32(0.0)
+            rhs_vector_d[0] = np.float32(0.0)
+        else:
+            upper_diagonal_c[0] = upper_diagonal_c[0] / main_diagonal_b[0]
+            rhs_vector_d[0] = rhs_vector_d[0] / main_diagonal_b[0]
+
+        for layer_idx in range(1, n_total_layers):
+            lower_diagonal_sub_a: np.float32 = (
+                -thermal_conductances_between_layer_centers_W_per_m2_K[layer_idx - 1]
+                * dT_dH_linearized[layer_idx - 1]
+            )
+            denominator = (
+                main_diagonal_b[layer_idx]
+                - lower_diagonal_sub_a * upper_diagonal_c[layer_idx - 1]
+            )
+            if layer_idx < n_total_layers - 1:
+                upper_diagonal_c[layer_idx] = upper_diagonal_c[layer_idx] / denominator
+            rhs_vector_d[layer_idx] = (
+                rhs_vector_d[layer_idx]
+                - lower_diagonal_sub_a * rhs_vector_d[layer_idx - 1]
+            ) / denominator
+
+        for layer_idx in range(n_total_layers - 2, -1, -1):
+            rhs_vector_d[layer_idx] = (
+                rhs_vector_d[layer_idx]
+                - upper_diagonal_c[layer_idx] * rhs_vector_d[layer_idx + 1]
+            )
+        refreezing: bool = False
+        for snow_layer_idx in range(n_active_snow_layers):
+            if dT_dH_linearized[snow_layer_idx] == np.float32(0.0) and rhs_vector_d[
+                snow_layer_idx
+            ] < np.float32(0.0):
+                dT_dH_linearized[snow_layer_idx] = np.float32(1.0) / max(
+                    np.float32(snow_water_equivalent_m[snow_layer_idx])
+                    * RHO_WATER_KG_PER_M3
+                    * SPECIFIC_HEAT_CAPACITY_ICE_J_PER_KG_K,
+                    np.float32(1.0),
+                )
+                refreezing = True
+        if not refreezing:
+            break
 
     for snow_layer_idx in range(n_active_snow_layers):
         snow_enthalpy_J_per_m2[snow_layer_idx] = rhs_vector_d[snow_layer_idx]
