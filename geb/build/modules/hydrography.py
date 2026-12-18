@@ -2986,16 +2986,6 @@ class Hydrography(BuildModelBase):
                 dam_checks.loc[skipped_dam, "waterbody_id"] = pd.NA
                 self.logger.warning("Skipping GDW reservoir %s: %s", gdw_id, reason)
 
-        if mode != "off":
-            self.set_geom(dam_checks, name="waterbodies/gdw_checks")
-            checks_path: Path = self.report_dir / "waterbodies" / "gdw_checks.csv"
-            checks_path.parent.mkdir(parents=True, exist_ok=True)
-            dam_checks.drop(columns="geometry").to_csv(checks_path, index=False)
-            self.logger.info(
-                "GDW match results: %s",
-                dam_checks["match_method"].value_counts().to_dict(),
-            )
-
         # Sample lake surface elevation directly from original_d8_elevation at representative points
         if not waterbodies.empty:
             original_d8_elevation: xr.DataArray = self.other[
@@ -3009,6 +2999,9 @@ class Hydrography(BuildModelBase):
             ).values.astype(np.float32)
 
         waterbody_id_array: TwoDArrayInt32 = waterbody_id.values.copy()
+        # Cells outside the domain are discarded on write. Exclude them before
+        # selecting outlets and deciding which waterbodies have cells.
+        waterbody_id_array[self.grid["mask"].values] = -1
         if np.any(waterbody_id_array != -1):
             # a lake keeps only the cells whose upstream area it can drain, so a small
             # lake next to a river does not take over the river cell
@@ -3051,7 +3044,24 @@ class Hydrography(BuildModelBase):
                 elevation_min_m=elevation_min_m,
             )
         else:
+            waterbodies = waterbodies.iloc[:0]
             waterbody_outflows = np.full_like(waterbody_id_array, -1, dtype=np.int32)
+
+        if mode != "off":
+            # A GDW addition may still fail the residence-time or grid filters.
+            excluded: pd.Series = dam_checks["addition_reason"].eq(
+                "added"
+            ) & ~dam_checks["waterbody_id"].isin(waterbodies["waterbody_id"])
+            dam_checks.loc[excluded, "addition_reason"] = "filtered_out"
+            dam_checks.loc[excluded, "waterbody_id"] = pd.NA
+            self.set_geom(dam_checks, name="waterbodies/gdw_checks")
+            checks_path: Path = self.report_dir / "waterbodies" / "gdw_checks.csv"
+            checks_path.parent.mkdir(parents=True, exist_ok=True)
+            dam_checks.drop(columns="geometry").to_csv(checks_path, index=False)
+            self.logger.info(
+                "GDW match results: %s",
+                dam_checks["match_method"].value_counts().to_dict(),
+            )
 
         waterbody_id.data = waterbody_id_array
         self.set_grid(waterbody_id, name="waterbodies/waterbody_id")

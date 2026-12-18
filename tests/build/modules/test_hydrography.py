@@ -1099,3 +1099,67 @@ def test_extract_dem_subgrid_loads_only_selected_chunks() -> None:
     )
     result: np.ndarray = _extract_1sec_subgrid(source, target)
     np.testing.assert_array_equal(result, np.ones((6, 6), dtype=np.float32))
+
+
+def test_gdw_checks_after_grid_and_residence_filters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only keep GDW additions that survive the build and have an active cell.
+
+    Args:
+        monkeypatch: Replace the external data catalog with three reservoirs.
+        tmp_path: Temporary build report folder.
+    """
+    from shapely.geometry import box
+
+    mask: xr.DataArray = xr.DataArray(
+        [[False, True], [False, False]],
+        dims=("y", "x"),
+        coords={"x": [0, 1], "y": [1, 0]},
+    ).rio.write_crs(4326)
+    reservoirs: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        {
+            "waterbody_id": [1, 2, 3],
+            "waterbody_type": [RESERVOIR] * 3,
+            "volume_total": [86400.0, 86400.0, 86399.0],
+            "average_area": [100.0] * 3,
+            "average_discharge": [1.0] * 3,
+            "catchment_area_m2": [np.nan] * 3,
+        },
+        geometry=[
+            box(-0.2, 0.8, 0.2, 1.2),
+            box(0.8, 0.8, 1.2, 1.2),
+            box(-0.2, -0.2, 0.2, 0.2),
+        ],
+        crs=4326,
+    )
+    checks: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        {
+            "waterbody_id": pd.array([1, 2, 3], dtype="Int64"),
+            "addition_reason": ["added"] * 3,
+            "match_method": ["gdw_polygon"] * 3,
+        },
+        geometry=reservoirs.geometry,
+    )
+    monkeypatch.setattr(
+        "geb.build.modules.hydrography.load_and_enrich_waterbodies",
+        MagicMock(return_value=(reservoirs, checks)),
+    )
+    builder: MagicMock = MagicMock(
+        report_dir=tmp_path, logger=logging.getLogger(__name__)
+    )
+    builder.grid = {
+        "mask": mask,
+        "routing/upstream_area_m2": xr.ones_like(mask, dtype=np.float32),
+        "routing/river_ids": xr.ones_like(mask, dtype=np.int32),
+        "routing/upstream_area_n_cells": xr.ones_like(mask, dtype=np.int32),
+        "landsurface/elevation_min_m": xr.ones_like(mask, dtype=np.float32),
+    }
+    builder.other = {
+        "drainage/original_d8_elevation": xr.ones_like(mask, dtype=np.float32)
+    }
+    Hydrography.setup_waterbodies(builder)
+    report: pd.DataFrame = pd.read_csv(tmp_path / "waterbodies" / "gdw_checks.csv")
+    assert report.addition_reason.tolist() == ["added", "filtered_out", "filtered_out"]
+    assert report.waterbody_id.dropna().tolist() == [1]
+    assert builder.set_geom.call_args.args[0].waterbody_id.tolist() == [1]

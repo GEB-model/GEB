@@ -32,7 +32,8 @@ def test_reservoir_activation_preserves_storage(year: int) -> None:
     routing: Mock = Mock()
     routing.var.river_storage_m3 = np.array([0.0, 3.0, 4.0, 5.0])
     routing.var.discharge_in_rivers_m3_s_substep = np.zeros(4, dtype=np.float32)
-    waterbodies.hydrology = Mock(routing=routing)
+    water_demand: Mock = Mock()
+    waterbodies.hydrology = Mock(routing=routing, water_demand=water_demand)
     waterbodies.report = Mock()
 
     waterbodies.step()
@@ -42,6 +43,7 @@ def test_reservoir_activation_preserves_storage(year: int) -> None:
             waterbodies.grid.var.waterbody_ids, [0, -1, -1, -1]
         )
         routing.set_router.assert_not_called()
+        water_demand.update_abstraction_rivers.assert_not_called()
     else:
         np.testing.assert_array_equal(waterbodies.grid.var.waterbody_ids, [0, 1, 1, -1])
         np.testing.assert_array_equal(waterbodies.var.storage, [10.0, 7.0])
@@ -51,4 +53,5 @@ def test_reservoir_activation_preserves_storage(year: int) -> None:
         routing.set_router.assert_called_once_with(initialize_storage=False)
         waterbodies.step()
         routing.set_router.assert_called_once()
+        water_demand.update_abstraction_rivers.assert_called_once()
         assert waterbodies.var.storage[1] == 7.0

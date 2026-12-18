@@ -1652,3 +1652,70 @@ def test_get_value_rejects_invalid_scalars(value: Any, error: type[Exception]) -
     reporter: Reporter = object.__new__(Reporter)
     with pytest.raises(error):
         reporter._get_value("hydrology", None, {"x": value}, ".x")
+
+
+def test_checkpoint_restores_report_history(tmp_path: Path) -> None:
+    """Compare interrupted and continuous reports across New Year and a changed river layout.
+
+    Args:
+        tmp_path: Temporary report and checkpoint folders.
+    """
+    from types import SimpleNamespace
+
+    import geopandas as gpd
+    import pandas as pd
+    from shapely.geometry import LineString
+
+    entries: dict = _many_values_report_config()
+    entries["hydrology.routing"]["rivers"] = {
+        "varname": "var.rivers",
+        "type": "geodataframe",
+        "function": None,
+    }
+    continuous: Any = _reporter_with_grid(tmp_path / "full", entries, 4)
+    restarted: Any = _reporter_with_grid(tmp_path / "part", entries, 4)
+    checkpoint: Path = tmp_path / "reports.zip"
+    start: datetime.datetime = continuous.model.simulation_start
+    for day in range(4):
+        if day in (2, 3):
+            restarted.save_checkpoint(checkpoint)
+            restarted = _reporter_with_grid(tmp_path / "part", {}, 4)
+            restarted.model.in_spinup = False
+            # Reports can begin later than run_start after a legacy checkpoint.
+            restarted.model.run_start = start - datetime.timedelta(days=1)
+            restarted.model.simulation_start = start + datetime.timedelta(days=day)
+            restarted.load_checkpoint(checkpoint)
+        values: np.ndarray = np.arange(19, dtype=np.float32) + day
+        module: Any = SimpleNamespace(
+            var=SimpleNamespace(
+                discharge_per_substep=np.tile(values, (24, 1)),
+                storage=values,
+                storage64=values.astype(float),
+                layers=np.ones((3, 30)),
+                rivers=gpd.GeoDataFrame(
+                    {"depth": [day]}, geometry=[LineString([(0, 0), (1, 1)])], crs=4326
+                ),
+            )
+        )
+        for reporter in (continuous, restarted):
+            reporter.model.current_time = start + datetime.timedelta(days=day)
+            reporter.model.current_timestep = (
+                reporter.model.current_time - reporter.model.simulation_start
+            ).days
+            reporter.model.n_timesteps = (
+                reporter.model.simulation_end - reporter.model.simulation_start
+            ).days + 1
+            reporter.report(
+                module,
+                {"head_m": values, "outflow_m3": np.float64(day)},
+                "hydrology.routing",
+                reporter.variables_to_report["hydrology.routing"],
+            )
+    continuous.finalize()
+    restarted.finalize()
+    path: Path
+    for path in (tmp_path / "full").rglob("*parquet"):
+        pd.testing.assert_frame_equal(
+            pd.read_parquet(path),
+            pd.read_parquet(tmp_path / "part" / path.relative_to(tmp_path / "full")),
+        )

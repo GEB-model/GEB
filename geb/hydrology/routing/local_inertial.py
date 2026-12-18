@@ -964,6 +964,82 @@ class LocalInertial:
             levee_depth=levee_depth_inertial,
         )
 
+    def _describe_non_finite_kinematic_reaches(
+        self,
+        waterbody_storage_m3: ArrayFloat64,
+        outflow_per_waterbody_m3: ArrayFloat32,
+        retention_storage_m3: ArrayFloat32,
+        max_reaches: int = 10,
+    ) -> str:
+        """Describe the kinematic reaches whose new discharge is not finite.
+
+        A non-finite discharge in one reach can come from its own parameters, its
+        state, its upstream inflow, a waterbody that releases into it or a retention
+        basin. The kinematic step does not keep these per reach, so they are collected
+        here after the step, to make the error message enough to find the cause
+        (several of these failures only occur after many simulated years).
+
+        Notes:
+            Called after the kinematic step: the river storage of the reach is the
+            updated one, and the waterbody inflow buffer of the reach was already used.
+
+        Args:
+            waterbody_storage_m3: Storage per waterbody after the release (m³).
+            outflow_per_waterbody_m3: Prescribed outflow volume per waterbody of this
+                timestep, NaN for lakes that release through their weir (m³).
+            retention_storage_m3: Storage per retention basin (m³).
+            max_reaches: Largest number of reaches that are described.
+
+        Returns:
+            A multi-line description, starting with a newline.
+        """
+        kin: KinematicTopology = self._kinematic_topology
+        updated_discharge_kinematic: ArrayFloat32 = self._updated_discharge_perm[
+            : self.n_kinematic
+        ]
+        bad_reaches: np.ndarray = np.flatnonzero(
+            ~np.isfinite(updated_discharge_kinematic)
+        )
+        lines: list[str] = []
+        for reach in bad_reaches[:max_reaches]:
+            reach_index: int = int(reach)
+            # Waterbodies that release directly into this reach.
+            source_waterbodies: np.ndarray = np.asarray(kin.wb_to_kin_wb_id)[
+                np.asarray(kin.wb_to_kin_target_reach) == reach_index
+            ]
+            upstream_reaches: np.ndarray = np.flatnonzero(
+                np.asarray(kin.kin_ds_reach) == reach_index
+            )
+            retention_id: int = int(kin.retention_node_id[reach_index])
+            lines.append(
+                f"kinematic reach {reach_index} (grid cell {int(self.sorted_idxs[reach_index])}): "
+                f"new discharge {updated_discharge_kinematic[reach_index]}, "
+                f"previous discharge {self._discharge_prev_perm[reach_index]} m3/s, "
+                f"upstream inflow {kin.kin_inflow_m3_s[reach_index]} m3/s from {upstream_reaches.size} reaches "
+                f"(previous discharge of those: {self._discharge_prev_perm[upstream_reaches[:5]].tolist()}), "
+                f"sideflow {self._sideflow_perm[reach_index]} m3, "
+                f"evaporation {self._evaporation_perm[reach_index]} m3, "
+                f"transmission loss {self._transmission_loss_perm[reach_index]} m3, "
+                f"storage after step {self._river_storage_perm[reach_index]} m3, "
+                f"alpha {kin.river_storage_alpha[reach_index]}, beta {kin.river_storage_beta[reach_index]}, "
+                f"length {kin.river_length[reach_index]} m, width {kin.stream_width[reach_index]} m, "
+                f"bankfull depth {kin.bankfull_depth[reach_index]} m, "
+                f"floodplain width {kin.floodplain_width[reach_index]} m, "
+                f"floodplain conveyance {kin.floodplain_conveyance[reach_index]}, "
+                f"downstream reach {int(kin.kin_ds_reach[reach_index])}, "
+                f"downstream waterbody {int(kin.kin_ds_waterbody_id[reach_index])}, "
+                f"releasing waterbodies {source_waterbodies.tolist()} "
+                f"(storage {np.asarray(waterbody_storage_m3)[source_waterbodies].tolist()} m3, "
+                f"prescribed outflow {np.asarray(outflow_per_waterbody_m3)[source_waterbodies].tolist()} m3), "
+                f"retention basin {retention_id}"
+                + (
+                    f" (storage {retention_storage_m3[retention_id]} m3)"
+                    if retention_id != -1
+                    else ""
+                )
+            )
+        return "\n" + "\n".join(lines)
+
     def update_channel_geometry(
         self,
         river_width: ArrayFloat32,
@@ -1260,6 +1336,11 @@ class LocalInertial:
             if n_not_finite > 0:
                 raise ValueError(
                     f"Non-finite discharge computed in {n_not_finite} kinematic wave reaches."
+                    + self._describe_non_finite_kinematic_reaches(
+                        waterbody_storage_m3=waterbody_storage_m3,
+                        outflow_per_waterbody_m3=outflow_per_waterbody_m3,
+                        retention_storage_m3=retention_storage_m3,
+                    )
                 )
             self._time_centre_kinematic_inflow_to_inertial(dt_f32)
 

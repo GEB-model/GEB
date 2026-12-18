@@ -13,16 +13,20 @@ if TYPE_CHECKING:
     from geb.build import GEBModel as GEBModelBuild
 
 VERSION_UPDATES: dict[str, list[str]] = {
-    "1.0.2": [
-        "[update-method;setup_river_surface_profiles]",
-        "[update-method;setup_floodplains]",
-    ],
-    "1.0.0rc2": [
+    # GDW reservoirs (previously under 1.0.0rc2, which inputs at 1.0.0 or later skip).
+    "1.0.3": [
         "[update-method;setup_waterbodies]",
         "[update-method;setup_river_surface_profiles]",
         "[update-method;setup_floodplains]",
+        "[update-method;setup_retention_basins]",
         "[update-method;setup_discharge_observations]",
+        # Also covers river reaches without a subbasin.
+        "[update-method;setup_flood_protection_standards]",
         "[manual] Rerun spinup and simulation to use GDW reservoirs and their construction years.",
+    ],
+    "1.0.2": [
+        "[update-method;setup_river_surface_profiles]",
+        "[update-method;setup_floodplains]",
     ],
     "1.0.0rc1": [
         "[update-method;setup_hydrography]",

@@ -163,24 +163,21 @@ def _make_reservoir_routing(existing_lake: bool) -> tuple[Routing, WaterBodies, 
     routing._seepage_conductance_buffer_m2_per_hour = np.zeros(4, dtype=np.float64)
     routing._maximum_seepage_buffer_m3_per_hour = np.zeros(4, dtype=np.float64)
     routing.groundwater_drainage_m3 = np.zeros(4, dtype=np.float64)
-    routing.groundwater_drainage_m3_per_hour = np.zeros((24, 4), dtype=np.float64)
+    routing.groundwater_drainage_m3_per_hour = np.zeros((24, 4), dtype=np.float32)
     routing._groundwater_drainage_buffer_m3 = np.zeros(4, dtype=np.float64)
     routing._remaining_groundwater_storage_m3 = np.zeros(4, dtype=np.float64)
     routing._inflow_list = []
     routing.inflow_idx = -1
-    routing.channels = Mock(has_simulated_bankfull_q=False)
-    routing.channels.calculate_bankfull_width.return_value = np.full(
+    # Configure the mock before assigning it, so the type checker sees a Mock and not
+    # the bound methods of the real Channels class.
+    channels: Mock = Mock(has_simulated_bankfull_q=False)
+    channels.calculate_bankfull_width.return_value = np.full(4, 10.0, dtype=np.float32)
+    channels.calculate_bankfull_depth.return_value = np.full(4, 2.0, dtype=np.float32)
+    channels.calculate_levee_depth.return_value = np.full(4, 2.0, dtype=np.float32)
+    channels.get_mean_flow_water_width_m.return_value = np.full(
         4, 10.0, dtype=np.float32
     )
-    routing.channels.calculate_bankfull_depth.return_value = np.full(
-        4, 2.0, dtype=np.float32
-    )
-    routing.channels.calculate_levee_depth.return_value = np.full(
-        4, 2.0, dtype=np.float32
-    )
-    routing.channels.get_mean_flow_water_width_m.return_value = np.full(
-        4, 10.0, dtype=np.float32
-    )
+    routing.channels = channels
     routing._stream_width_m = np.ones(4, dtype=np.float32)
     routing._stream_bankfull_depth_m = np.full(4, np.inf, dtype=np.float32)
     routing._stream_floodplain_width_m = np.zeros(4, dtype=np.float32)

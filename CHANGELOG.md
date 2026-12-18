@@ -1,7 +1,16 @@
 # dev
-- Build: `setup_flood_protection_standards` no longer fails on small coastal subbasins (spits, lagoon shores) that lie just outside the coarse FLOPROS coastline: they take the standard of the nearest FLOPROS polygon within 10 km. Subbasins further away still raise an error.
-- Fix: Reading FLUXNET failed with a `KeyError` for sites without a `SITE_NAME` in their BIF file (e.g. ES-LJu); the station ID is now used as the site name.
-- Build river slopes for dated GDW reservoirs so their cells can route water before construction.
+- GDW reservoirs: all HydroLAKES controlled lakes are reservoirs, and natural lakes become reservoirs when an intersecting GDW dam has a matching or missing HydroLAKES ID.
+- Reservoirs start in their GDW construction year; before that their cells route water as rivers. When a reservoir opens, household and industrial intakes move to the remaining river cells (or the next reach downstream).
+- Version 1.0.3: `geb update-version` rebuilds waterbodies, river surface profiles, floodplains, retention basins, discharge observations and flood protection standards for older inputs. Rerun spinup and run afterwards.
+- Build: the GDW report flags additions removed by build filters; cells outside the region are excluded before choosing waterbody outlets.
+- Build: coastal subbasins just outside the FLOPROS coastline take the nearest standard within 10 km, and river reaches without a subbasin use their river line.
+- Build: repair invalid karst polygons, read only the needed DEM window for floodplains, fail at once on HTTP 401/403, allow cached FathomDEM without a token, and refuse inputs newer than the code.
+- Fix: spinup stopped with "no bankfull return period for rivers" for rivers whose cells were all removed by a lake, or tiny rivers that are not simulated.
+- Fix: model start failed with "assignment destination is read-only" for GDW construction years.
+- Fix: FLUXNET sites without a `SITE_NAME` (e.g. ES-LJu) use their station ID.
+- Routing: the "Non-finite discharge" error now describes each failing reach.
+- Fix: `--continue-from-checkpoint` simulated from the start date again (the clock restarted), lost the reports before the checkpoint, and failed with an `AttributeError` for a date or `latest`. Checkpoints now include the reports (`reports.zip`, written last, so a checkpoint with it is complete). Not supported with full Zarr outputs.
+- Fix: parallel builds sharing a data cache no longer corrupt each other's downloads of SWORD, Köppen-Geiger and HWSD v2 (file lock, private temporary files, atomic rename).
 - River surface: the river surface of the model grid is no longer smoothed. The smoothing moved river levels by metres around weirs and barrages, which put the groundwater stream level above the land in many lowland cells and placed channel beds and bank tops at the wrong level. Channels are still sized on a slope without these steps (`routing/river_slope_m_per_m`). `setup_river_surface` is merged into `setup_river_surface_profiles`. Also fixed the profiles where a tributary joins, which could raise a river by metres over many kilometres.
 - Groundwater: beside embanked rivers, river water that seeps into a full aquifer now leaves it at the land surface within the hour, instead of raising heads far above the land. Groundwater drainage and riverbed seepage are solved together every hour, and a full aquifer stores water by compression. MODFLOW now converges at a head change of 1 cm (was 1 mm), which is faster.
 - Snow: wet snow packs stay at 0 °C (rounding made about a fifth of them act as dry snow), rain on cold snow refreezes in the same hour, and sublimation uses the latent heat of sublimation.
@@ -14,14 +23,6 @@
 - SFINCS writes far fewer files: simulation folders are removed after a successful run (keep them with the new option `hazards.floods.SFINCS.keep_simulation_files`, also needed for `hydrodynamics.animate_flood`), and `sfincs_his.nc`, the `gis/` folder and figures (unless `write_figures` is true) are no longer written.
 - MERIT Hydro is now distributed through a password-protected Dropbox folder. When MERIT Hydro tiles are missing, `geb build` now explains how to get the files through Dropbox manually.
 - Security: removed the workflow that auto-approved documentation-only pull requests; all pull requests now need a review.
-
-# v1.0.0rc2
-- Repair invalid karst polygons before dissolving them in the equal-area grid, including geometry from older caches.
-- Reduce DEM memory use for regional floodplain builds by reading only the overlapping window.
-- Fail immediately on HTTP 401/403 downloads and allow cached FathomDEM archives without a download token.
-- Propagate failed automatic migrations and reject input versions newer than the running code, preventing silent version-marker downgrades.
-- Add GDW reservoirs. All HydroLAKES controlled lakes are modelled as reservoirs, and natural lakes are converted to reservoirs when an intersecting GDW Dam or Lake Control Dam has a matching or missing HydroLAKES ID.
-- Activate reservoirs from their GDW construction year; before then, their cells route water as rivers.
 
 # v1.0.0
 We are very happy to release GEB v1.0.0

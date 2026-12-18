@@ -54,6 +54,7 @@ class GEBModel(Module):
     """
 
     var: GEBModelVariables
+    _simulation_start: datetime.datetime | None = None
     plantFATE: list[Any]
 
     def __init__(
@@ -663,6 +664,7 @@ class GEBModel(Module):
 
         self.timestep_length = timestep_length
         self.n_timesteps = n_timesteps
+        self._simulation_start = current_time
         self.current_timestep = 0
         self._timing_start_time: float | None = None
 
@@ -687,6 +689,9 @@ class GEBModel(Module):
             self._verify_spinup_time_range()
 
         if self.simulate_hydrology:
+            if load_data_from_store:
+                # Older spinups can still have intakes inside new reservoirs.
+                self.hydrology.water_demand.update_abstraction_rivers()
             self.forcing: Forcing = Forcing(self)
             self.hydrology.routing.set_router(
                 initialize_storage=not load_data_from_store
@@ -705,6 +710,17 @@ class GEBModel(Module):
             self.reporter = Reporter(
                 self, self.report_folder, clean=clean_report_folder
             )
+            if checkpoint_path is not None and current_time > (
+                self.spinup_start if in_spinup else self.run_start
+            ):
+                report_state: Path = checkpoint_path / "reports.zip"
+                if report_state.is_file():
+                    self.reporter.load_checkpoint(report_state)
+                else:
+                    self.logger.warning(
+                        "Checkpoint has no report history. Reports will start at %s.",
+                        current_time,
+                    )
             # record which GEB version (and, for git checkouts, which commit) produced this
             # output; overwritten at every start, also when the run continues from a checkpoint
             (self.output_folder / "geb_version.txt").write_text(f"{__version__}\n")
@@ -729,9 +745,16 @@ class GEBModel(Module):
         self.model.logger.info(
             f"Running from {self.current_time.date()} to {self.simulation_end.date()}"
         )
+        # Do not overwrite the checkpoint we just loaded.
+        dates: set[datetime.datetime] = set(target_checkpoint_dates or ())
+        if self.simulation_start > (
+            self.spinup_start if self.in_spinup else self.run_start
+        ):
+            dates.discard(self.simulation_start)
         for _ in range(self.n_timesteps - self.current_timestep):
-            if target_checkpoint_dates and self.current_time in target_checkpoint_dates:
-                self.save_checkpoint(self.current_time)
+            if self.current_time in dates:
+                checkpoint: Path = self.save_checkpoint(self.current_time)
+                self.reporter.save_checkpoint(checkpoint / "reports.zip")
             self.step()
 
     def run(
@@ -753,6 +776,8 @@ class GEBModel(Module):
         timestep_length: datetime.timedelta = datetime.timedelta(days=1)
         checkpoint_path: Path | None = None
         clean_report_folder: bool = True
+        # Set before resolving a checkpoint: run_name, and so its folder, depends on it.
+        self.in_spinup = False
 
         if continue_from_checkpoint is not None:
             checkpoint_dt, checkpoint_path = self._resolve_checkpoint_to_load(
@@ -942,6 +967,8 @@ class GEBModel(Module):
         checkpoint_path: Path | None = None
         load_data_from_store: bool = False
         clean_report_folder: bool = True
+        # Set before resolving a checkpoint: run_name, and so its folder, depends on it.
+        self.in_spinup = True
 
         if continue_from_checkpoint is not None:
             checkpoint_dt, checkpoint_path = self._resolve_checkpoint_to_load(
@@ -1533,6 +1560,8 @@ class GEBModel(Module):
         Returns:
             Datetime object representing the start of the current simulation.
         """
+        if self._simulation_start is not None:
+            return self._simulation_start
         if self.in_spinup:
             return self.spinup_start
         else:

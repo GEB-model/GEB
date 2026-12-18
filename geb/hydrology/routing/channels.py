@@ -49,6 +49,11 @@ class Channels:
         """
         self.routing = routing
 
+    def reset_cell_cache(self) -> None:
+        """Recompute channel properties on next use after a reservoir changes the grid."""
+        self.__dict__.pop("_flood_slope_cells", None)
+        self.__dict__.pop("_meander_roughness_factor", None)
+
     def _update_rivers_geometry(
         self,
         width_grid: ArrayFloat32,
@@ -474,8 +479,10 @@ class Channels:
 
         The value at the most downstream cell of the river: the area-weighted mean of
         its whole upstream catchment (build method setup_bankfull_return_period). A
-        river without cells in the grid (below the model or inside a lake) takes the
-        value of the largest river flowing into it.
+        river without cells in the grid takes the value of the largest river flowing
+        into it, or else of the river it flows into; an unsimulated river may keep NaN.
+        Cells are taken before waterbodies are removed, so a river inside a lake keeps
+        its own value.
 
         Returns:
             Return period per river ID (years).
@@ -483,10 +490,11 @@ class Channels:
         return_period_cells: ArrayFloat32 = self.routing.grid.load2d(
             self.routing.model.files["grid"]["routing/bankfull_return_period_years"]
         )
-        is_river: ArrayBool = self.routing.var.river_ids != -1
+        river_ids: ArrayInt32 = self.routing.var.river_ids_no_waterbodies_removed
+        is_river: ArrayBool = river_ids != -1
         cells: pd.DataFrame = pd.DataFrame(
             {
-                "river_id": self.routing.var.river_ids[is_river],
+                "river_id": river_ids[is_river],
                 "upstream_area": self.routing.grid.var.upstream_area[is_river],
                 "return_period": return_period_cells[is_river],
             }
@@ -516,9 +524,13 @@ class Channels:
             downstream_id = rivers.loc[river_id, "downstream_ID"]
             if downstream_id in return_period.index:
                 return_period[river_id] = return_period[downstream_id]
-        assert return_period.notna().all(), (
+        # Only simulated rivers need a value.
+        is_missing: pd.Series = return_period.isna() & return_period.index.isin(
+            self.routing.var.active_rivers.index
+        )
+        assert not is_missing.any(), (
             "no bankfull return period for rivers "
-            f"{list(return_period.index[return_period.isna()][:10])}"
+            f"{list(return_period.index[is_missing][:10])}"
         )
         return return_period
 

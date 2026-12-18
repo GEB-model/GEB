@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from operator import attrgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from zipfile import ZipFile
 
 import geopandas as gpd
 import numpy as np
@@ -1050,6 +1051,8 @@ class Reporter:
         self.config: dict[str, int] = self.model.config["report"]["_config"].copy()
         # per module: which entries to report when (see report)
         self._report_plans: dict[str, ReportPlan] = {}
+        self._resumed: bool = False
+        self._report_start: datetime.datetime = model.simulation_start
 
         self.variables_to_report = copy.deepcopy(self.model.config["report"])
         del self.variables_to_report["_config"]
@@ -1444,6 +1447,146 @@ class Reporter:
         else:
             self.is_activated = False
 
+    def save_checkpoint(self, path: Path) -> None:
+        """Save in-memory reports, including the original river sampling locations.
+
+        Only write filled rows. A batch of hourly samples can be several GB,
+        so stream it once instead of copying each column. Full grid and agent
+        outputs written directly to Zarr are outside this snapshot.
+
+        Args:
+            path: Report archive inside the model checkpoint.
+        """
+        if any(
+            "_root_group" in cfg
+            for entries in self.variables_to_report.values()
+            for cfg in entries.values()
+        ):
+            self.model.logger.warning(
+                "Report checkpoints do not support full Zarr outputs."
+            )
+            return
+        state: dict[str, dict[str, Any]] = {}
+        # Written last and renamed into place: a checkpoint with reports.zip is complete.
+        partial: Path = path.with_suffix(".partial")
+        with ZipFile(partial, "w") as archive:
+            for module, entries in self.variables_to_report.items():
+                state[module] = {}
+                for name, config in entries.items():
+                    entry: dict[str, Any] = {
+                        key: value
+                        for key, value in config.items()
+                        if key not in {"_data_array", "_time_array", "_collected_dfs"}
+                    }
+                    state[module][name] = entry
+                    if "_collected_dfs" in config:
+                        frames: list[pd.DataFrame] = config["_collected_dfs"]
+                        entry["_collected_dfs"] = len(frames)
+                        for index, frame in enumerate(frames):
+                            with archive.open(
+                                f"{module}/{name}/{index}", "w", force_zip64=True
+                            ) as output:
+                                frame.to_parquet(output)
+                    if "_data_array" in config:
+                        data: np.ndarray = config["_data_array"]
+                        entry["_dtype"] = data.dtype.str
+                if module not in self._report_plans:
+                    continue
+                for group in self._report_plans[module].groups:
+                    for name, config in group.entries:
+                        if "_data_array" in config:
+                            state[module][name]["_values"] = config["_data_array"][
+                                : config["_var_index"]
+                            ].tolist()
+                    for batch in group.batches:
+                        if batch.data is not None:
+                            with archive.open(
+                                f"{module}/{batch.names[0]}", "w", force_zip64=True
+                            ) as output:
+                                output.write(
+                                    memoryview(batch.data[: batch.n_reported]).cast("B")
+                                )
+            archive.writestr("start.txt", self._report_start.isoformat())
+            archive.writestr("reports.json", json.dumps(state))
+        partial.replace(path)
+
+    def load_checkpoint(self, path: Path) -> None:
+        """Restore in-memory report buffers and the original point sampling plan.
+
+        Args:
+            path: Report archive inside the model checkpoint.
+
+        Raises:
+            ValueError: If a saved sample table is incomplete.
+        """
+        with ZipFile(path) as archive:
+            # Legacy checkpoints may have started reporting partway through the run.
+            self._report_start = datetime.datetime.fromisoformat(
+                archive.read("start.txt").decode()
+            )
+            self.variables_to_report = json.loads(archive.read("reports.json"))
+            for module, entries in self.variables_to_report.items():
+                plan: ReportPlan = self._make_report_plan(entries)
+                self._report_plans[module] = plan
+                for name, config in entries.items():
+                    if "_collected_dfs" in config:
+                        read_frame = (
+                            gpd.read_parquet
+                            if config["type"] == "geodataframe"
+                            else pd.read_parquet
+                        )
+                        frames: list[pd.DataFrame] = []
+                        for index in range(config["_collected_dfs"]):
+                            with archive.open(f"{module}/{name}/{index}") as source:
+                                frames.append(read_frame(source))
+                        config["_collected_dfs"] = frames
+                    if "_dtype" in config:
+                        config["_time_array"] = create_time_array(
+                            self._report_start,
+                            self.model.simulation_end,
+                            self.model.timestep_length,
+                            config,
+                            config["substeps"],
+                        )
+                    if "_values" in config:
+                        data: np.ndarray = np.empty(
+                            len(config["_time_array"]), dtype=config.pop("_dtype")
+                        )
+                        data[: config["_var_index"]] = config.pop("_values")
+                        config["_data_array"] = data
+                for group in plan.groups:
+                    for batch in group.batches:
+                        first: dict[str, Any] = batch.configs[0]
+                        if "_dtype" not in first:
+                            continue
+                        batch.n_reported = first["_var_index"]
+                        batch.substeps = first["substeps"]
+                        batch.data = np.empty(
+                            (len(first["_time_array"]), len(batch.names)),
+                            dtype=first["_dtype"],
+                        )
+                        target: memoryview = memoryview(
+                            batch.data[: batch.n_reported]
+                        ).cast("B")
+                        with archive.open(f"{module}/{batch.names[0]}") as source:
+                            # Bound temporary memory even for a multi-year hourly table.
+                            while target:
+                                size: int = min(len(target), 8 * 1024**2)
+                                block: bytes = source.read(size)
+                                if len(block) != size:
+                                    raise ValueError(
+                                        f"Incomplete report batch {batch.names[0]}"
+                                    )
+                                target[:size] = block
+                                target = target[size:]
+                        for column, config in enumerate(batch.configs):
+                            config.pop("_dtype")
+                            config["_data_array"] = batch.data[:, column]
+            self._resumed = True
+            self.is_activated = self.model.mode == "w" and bool(
+                self.variables_to_report
+            )
+
     def _is_due(self, frequency: Any) -> bool:
         """Whether values with a reporting frequency are reported on the current timestep.
 
@@ -1459,7 +1602,7 @@ class Reporter:
             ValueError: If the frequency is not recognized.
         """
         if frequency == "initial":
-            return self.model.current_timestep == 0
+            return self.model.current_timestep == 0 and not self._resumed
         elif frequency == "final":
             return self.model.current_timestep == self.model.n_timesteps - 1
         elif "every" in frequency:

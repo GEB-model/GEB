@@ -1,10 +1,13 @@
 """Tests for the water demand module and abstraction area functions."""
 
+from unittest.mock import Mock
+
 import geopandas as gpd
 import numpy as np
 
 from geb.hydrology.water_demand import (
     WaterDemand,
+    WaterDemandVariables,
     assign_demand_and_return_flow_to_abstraction_rivers,
     assign_demand_to_abstraction_rivers,
     create_abstraction_areas,
@@ -199,3 +202,38 @@ def test_withdraw_from_river_net_intake_capacity() -> None:
     np.testing.assert_allclose(second, [10.0])
     np.testing.assert_allclose(intake_capacity, [0.0])
     np.testing.assert_allclose(source, [10.0])
+
+
+def test_intakes_after_reservoir_activation() -> None:
+    """Keep demand and return flow when reaches shrink or disappear."""
+    demand: WaterDemand = WaterDemand.__new__(WaterDemand)
+    demand.var = WaterDemandVariables()
+    demand.var.abstraction_river_indices = np.array(
+        [[0, 1], [2, -1], [3, 4], [5, -1]], dtype=np.int32
+    )
+    routing: Mock = Mock()
+    routing.var.river_ids_no_waterbodies_removed = np.array(
+        [10, 10, 11, 12, 12, 13], dtype=np.int32
+    )
+    routing.var.river_ids = np.array([-1, 10, -1, 12, 12, -1], dtype=np.int32)
+    routing.var.rivers = gpd.GeoDataFrame(
+        {"downstream_ID": [11, 14, -1, -1, 12]}, index=[10, 11, 12, 13, 14]
+    )
+    routing.var.active_rivers = routing.var.rivers.loc[[10, 12]]
+    demand.hydrology = Mock(routing=routing)
+
+    demand.update_abstraction_rivers()
+    demand.update_abstraction_rivers()  # Reloading the same state is harmless.
+    targets: np.ndarray = demand.var.abstraction_river_indices
+    np.testing.assert_array_equal(targets, [[1, -1], [3, 4], [3, 4], [5, -1]])
+    sources: np.ndarray = np.arange(4, dtype=np.int32)[:, None]
+    volumes: np.ndarray = np.array([4, 6, 8, 2, 0, 0], dtype=np.float32)
+    expected: list[int] = [0, 4, 0, 7, 7, 2]
+    np.testing.assert_array_equal(
+        assign_demand_to_abstraction_rivers(volumes, sources, targets), expected
+    )
+    assigned, returned = assign_demand_and_return_flow_to_abstraction_rivers(
+        volumes, volumes / 2, sources, targets
+    )
+    np.testing.assert_array_equal(assigned, expected)
+    np.testing.assert_array_equal(returned, assigned / 2)

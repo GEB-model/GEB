@@ -1140,8 +1140,12 @@ def test_routing_set_router_estimates_width_from_simulated_q2(
         Routing, "_assign_flood_protection_standards", lambda self, r: None
     )
 
-    # Call set_router
+    # The channel cache may still reflect the previous waterbody map.
+    routing._compressed_ds = np.array([1, 1], dtype=np.int32)
+    np.testing.assert_array_equal(routing.channels._flood_slope_cells, [0])
+    routing._compressed_ds.fill(-1)
     routing.set_router()
+    assert routing.channels._flood_slope_cells.size == 0
 
     # Unobserved cell (index 1) should have estimated width 57.6m, observed cell should keep 30.0m
     expected_unobserved_w: float = 7.2 * (64.0**0.5)
@@ -4052,17 +4056,86 @@ def test_get_bankfull_return_period_per_river() -> None:
     var: RoutingVariables = RoutingVariables()
     # river 1: cells 0 and 1 (outlet: cell 1); river 2: cells 2 and 3 (outlet: cell 3);
     # river 3 has no cells and receives rivers 1 and 2
-    var.river_ids = np.array([1, 1, 2, 2, -1], dtype=np.int32)
+    var.river_ids_no_waterbodies_removed = np.array([1, 1, 2, 2, -1], dtype=np.int32)
     var.rivers = gpd.GeoDataFrame(
         {"downstream_ID": [3, 3, -1], "uparea_m2": [20.0, 40.0, 70.0]},
         index=[1, 2, 3],
     )
+    var.active_rivers = var.rivers
     routing.var = var
 
     return_period = routing.channels.get_bankfull_return_period_per_river()
     assert return_period[1] == pytest.approx(2.5)
     assert return_period[2] == pytest.approx(1.9)
     assert return_period[3] == pytest.approx(1.9)
+
+
+def test_get_bankfull_return_period_per_river_with_removed_cells() -> None:
+    """A river whose cells are all removed (inside a lake or pruned as starved) keeps the return period of its build cells.
+
+    Regression test: a short coastal river below a lake (Europe_007, river 21022906)
+    had no cells left, no river flowing into it and no river downstream, so it had no
+    return period and the model stopped.
+    """
+    from geb.hydrology.routing import Routing, RoutingVariables
+
+    routing: Routing = Routing.__new__(Routing)
+    routing.grid = DummyGrid(3)  # ty:ignore[invalid-assignment]
+    routing.grid.var.upstream_area = np.array([10.0, 20.0, 5.0], dtype=np.float32)
+    routing.grid.load2d = lambda _: np.array(  # ty:ignore[invalid-assignment]
+        [3.0, 3.2, np.nan], dtype=np.float32
+    )
+    routing.model = DummyModel()  # ty:ignore[invalid-assignment]
+    routing.model.files = {"grid": {"routing/bankfull_return_period_years": None}}
+    var: RoutingVariables = RoutingVariables()
+    # both cells of the isolated river 1 were removed for the simulation
+    var.river_ids = np.array([-1, -1, -1], dtype=np.int32)
+    var.river_ids_no_waterbodies_removed = np.array([1, 1, -1], dtype=np.int32)
+    var.rivers = gpd.GeoDataFrame(
+        {"downstream_ID": [-1], "uparea_m2": [20.0]}, index=[1]
+    )
+    var.active_rivers = var.rivers
+    routing.var = var
+
+    return_period = routing.channels.get_bankfull_return_period_per_river()
+    assert return_period[1] == pytest.approx(3.2)
+
+
+def test_get_bankfull_return_period_per_river_unsimulated_river_without_cells() -> None:
+    """A river that is not simulated and has no cells or connected rivers keeps NaN; a simulated one without a value raises.
+
+    Regression test: a tiny coastal river (Europe_006, river 21007830) had no cells in
+    the grid, no river flowing into it and no river downstream, so the model stopped
+    although the river is never simulated.
+    """
+    from geb.hydrology.routing import Routing, RoutingVariables
+
+    routing: Routing = Routing.__new__(Routing)
+    routing.grid = DummyGrid(2)  # ty:ignore[invalid-assignment]
+    routing.grid.var.upstream_area = np.array([10.0, 20.0], dtype=np.float32)
+    routing.grid.load2d = lambda _: np.array(  # ty:ignore[invalid-assignment]
+        [3.0, 2.0], dtype=np.float32
+    )
+    routing.model = DummyModel()  # ty:ignore[invalid-assignment]
+    routing.model.files = {"grid": {"routing/bankfull_return_period_years": None}}
+    var: RoutingVariables = RoutingVariables()
+    var.river_ids = np.array([1, 1], dtype=np.int32)
+    var.river_ids_no_waterbodies_removed = np.array([1, 1], dtype=np.int32)
+    # river 2 has no cells and no connected river
+    var.rivers = gpd.GeoDataFrame(
+        {"downstream_ID": [-1, -1], "uparea_m2": [20.0, 5.0]}, index=[1, 2]
+    )
+    var.active_rivers = var.rivers.loc[[1]]
+    routing.var = var
+
+    return_period = routing.channels.get_bankfull_return_period_per_river()
+    assert return_period[1] == pytest.approx(2.0)
+    assert np.isnan(return_period[2])
+
+    # the same river among the simulated rivers is an error
+    var.active_rivers = var.rivers
+    with pytest.raises(AssertionError, match="no bankfull return period"):
+        routing.channels.get_bankfull_return_period_per_river()
 
 
 def test_flood_slope_is_the_slope_at_the_annual_peaks() -> None:

@@ -118,3 +118,34 @@ def get_flopros_standard_per_subbasin(
         ]
 
     return standard_per_subbasin.round().rename("flopros_standard").to_frame()
+
+
+def get_reach_geometries(
+    subbasins: gpd.GeoDataFrame, rivers: gpd.GeoDataFrame
+) -> gpd.GeoDataFrame:
+    """Get one geometry per river reach to look up its FLOPROS standard.
+
+    Notes:
+        A few river reaches have no subbasin polygon, for example a short coastal
+        outlet reach whose drainage area was assigned to its upstream reaches when
+        the subbasins were delineated. They are still part of the routing network,
+        and routing requires a protection standard for every reach in the grid, so
+        they use their river line instead.
+
+    Args:
+        subbasins: River subbasins indexed by COMID.
+        rivers: River reaches indexed by COMID, with line geometries. Every subbasin
+            has a reach with the same COMID.
+
+    Returns:
+        Geometries indexed by COMID for every reach in ``rivers``: the subbasin
+        polygon where it exists, otherwise the river line.
+    """
+    reaches_without_subbasin: pd.Index = rivers.index.difference(subbasins.index)
+    river_lines: gpd.GeoDataFrame = rivers.loc[reaches_without_subbasin, ["geometry"]]
+    if river_lines.crs != subbasins.crs:
+        river_lines = river_lines.to_crs(subbasins.crs)
+    reach_geometries: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        pd.concat([subbasins[["geometry"]], river_lines]), crs=subbasins.crs
+    )
+    return reach_geometries.loc[rivers.index].rename_axis("COMID")

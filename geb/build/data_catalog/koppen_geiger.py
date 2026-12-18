@@ -1,5 +1,7 @@
 """Data adapter for the Köppen-Geiger climate classification of Beck et al. (2018)."""
 
+import os
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -32,12 +34,22 @@ class KoppenGeiger(Adapter):
         Returns:
             The adapter instance.
         """
-        if not self.is_ready:
-            download_path: Path = self.root / "Beck_KG_V1.zip"
-            fetch_and_save(url=url, file_path=download_path, logger=self.logger)
-            with zipfile.ZipFile(file=download_path, mode="r") as zip_ref:
-                zip_ref.extract(PRESENT_MAP, self.root)
-            download_path.unlink()
+        if self.is_ready:
+            return self
+        # Parallel builds share the global cache: take turns, work in a private
+        # folder and publish the map with an atomic rename.
+        with self.fetch_lock():
+            if self.path.exists():
+                return self
+            with tempfile.TemporaryDirectory(
+                dir=self.root, prefix=".koppen-geiger-"
+            ) as work_folder_name:
+                work_folder: Path = Path(work_folder_name)
+                download_path: Path = work_folder / "Beck_KG_V1.zip"
+                fetch_and_save(url=url, file_path=download_path, logger=self.logger)
+                with zipfile.ZipFile(file=download_path, mode="r") as zip_ref:
+                    zip_ref.extract(PRESENT_MAP, work_folder)
+                os.replace(work_folder / PRESENT_MAP, self.path)
         return self
 
     def read(

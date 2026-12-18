@@ -225,13 +225,14 @@ class WaterBodies(Module):
             self.var.waterbody_outflow_linear_mapping
         ].astype(np.float32)
         self.var.waterbodies = waterbody_data
-        # Reservoirs with unknown years stay active.
+        # Reservoirs with unknown years stay active. copy=True: pandas can return a
+        # read-only view, and the years of natural lakes are set to 0 later.
         self.var.construction_year = (
             waterbody_data.get(
                 "gdw_construction_year", pd.Series(0, index=waterbody_data.index)
             )
             .fillna(0)
-            .to_numpy(dtype=np.int32)
+            .to_numpy(dtype=np.int32, copy=True)
         )
         self.var.all_waterbody_ids = self.grid.var.waterbody_ids.copy()
 
@@ -651,6 +652,7 @@ class WaterBodies(Module):
             river_storage_m3[new_reservoir_cells] = 0
             # The solver caches river connections and waterbody boundaries.
             self.hydrology.routing.update_river_cells()
+            self.hydrology.water_demand.update_abstraction_rivers()
             self.hydrology.routing.set_router(initialize_storage=False)
 
         self.report(locals())

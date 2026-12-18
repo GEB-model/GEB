@@ -8,26 +8,33 @@ import pytest
 from geb.build import version_updates
 
 
+@pytest.mark.parametrize("stored_version", ["1.0.0rc1", "1.0.0", "1.0.1", "1.0.2"])
 def test_waterbody_input_migration(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, stored_version: str
 ) -> None:
-    """Refresh waterbodies and station snapping for builds predating GDW.
+    """Refresh waterbodies and station snapping for every build predating GDW.
+
+    Inputs from released versions (1.0.0 up to main's 1.0.2) must also get the
+    GDW rebuild, not only pre-release inputs.
 
     Args:
         monkeypatch: Fixture for fixing the target package version.
+        stored_version: Input version before the update.
     """
-    monkeypatch.setattr(version_updates, "__version__", "1.0.1")
+    monkeypatch.setattr(version_updates, "__version__", "1.0.3")
     expected_methods: list[str] = [
         "setup_waterbodies",
         "setup_river_surface_profiles",
         "setup_floodplains",
+        "setup_retention_basins",
         "setup_discharge_observations",
+        "setup_flood_protection_standards",
     ]
     builder: Mock = Mock()
     methods: dict[str, dict[str, str]] = {name: {} for name in expected_methods}
     with pytest.raises(RuntimeError, match="Rerun spinup"):
         version_updates.get_and_maybe_do_version_updates(
-            "1.0.0rc1",
+            stored_version,
             logging.getLogger(__name__),
             build_model=builder,
             methods=methods,

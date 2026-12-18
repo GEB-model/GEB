@@ -5,9 +5,12 @@ import logging
 import geopandas as gpd
 import pandas as pd
 import pytest
-from shapely.geometry import box
+from shapely.geometry import LineString, box
 
-from geb.build.workflows.flood_protection import get_flopros_standard_per_subbasin
+from geb.build.workflows.flood_protection import (
+    get_flopros_standard_per_subbasin,
+    get_reach_geometries,
+)
 
 LOGGER: logging.Logger = logging.getLogger("test_flood_protection")
 
@@ -87,3 +90,41 @@ def test_gap_is_measured_in_meters() -> None:
         subbasins, _flopros(), logger=LOGGER, maximum_gap_m=20_000.0
     )
     assert standards["flopros_standard"].to_dict() == {1: 30.0}
+
+
+def test_reach_without_subbasin_uses_its_river_line() -> None:
+    """A river reach without a subbasin polygon gets a standard from its river line."""
+    subbasins: gpd.GeoDataFrame = _subbasins([box(0.2, 0.2, 0.4, 0.4)])
+    rivers: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        geometry=[
+            LineString([(0.3, 0.3), (0.3, 0.2)]),
+            # Coastal outlet reach without a subbasin, about 2 km east of the
+            # 30-year polygon.
+            LineString([(2.02, 0.5), (2.04, 0.5)]),
+        ],
+        index=pd.Index([1, 2], name="COMID"),
+        crs="EPSG:4326",
+    )
+    reach_geometries: gpd.GeoDataFrame = get_reach_geometries(subbasins, rivers)
+    assert list(reach_geometries.index) == [1, 2]
+    # The subbasin polygon is kept where it exists.
+    assert reach_geometries.geometry.loc[1].equals(subbasins.geometry.loc[1])
+    standards: pd.DataFrame = get_flopros_standard_per_subbasin(
+        reach_geometries, _flopros(), logger=LOGGER
+    )
+    assert standards["flopros_standard"].to_dict() == {1: 100.0, 2: 30.0}
+
+
+def test_reach_geometries_without_missing_reaches() -> None:
+    """With a subbasin for every reach, the subbasin polygons are returned unchanged."""
+    subbasins: gpd.GeoDataFrame = _subbasins(
+        [box(0.2, 0.2, 0.4, 0.4), box(1.2, 0.2, 1.4, 0.4)]
+    )
+    rivers: gpd.GeoDataFrame = gpd.GeoDataFrame(
+        geometry=[LineString([(0.3, 0.3), (0.3, 0.2)])] * 2,
+        index=pd.Index([2, 1], name="COMID"),
+        crs="EPSG:4326",
+    )
+    reach_geometries: gpd.GeoDataFrame = get_reach_geometries(subbasins, rivers)
+    assert list(reach_geometries.index) == [2, 1]
+    assert reach_geometries.geom_type.eq("Polygon").all()

@@ -730,3 +730,40 @@ def test_model_checkpoint_helpers(tmp_path: Path) -> None:
     res_path_dt, res_path_path = m._resolve_checkpoint_to_load(p2)
     assert res_path_dt == dt2
     assert res_path_path == p2
+
+
+@pytest.mark.parametrize("year", [2000, 2004, 2012, 2020])
+def test_run_checkpoint_clock(
+    year: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use the checkpoint date with the remaining day count, including leap years.
+
+    Args:
+        year: Year that the resumed segment starts.
+        tmp_path: Temporary checkpoint directory.
+        monkeypatch: Stop initialization before loading regional inputs.
+    """
+    import datetime
+    from unittest.mock import Mock
+
+    from geb.model import GEBModel
+
+    model: GEBModel = GEBModel.__new__(GEBModel)
+    model.config = {
+        "start_time": datetime.date(2000, 1, 1),
+        "end_time": datetime.date(2024, 12, 31),
+        "spinup_time": datetime.date(1990, 1, 1),
+    }
+    model.config.update(simulation_root=tmp_path, name="default")
+    model.files = {"geom": {"regions": tmp_path}}
+    start: datetime.datetime = datetime.datetime(year, 1, 1)
+    # A real checkpoint folder, found from its date like `--continue-from-checkpoint`.
+    (tmp_path / "default" / "checkpoints" / f"{year}-01-01").mkdir(parents=True)
+    monkeypatch.setattr(model, "check_time_range", Mock())
+    monkeypatch.setattr("geb.model.read_geom", Mock(side_effect=StopIteration))
+    with pytest.raises(StopIteration):
+        model.run(initialize_only=True, continue_from_checkpoint=f"{year}-01-01")
+    assert model.current_time == start
+    assert model.simulation_end == datetime.datetime(2024, 12, 31)
+    model.current_timestep = 1
+    assert model.current_time == start + datetime.timedelta(days=1)

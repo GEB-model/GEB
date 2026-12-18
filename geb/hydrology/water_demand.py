@@ -45,6 +45,7 @@ DOMESTIC_CONSUMPTIVE_FRACTION: float = 0.1
 
 if TYPE_CHECKING:
     from geb.agents.workflows.crop_farmers import IrrigationDemand
+    from geb.hydrology.routing import RoutingVariables
     from geb.model import GEBModel, Hydrology
 
 
@@ -203,7 +204,7 @@ def assign_demand_to_abstraction_rivers(
             water_demand[area_indices].sum()
         )
         demand_per_cell: float = water_demand_in_abstraction_area / river_indices.size
-        water_demand_assigned_to_rivers[river_indices] = demand_per_cell
+        water_demand_assigned_to_rivers[river_indices] += demand_per_cell
 
     return water_demand_assigned_to_rivers
 
@@ -264,8 +265,8 @@ def assign_demand_and_return_flow_to_abstraction_rivers(
         if return_flow_per_cell < 0.0:
             return_flow_per_cell = 0.0
 
-        water_demand_assigned_to_rivers[river_indices] = demand_per_cell
-        return_flow_assigned_to_rivers[river_indices] = return_flow_per_cell
+        water_demand_assigned_to_rivers[river_indices] += demand_per_cell
+        return_flow_assigned_to_rivers[river_indices] += return_flow_per_cell
 
     return water_demand_assigned_to_rivers, return_flow_assigned_to_rivers
 
@@ -361,6 +362,42 @@ class WaterDemand(Module):
                 self.var.abstraction_area_indices,
                 self.var.abstraction_river_indices,
             ) = create_abstraction_areas(basin_ids, river_ids, rivers)
+
+    def update_abstraction_rivers(self) -> None:
+        """Move intakes off river cells lost when a reservoir opens.
+
+        Keep each source area intact. If a whole reach disappears, use the
+        first remaining downstream reach. Several areas can then share it.
+        Without a downstream reach, keep the existing groundwater fallback.
+        """
+        routing: RoutingVariables = self.hydrology.routing.var
+        targets: TwoDArrayInt32 = self.var.abstraction_river_indices
+        lost: npt.NDArray[np.bool_] = (targets != -1) & (
+            routing.river_ids[targets] == -1
+        )
+        row: np.intp
+        for row in np.flatnonzero(lost.any(axis=1)):
+            cells: ArrayInt32 = targets[row, targets[row] != -1]
+            remaining: ArrayInt32 = cells[routing.river_ids[cells] != -1]
+            river_id: int = int(routing.river_ids_no_waterbodies_removed[cells[0]])
+            while not remaining.size:
+                river_id = routing.rivers.at[river_id, "downstream_ID"]
+                if river_id not in routing.rivers.index:
+                    break
+                if river_id in routing.active_rivers.index:
+                    remaining = np.flatnonzero(routing.river_ids == river_id).astype(
+                        np.int32
+                    )
+            if remaining.size:
+                if remaining.size > targets.shape[1]:
+                    targets = np.pad(
+                        targets,
+                        ((0, 0), (0, remaining.size - targets.shape[1])),
+                        constant_values=-1,
+                    )
+                targets[row] = -1
+                targets[row, : remaining.size] = remaining
+        self.var.abstraction_river_indices = targets
 
     def get_available_water(
         self, gross_irrigation_demand_m3_per_command_area: np.ndarray

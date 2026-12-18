@@ -1342,6 +1342,7 @@ class Routing(Module):
         Raises:
             ValueError: If the routing geometry or waterbody parameters are invalid.
         """  # noqa: DOC202, DOC502
+        self.channels.reset_cell_cache()
         is_waterbody_outflow: ArrayBool = self.grid.var.waterbody_outflow_points != -1
         retention_basin_release_threshold_factor: float = self.config[
             "retention_basins"
@@ -2305,7 +2306,9 @@ class Routing(Module):
         # day of the year is the start of the spinup period. In that case, we don't have any
         # data to fit with yet.
         if self.model.current_day_of_year == 1 and (
-            self.model.current_timestep > 0 or not self.model.in_spinup
+            not self.model.in_spinup
+            or self.model.current_timestep > 0
+            or self._has_recorded_discharge()
         ):
             self.update_return_periods()
         elif (
@@ -2513,6 +2516,18 @@ class Routing(Module):
         )
         return self.hydrology.to_grid(HRU_data=manning_n).astype(np.float32)
 
+    def _has_recorded_discharge(self) -> bool:
+        """Check for river discharge samples, including restored report history.
+
+        Returns:
+            Whether the reporter has any river discharge samples.
+        """
+        return self.variables_to_report is not None and any(
+            name.startswith("river_outflow_hourly_m3_per_s_")
+            and report.get("_var_index", 0) > 0
+            for name, report in self.variables_to_report.items()
+        )
+
     def update_return_periods(self) -> None:
         """Update flood return periods and hydraulic geometry for the routing module.
 
@@ -2551,22 +2566,15 @@ class Routing(Module):
                 folder=folder,
             )
 
-            if self.model.current_timestep > 0:
-                if self.variables_to_report is not None and any(
-                    name.startswith("river_outflow_hourly_m3_per_s_")
-                    and report["_var_index"] > 0
-                    for name, report in self.variables_to_report.items()
-                ):
-                    discharge_by_river_run: pd.DataFrame = get_discharge_per_river(
-                        rivers=active_rivers,
-                        source="memory",
-                        variables_to_report=self.variables_to_report,
-                    )
-
-                    discharge_by_river = pd.concat(
-                        [discharge_by_river, discharge_by_river_run], axis=0
-                    )
-
+            if self._has_recorded_discharge():
+                discharge_by_river_run: pd.DataFrame = get_discharge_per_river(
+                    rivers=active_rivers,
+                    source="memory",
+                    variables_to_report=self.variables_to_report,
+                )
+                discharge_by_river = pd.concat(
+                    [discharge_by_river, discharge_by_river_run], axis=0
+                )
         discharge_by_river_daily: pd.DataFrame = discharge_by_river.resample(
             "D", label="left"
         ).mean()
