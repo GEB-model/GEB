@@ -364,10 +364,22 @@ def run(
     default=None,
     help="Number of yearly runs. Required when --multi is set.",
 )
+@click.option(
+    "--seed",
+    type=int,
+    default=None,
+    help=(
+        "Seed for the stochastic flood events. With --multi, each run uses a seed "
+        "derived from (seed, run_id), so run_<id> gets the same flood event set "
+        "across invocations (defaults to 42 with --multi). Without --multi, the seed "
+        "is used directly; if omitted, flood events are not reproducible."
+    ),
+)
 def run_yearly(
     multi: bool,
     n_runs: int | None,
     prefix: str,
+    seed: int | None = None,
     save_checkpoints: tuple[str, ...] = (),
     continue_from_checkpoint: str | None = None,
     with_overrides: tuple[str, ...] = (),
@@ -381,6 +393,9 @@ def run_yearly(
         multi: If True, run yearly mode multiple times.
         n_runs: Number of runs when ``multi`` is True.
         prefix: Prefix for the output files.
+        seed: Seed for the stochastic flood events. With ``multi``, the seed of each
+            run is derived from ``[seed, run_id]`` so that each run_id always gets the
+            same flood event set, enabling comparison across adaptation settings.
         save_checkpoints: Checkpoint dates to save.
         continue_from_checkpoint: Checkpoint date, path, or 'latest' to continue from.
         with_overrides: Config overrides to apply in-memory.
@@ -403,6 +418,8 @@ def run_yearly(
         base_method_args["continue_from_checkpoint"] = continue_from_checkpoint
 
     if not multi:
+        if seed is not None:
+            base_method_args["stochastic_flood_seed"] = seed
         run_model_with_method(
             method="run_yearly",
             method_args=base_method_args,
@@ -412,9 +429,13 @@ def run_yearly(
         return
 
     assert n_runs is not None
+    base_seed: int = 42 if seed is None else seed
     for run_id in range(n_runs):
         args: dict[str, Any] = base_method_args.copy()
         args["model_name"] = f"{prefix}run_{run_id}"
+        # Couple the flood event seed to the run_id: run_<id> always gets the same
+        # stochastic flood event set, regardless of agent adaptation settings.
+        args["stochastic_flood_seed"] = [base_seed, run_id]
         run_model_with_method(
             method="run_yearly",
             method_args=args,

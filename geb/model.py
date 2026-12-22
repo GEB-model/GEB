@@ -99,6 +99,10 @@ class GEBModel(Module):
 
         self._multiverse_name = None
 
+        # Seed for the random number generator used to draw stochastic (return-period
+        # based) flood events. None means unseeded (non-reproducible). Set by run_yearly.
+        self.stochastic_flood_seed: int | list[int] | None = None
+
         self.files = copy.deepcopy(
             files
         )  # make a deep copy to avoid issues when the model is initialized multiple times
@@ -804,7 +808,11 @@ class GEBModel(Module):
         self.reporter.finalize()
         self.create_done_file()
 
-    def run_yearly(self, model_name: str = "default") -> None:
+    def run_yearly(
+        self,
+        model_name: str = "default",
+        stochastic_flood_seed: int | list[int] | None = None,
+    ) -> None:
         """Run the model in yearly mode, where timesteps are yearly rather than daily.
 
         This depends on a spinup run that was run in daily mode.
@@ -814,6 +822,10 @@ class GEBModel(Module):
             This mode is experimential and is not fully tested.
         Args:
             model_name: Name of the model run. This is used to create a folder for the results of the model run. Defaults to "default".
+            stochastic_flood_seed: Seed for the random number generator that draws the
+                stochastic yearly flood events. Using the same seed yields the same flood
+                event set, independent of agent (adaptation) behaviour. Accepts an int or a
+                list of ints (e.g. ``[base_seed, run_id]``). If None, events are not reproducible.
         Raises:
             ValueError: If the start or end time is not at the beginning or end of a year, respectively.
             ValueError: If flood simulation is enabled in the config, as this is not compatible with yearly mode.
@@ -829,6 +841,12 @@ class GEBModel(Module):
         }
 
         self.config["name"] = model_name
+        self.stochastic_flood_seed = stochastic_flood_seed
+        self.logger.info(
+            "Yearly run '%s' using stochastic flood seed: %s",
+            model_name,
+            stochastic_flood_seed,
+        )
 
         if self.config["hazards"]["floods"]["simulate"] is True:
             raise ValueError(
