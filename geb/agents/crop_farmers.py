@@ -3276,6 +3276,49 @@ class CropFarmers(AgentBaseClass):
                 continue
 
             if np.isnan(r2):
+                # Trimming can remove all variation from a nonconstant group.
+                # Check original ratios, not just their log/exp round trip.
+                if (
+                    dropped_worst_points
+                    and np.isfinite(Xv).all()
+                    and np.isfinite(yv).all()
+                    and (yv > 0).all()
+                    and np.any(yv != yv[0])
+                    and len(X_fit) >= 2
+                    and np.unique(X_fit).size >= 2
+                    and np.isfinite(a)
+                    and np.isfinite(b)
+                ):
+                    retained = yv[keep]
+                    c = float(retained[0])
+                    if (
+                        np.all(retained == c)
+                        and np.sum((y_fit - np.mean(y_fit)) ** 2) == 0
+                        and np.allclose(y_pred2, c, rtol=1e-6, atol=0.0)
+                    ):
+                        a_array[g], b_array[g] = c, 0.0
+                        self._constant_y_after_drop_events = (
+                            getattr(self, "_constant_y_after_drop_events", 0) + 1
+                        )
+                        self._constant_y_after_drop_farmer_events = (
+                            getattr(self, "_constant_y_after_drop_farmer_events", 0)
+                            + len(agent_idx)
+                        )
+                        self.model.logger.warning(
+                            f"GROUP_CONSTANT_Y_AFTER_DROP_FALLBACK "
+                            f"date={self.model.current_time} run={self.model.run_name} "
+                            f"group={g} n_farmers={len(agent_idx)} "
+                            f"n_valid_years_before_drop={len(Xv)} "
+                            f"n_fit_years_after_drop={len(X_fit)} "
+                            f"n_dropped={len(worst_idx)} "
+                            f"dropped_valid_indices={worst_idx.tolist()} "
+                            f"dropped_X={Xv[worst_idx].tolist()} "
+                            f"dropped_y={yv[worst_idx].tolist()} "
+                            f"y_min={yv.min()} y_max={yv.max()} constant_y={c} "
+                            f"events_so_far={self._constant_y_after_drop_events} "
+                            f"farmer_events_so_far={self._constant_y_after_drop_farmer_events}"
+                        )
+                        continue
                 raise ValueError(f"Group {g} has insufficient valid data for fitting.")
 
         # Assign per farmer (cols: intercept=a, slope=b)
