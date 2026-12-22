@@ -34,6 +34,12 @@ class FloodRiskModule:
         """
         self.model = model
         self.households = households
+        # Dedicated generator for stochastic flood events, so that the event set only
+        # depends on the seed and not on other random draws in the model (e.g. those
+        # made by agents, whose number may depend on adaptation settings).
+        self.flood_event_rng: np.random.Generator = np.random.default_rng(
+            self.model.stochastic_flood_seed
+        )
         self.load_damage_curves()
         self.alter_damage_curves_based_on_actions()
         self.load_max_damage_values()
@@ -1205,13 +1211,14 @@ class FloodRiskModule:
         if self.model.current_timestep == 0:
             return np.array([], dtype=int)
         # Keep historical flooding reproducible, then use stochastic events from 2021 onward.
-
         u: float = (
             self.random_number_generator.random()
             if self.model.current_time.year
             <= self.model.agents.households.start_adaptation_year
-            else np.random.random()
+            else self.flood_event_rng.random()
+
         )
+        # draw a single random number from the dedicated flood event generator
         return_period = 1 / u
         affected_subbasins = [
             subbasin
