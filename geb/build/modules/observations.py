@@ -297,7 +297,18 @@ def process_station_data(Q_station: pd.DataFrame, station_path: Path) -> pd.Data
             or if the time step is greater than 1 day.
     """
     if not isinstance(Q_station.index, pd.DatetimeIndex):
-        raise TypeError("Station index must be a DatetimeIndex")
+        # pandas infers the format from the first entry, which is ambiguous for
+        # e.g. "01/02/1972". If month-first parsing fails (e.g. on "13/02/1972"),
+        # retry with day-first parsing.
+        try:
+            Q_station.index = pd.to_datetime(Q_station.index)
+        except ValueError, TypeError:
+            try:
+                Q_station.index = pd.to_datetime(Q_station.index, dayfirst=True)
+            except (ValueError, TypeError) as e:
+                raise TypeError(
+                    f"Could not parse the index of station {station_path} as dates."
+                ) from e
 
     # Convert any timezone-aware datetime index to UTC and make it timezone-naive
     if Q_station.index.tz is not None:
