@@ -176,10 +176,11 @@ def load_station_discharge_comparison(
             upstream area (dimensionless). NaN indicates an unknown ratio and
             uses a correction factor of 1.0, leaving simulated discharge unchanged.
         timezone_utc_offset: Fixed UTC offset for the GRDC station metadata
-            (hours). For daily or coarser observations, GEB's hourly UTC
-            timestamps are converted to this fixed local offset before
-            aggregation. Sub-daily observations are not shifted because their
-            timestamp convention is not defined by the GRDC daily product.
+            (hours), checked to lie between UTC-12 and UTC+14. Daily or coarser
+            observations (local calendar days) are compared with the simulation
+            aggregated over whole model (UTC) days: shifting to local time would
+            leave a partial day at each end of a run, and a few hours change a daily
+            mean little. Sub-daily observations are not shifted either.
             Required; the build process sets UTC (0) when no offset is available.
     Returns:
         Aligned observed and simulated discharge (m3/s).
@@ -300,17 +301,10 @@ def load_station_discharge_comparison(
                 f"Found invalid timestamp: {first_invalid_sim}."
             )
 
-    if observed_timestep >= pd.Timedelta(days=1) and timezone_utc_offset != 0.0:
-        # GRDC daily observations represent local calendar days.
-        simulated_discharge.index = simulated_discharge.index + pd.Timedelta(
-            hours=timezone_utc_offset
-        )
-
     if simulated_timestep != observed_timestep:
         simulated_resampler: Any = simulated_discharge.resample(
             observed_frequency, closed="left", label="left"
         )
-        # Local-time shifts can leave partial days at either end of a report.
         # Compare observations only with complete simulation intervals.
         expected_steps: float = observed_timestep / simulated_timestep
         simulated_discharge = simulated_resampler.mean().where(

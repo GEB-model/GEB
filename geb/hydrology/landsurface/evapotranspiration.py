@@ -32,10 +32,11 @@ def get_critical_soil_moisture_content(
 ) -> np.float32:
     """Calculate the critical soil moisture content.
 
-    The critical soil moisture content is defined as the quantity of stored soil moisture below
+    "The critical soil moisture content is defined as the quantity of stored soil moisture below
     which water uptake is impaired and the crop begins to close its stomata. It is not a fixed
     value. Restriction of water uptake due to water stress starts at a higher water content
-    when the potential transpiration rate is higher" (Van Diepen et al., 1988: WOFOST 6.0, p.86).
+    when the potential transpiration rate is higher" (WOFOST 6.0, Theory and
+    Algorithms, p.85).
 
     A higher p value means that the critical soil moisture content is higher, i.e. the plant can
     extract water from the soil at a lower soil moisture content. Thus when p is 1 the critical
@@ -157,11 +158,11 @@ def get_fraction_easily_available_soil_water(
     """Calculate the fraction of easily available soil water.
 
     Calculation is based on crop group number and potential evapotranspiration
-    following Van Diepen et al., 1988: WOFOST 6.0, Theory and Algorithms p.87.
+    following WOFOST 6.0, Theory and Algorithms p.87.
 
     Args:
         crop_group_number: The crop group number is a indicator of adaptation to dry climate,
-            Van Diepen et al., 1988: WOFOST 6.0, Theory and Algorithms p.87
+            WOFOST 6.0, Theory and Algorithms p.87
         reference_evapotranspiration_grass_full_day_m: Potential evapotranspiration in m for a full day.
 
     Returns:
@@ -384,7 +385,12 @@ def calculate_transpiration(
             transpiration_layer: np.float32 = (
                 remaining_potential_transpiration * transpiration_factor_layer
             )
-            transpiration_layer = min(transpiration_layer, w_m[layer] - wres_m[layer])
+            # never below zero: rounding can leave the water content just below the
+            # residual water content
+            transpiration_layer = max(
+                np.float32(0.0),
+                min(transpiration_layer, w_m[layer] - wres_m[layer]),
+            )
 
             w_m[layer] -= transpiration_layer
             w_m[layer] = max(
@@ -410,6 +416,124 @@ READILY_EVAPORABLE_REFERENCE_DEPTH_M: np.float32 = np.float32(0.10)
 # Soil layers of the FAO-56 evaporating surface layer: 0.05 + 0.10 m = 0.15 m
 # (FAO-56 Ze = 0.10-0.15 m).
 N_EVAPORATION_LAYERS: int = 2
+
+
+# Dry surface layer (Swenson and Lawrence, 2014; CLM5.0 technical note eqs. 5.76-5.81)
+DRY_SURFACE_LAYER_MAX_THICKNESS_M: np.float32 = np.float32(0.015)  # D_max, CLM5 default
+# psi_air = 10^7 mm (Swenson and Lawrence, 2014)
+AIR_DRY_SUCTION_M: np.float32 = np.float32(1.0e4)
+
+
+@njit(cache=NUMBA_CACHE, inline="always")
+def get_dry_surface_layer_factor(
+    stage_two_fraction: np.float32,
+    ws_top_m: np.float32,
+    wres_top_m: np.float32,
+    layer_height_m: np.float32,
+    bubbling_pressure_m_positive: np.float32,
+    lambda_pore_size_distribution: np.float32,
+    wind_10m_m_per_s: np.float32,
+    tas_K: np.float32,
+    leaf_area_index: np.float32,
+) -> np.float32:
+    """Reduction of soil evaporation by the dry surface layer (0-1).
+
+    When the top of the soil dries, a dry layer forms over moist soil. Vapour from
+    below has to diffuse through it, which slows evaporation. The layer acts as a
+    resistance r_soil in series with the aerodynamic resistance r_a between the soil
+    surface and the air, so evaporation is multiplied by r_a / (r_a + r_soil).
+
+    From Swenson and Lawrence (2014, doi:10.1002/2014JD022314, eqs. 5-9), as in
+    the CLM5 technical note (eqs. 5.76-5.81):
+
+    - r_soil = DSL / (D_v tau), with DSL the thickness of the dry layer and
+      D_v = 2.12e-5 (T / 273.15)^1.75 m2/s the diffusivity of vapour in air.
+    - tau = phi_air^2 (phi_air / phi)^(3 / b), the tortuosity of the vapour path,
+      with phi the porosity and phi_air = phi - theta_air the air-filled pore
+      space of air-dry soil (suction 10^7 mm).
+    - DSL grows linearly as the top soil dries, up to 15 mm.
+
+    From CLM5 (eqs. 5.116-5.120): below a canopy r_a = 1 / (C_s u*), with C_s
+    between its bare-soil value and 0.004 for a dense canopy, weighted by exp(-LAI).
+
+    Our own choices:
+
+    - DSL follows the FAO-56 depletion: 0 at the end of stage 1, 15 mm at the end
+      of stage 2 (stage_two_fraction = 1 - Kr). The paper uses the water content
+      of the top layer below 0.8 of porosity. The factor is used instead of Kr, as
+      both describe the same slowdown.
+    - theta_air on the model's Brooks-Corey curve (with residual water content),
+      and 1 / b = lambda.
+    - D_v at air temperature (CLM5: top soil temperature).
+    - Bare-soil r_a from the log wind profile at 2 m with z0m = 0.01 m (CLM5) and
+      z0h = z0m / 10; u* from the same profile. The stem area is not counted in
+      the weight (CLM5: exp(-(LAI + SAI))).
+
+    Args:
+        stage_two_fraction: Progress through the falling-rate stage, (De - REW) /
+            (TEW - REW), 0 in stage 1 and 1 at the end of stage 2 (-).
+        ws_top_m: Water content at saturation of the top soil layer (m).
+        wres_top_m: Its residual water content (m).
+        layer_height_m: Its thickness (m).
+        bubbling_pressure_m_positive: Its bubbling pressure (m, positive).
+        lambda_pore_size_distribution: Its Brooks-Corey pore-size index (-).
+        wind_10m_m_per_s: Wind speed at 10 m (m/s).
+        tas_K: Air temperature (K).
+        leaf_area_index: Leaf area index above the soil (-).
+
+    Returns:
+        Factor between 0 and 1.
+    """
+    if stage_two_fraction <= np.float32(0.0) or layer_height_m <= np.float32(0.0):
+        return np.float32(1.0)
+    theta_s: np.float32 = ws_top_m / layer_height_m
+    theta_r: np.float32 = wres_top_m / layer_height_m
+    theta_air: np.float32 = (
+        theta_r
+        + (theta_s - theta_r)
+        * (bubbling_pressure_m_positive / AIR_DRY_SUCTION_M)
+        ** lambda_pore_size_distribution
+    )
+    thickness_m: np.float32 = DRY_SURFACE_LAYER_MAX_THICKNESS_M * min(
+        stage_two_fraction, np.float32(1.0)
+    )
+    # positive: the air-dry content lies below saturation on the retention curve
+    air_filled_porosity: np.float32 = theta_s - theta_air
+    tortuosity: np.float32 = air_filled_porosity**2 * (
+        air_filled_porosity / theta_s
+    ) ** (np.float32(3.0) * lambda_pore_size_distribution)
+    vapour_diffusivity_m2_per_s: np.float32 = np.float32(2.12e-5) * (
+        tas_K / np.float32(273.15)
+    ) ** np.float32(1.75)
+    soil_resistance_s_per_m: np.float32 = thickness_m / (
+        vapour_diffusivity_m2_per_s * tortuosity
+    )
+    # wind at 2 m from 10 m (FAO-56 eq. 47)
+    wind_2m_m_per_s: np.float32 = max(
+        wind_10m_m_per_s * np.float32(0.748), np.float32(0.5)
+    )
+    # bare soil: log profile, z = 2 m, z0m = 0.01 m, z0h = 0.001 m, k = 0.41
+    bare_soil_resistance_s_per_m: np.float32 = (
+        np.log(np.float32(2.0) / np.float32(0.01))
+        * np.log(np.float32(2.0) / np.float32(0.001))
+        / (np.float32(0.41) ** 2 * wind_2m_m_per_s)
+    )
+    # below a dense canopy: C_s = 0.004 (CLM5), u* from the bare-soil profile
+    friction_velocity_m_per_s: np.float32 = (
+        np.float32(0.41) * wind_2m_m_per_s / np.log(np.float32(2.0) / np.float32(0.01))
+    )
+    dense_canopy_resistance_s_per_m: np.float32 = np.float32(1.0) / (
+        np.float32(0.004) * friction_velocity_m_per_s
+    )
+    gap_fraction: np.float32 = np.exp(-max(leaf_area_index, np.float32(0.0)))
+    aerodynamic_resistance_s_per_m: np.float32 = np.float32(1.0) / (
+        gap_fraction / bare_soil_resistance_s_per_m
+        + (np.float32(1.0) - gap_fraction) / dense_canopy_resistance_s_per_m
+    )
+    return np.float32(
+        aerodynamic_resistance_s_per_m
+        / (aerodynamic_resistance_s_per_m + soil_resistance_s_per_m)
+    )
 
 
 @njit(cache=NUMBA_CACHE, inline="always")
@@ -490,19 +614,27 @@ def calculate_bare_soil_evaporation(
     wfc_m: npt.NDArray[np.float32],
     wwp_m: npt.NDArray[np.float32],
     soil_layer_height_m: npt.NDArray[np.float32],
+    ws_top_m: np.float32,
+    bubbling_pressure_top_m_positive: np.float32,
+    lambda_top: np.float32,
+    wind_10m_m_per_s: np.float32,
+    tas_K: np.float32,
+    leaf_area_index: np.float32,
 ) -> np.float32:
     """Calculate bare soil evaporation for a single soil cell.
 
     Soil evaporation draws on the surface layer of FAO-56 (Allen et al., 1998, Ch. 7):
     the top N_EVAPORATION_LAYERS soil layers (0-15 cm; FAO-56 Ze = 0.10-0.15 m).
-    FAO-56 eq. 71: E = min(Kr (Kc_max - Kcb) ET0, few Kc_max ET0). The two-stage
-    coefficient Kr of that layer (get_soil_evaporation_reduction_coefficient), from
-    the soil moisture of this hour, reduces the energy-limited soil evaporation
-    (Kc_max - Kcb) ET0. The potential direct evaporation is the wet-soil potential
-    Ke_max ET0 = min((Kc_max - Kcb), few Kc_max) ET0 after interception has used
-    part of the energy. The result is limited to the water above
-    the residual content (and above half the wilting point). The water is taken from
-    the top down, as the soil dries from the surface.
+    FAO-56 eq. 71: E = min(Kr (Kc_max - Kcb) ET0, few Kc_max ET0). Stage 1 (the
+    readily evaporable water, get_soil_evaporation_reduction_coefficient) runs at
+    the energy-limited rate. In the falling-rate stage the surface layer is not
+    uniform: a dry layer of a few millimetres forms over moist soil, and its
+    diffusion resistance (get_dry_surface_layer_factor, thickness growing with the
+    progress through stage 2, 1 - Kr) takes the place of Kr. The potential direct
+    evaporation is the wet-soil potential Ke_max ET0 = min((Kc_max - Kcb), few
+    Kc_max) ET0 after interception has used part of the energy. The result is limited
+    to the water above the residual content (and above half the wilting point). The
+    water is taken from the top down, as the soil dries from the surface.
 
     Args:
         soil_is_frozen: Indicate whether the soil is frozen.
@@ -516,6 +648,12 @@ def calculate_bare_soil_evaporation(
         wfc_m: Field capacity soil moisture content (m), shape (N_SOIL_LAYERS,).
         wwp_m: Wilting point soil moisture content (m), shape (N_SOIL_LAYERS,).
         soil_layer_height_m: Soil layer thickness (m), shape (N_SOIL_LAYERS,).
+        ws_top_m: Water content at saturation of the top soil layer (m).
+        bubbling_pressure_top_m_positive: Bubbling pressure of the top layer (m).
+        lambda_top: Brooks-Corey pore-size index of the top layer (-).
+        wind_10m_m_per_s: Wind speed at 10 m (m/s).
+        tas_K: Air temperature (K).
+        leaf_area_index: Leaf area index above the soil (-).
 
     Returns:
         Actual bare soil evaporation (m).
@@ -544,13 +682,26 @@ def calculate_bare_soil_evaporation(
         reduction: np.float32 = get_soil_evaporation_reduction_coefficient(
             w_surface_m, wfc_surface_m, wwp_surface_m, depth_surface_m
         )
+        # stage 1 at the full rate; in the falling-rate stage the dry surface layer
+        # (not Kr) limits the evaporation
+        dry_surface_layer_factor: np.float32 = get_dry_surface_layer_factor(
+            stage_two_fraction=np.float32(1.0) - reduction,
+            ws_top_m=ws_top_m,
+            wres_top_m=wres_m[0],
+            layer_height_m=soil_layer_height_m[0],
+            bubbling_pressure_m_positive=bubbling_pressure_top_m_positive,
+            lambda_pore_size_distribution=lambda_top,
+            wind_10m_m_per_s=wind_10m_m_per_s,
+            tas_K=tas_K,
+            leaf_area_index=leaf_area_index,
+        )
         # Subtract open water evaporation (though it's expected to be 0 for these land uses)
         actual_bare_soil_evaporation: np.float32 = np.float32(
             min(
                 max(
                     np.float32(0),
                     min(
-                        reduction * energy_limited_soil_evaporation_m,
+                        dry_surface_layer_factor * energy_limited_soil_evaporation_m,
                         potential_direct_evaporation_m,
                     )
                     - open_water_evaporation_m,

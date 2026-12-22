@@ -29,6 +29,7 @@ from geb.workflows.raster import (
     resample_chunked,
     resample_like,
 )
+from geb.workflows.river_network import HAND_NODATA, height_above_nearest_drain
 
 from ..workflows.soilgrids import process_soilgrids
 from .base import BuildModelBase
@@ -823,6 +824,34 @@ class LandSurface(BuildModelBase):
 
         self.set_subgrid(depth_to_bedrock_m, name="soil/depth_to_bedrock_m")
 
+    @build_method(depends_on=[], required=True)
+    def setup_poorly_drained_soil(self) -> None:
+        """Sets up the share of poorly drained soil, where farmers drain their land.
+
+        Notes:
+            From the drainage classes of the soils in each mapping unit of HWSD v2
+            (FAO, 2006, Guidelines for soil description): the area share of the soils
+            that are poorly or very poorly drained, i.e. with the water table or
+            perched water in the root zone for much of the year. Stored on the subgrid
+            as 'soil/poorly_drained_share' (-, 0-1).
+        """
+        mask: xr.DataArray = self.grid["mask"]
+        subgrid_mask: xr.DataArray = self.subgrid["mask"]
+        xmin, ymin, xmax, ymax = mask.rio.bounds(recalc=True)
+        poorly_drained_share: xr.DataArray = self.data_catalog.fetch("hwsd2").read(
+            bounds=(xmin - 0.1, ymin - 0.1, xmax + 0.1, ymax + 0.1)
+        )
+        # cells without soil (water, glaciers) take the share of their neighbours
+        poorly_drained_share = interpolate_na_2d(poorly_drained_share)
+        poorly_drained_share = resample_chunked(
+            poorly_drained_share.chunk({"x": -1, "y": -1}),
+            subgrid_mask.chunk({"x": 3000, "y": 3000}),
+            method="nearest",
+        )
+        poorly_drained_share = poorly_drained_share.astype(np.float32)
+        poorly_drained_share.attrs["_FillValue"] = np.nan
+        self.set_subgrid(poorly_drained_share, name="soil/poorly_drained_share")
+
     @build_method(depends_on=["setup_elevation"], required=True)
     def setup_grid_elevation(self) -> None:
         """Sets up the mean and lowest elevation of each grid cell from the subgrid elevation.
@@ -926,10 +955,14 @@ class LandSurface(BuildModelBase):
         is_stream: np.ndarray = (
             flow_raster.upstream_area("km2") > channel_initiation_area_km2
         )
-        height: np.ndarray = flow_raster.hand(is_stream, elevation).astype(np.float32)
+        height: np.ndarray = height_above_nearest_drain(
+            flow_raster, is_stream, elevation
+        ).astype(np.float32)
         # Pixels outside the model domain get NaN; small negative heights from the
         # depression filling are set to 0 (the pixel lies at stream level).
-        height = np.where(outside | (height == nodata), np.nan, np.maximum(height, 0.0))
+        height = np.where(
+            outside | (height == HAND_NODATA), np.nan, np.maximum(height, 0.0)
+        )
         height_da: xr.DataArray = self.full_like(
             elevation_da, fill_value=np.nan, nodata=np.nan, dtype=np.float32
         )

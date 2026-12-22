@@ -303,3 +303,25 @@ def test_apply_bilinear_interpolation_weights_matches_reference() -> None:
             atol=1e-6,
             err_msg=f"Mismatch with descending_y={descending_y}",
         )
+
+
+def test_gauge_catch_efficiency_wmo_spice() -> None:
+    """Kochendorfer et al. (2017) Eq. 3, single-Alter, 10 m wind: snow worse than rain."""
+    import numpy as np
+
+    from geb.forcing import get_gauge_catch_efficiency
+
+    def ce(wind: float, temperature: float) -> float:
+        return float(
+            get_gauge_catch_efficiency(
+                np.array([wind], dtype=np.float32),
+                np.array([temperature], dtype=np.float32),
+            )[0]
+        )
+
+    assert ce(0.0, -5.0) == 1.0
+    assert ce(5.0, -5.0) < ce(5.0, 5.0) < 1.0
+    # exp(-0.0281 * 5 * (1 - arctan(1.628 * -5) + 0.837))
+    assert abs(ce(5.0, -5.0) - 0.630) < 0.005
+    # capped at 9 m/s
+    assert ce(12.0, -5.0) == ce(9.0, -5.0)

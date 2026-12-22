@@ -4,6 +4,7 @@ import geopandas as gpd
 import numpy as np
 
 from geb.hydrology.water_demand import (
+    WaterDemand,
     assign_demand_and_return_flow_to_abstraction_rivers,
     assign_demand_to_abstraction_rivers,
     create_abstraction_areas,
@@ -166,3 +167,35 @@ def test_assign_demand_no_abstraction_areas() -> None:
         abstraction_river_indices=river_indices,
     )
     np.testing.assert_allclose(assigned_demand, np.zeros(2, dtype=np.float32))
+
+
+def test_withdraw_from_river_net() -> None:
+    """The river supplies the whole withdrawal as long as the consumed part fits in it."""
+    source = np.array([10.0, 10.0, 0.0, 10.0], dtype=np.float64)
+    demand = np.array([50.0, 500.0, 50.0, 50.0], dtype=np.float32)
+    consumptive_fraction = np.array([0.1, 0.1, 0.1, 0.0], dtype=np.float32)
+    intake_capacity = np.array([1e9, 1e9, 1e9, 1e9], dtype=np.float64)
+    withdrawal = WaterDemand.withdraw_from_river_net(
+        source, demand, consumptive_fraction, intake_capacity
+    )
+    # 1: 50 withdrawn, 5 consumed; 2: capacity 10 / 0.1 = 100; 3: dry river;
+    # 4: nothing consumed, all supplied without taking river water
+    np.testing.assert_allclose(withdrawal, [50.0, 100.0, 0.0, 50.0], rtol=1e-6)
+    np.testing.assert_allclose(source, [5.0, 0.0, 0.0, 10.0], atol=1e-5)
+    np.testing.assert_allclose(demand, [0.0, 400.0, 50.0, 0.0], atol=1e-4)
+
+
+def test_withdraw_from_river_net_intake_capacity() -> None:
+    """The withdrawal cannot exceed the daily river flow, shared by the users of a cell."""
+    source = np.array([10.0], dtype=np.float32)
+    intake_capacity = np.array([30.0], dtype=np.float64)
+    first = WaterDemand.withdraw_from_river_net(
+        source, np.array([20.0], dtype=np.float32), 0.0, intake_capacity
+    )
+    second = WaterDemand.withdraw_from_river_net(
+        source, np.array([20.0], dtype=np.float32), 0.0, intake_capacity
+    )
+    np.testing.assert_allclose(first, [20.0])
+    np.testing.assert_allclose(second, [10.0])
+    np.testing.assert_allclose(intake_capacity, [0.0])
+    np.testing.assert_allclose(source, [10.0])

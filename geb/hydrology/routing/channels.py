@@ -455,8 +455,8 @@ class Channels:
         """Slope of the water surface when the channels are full.
 
         The geometric mean over the spinup years of the simulated slope at each
-        year's highest discharge (track_flood_slope); the slope of the river surface
-        where no year with flow has been closed yet.
+        year's highest discharge (track_flood_slope); the river slope of the build
+        (routing/river_slope_m_per_m) where no year with flow has been closed yet.
 
         Returns:
             Slope per grid cell (m/m).
@@ -992,7 +992,7 @@ class Channels:
         """Calculate bankfull channel depth across the routing grid.
 
         At bankfull discharge the water stands at the bank top, so the channel is as deep
-        as uniform flow of that discharge needs on the slope of the river surface (Manning
+        as uniform flow of that discharge needs on the slope of the river (Manning
         normal depth, the same for local inertial and kinematic reaches):
             h = (r + 1) * (n * Q / (W * sqrt(S)))^0.6
         Resolved rivers instead reach from the bank top down to the median level and below
@@ -1056,7 +1056,7 @@ class Channels:
             bankfull_discharge_m3_s = discharge_from_width_m3_s * discharge_multiplier
 
         # Slope of the water surface when the channels are full (simulated at the
-        # annual floods; the river-surface slope until a flood year is closed).
+        # annual floods; the river slope of the build until a flood year is closed).
         flood_slope_m_per_m: ArrayFloat32 = self.bankfull_water_surface_slope_m_per_m
 
         # Roughness of river channels (Bjerklie et al., 2003; channel_mannings_n) from
@@ -1188,7 +1188,7 @@ class Channels:
                 f"  - Bankfull discharge (Q): {float(bankfull_discharge_m3_s[max_idx]):.2f} m3/s",
                 f"  - Discharge proxy (Q_proxy): {float(discharge_from_width_m3_s[max_idx]):.2f} m3/s",
                 f"  - River surface: {float(self.routing.river_surface_m[max_idx]):.2f} m",
-                f"  - River surface slope: {float(self.routing.grid.var.river_slope_m_per_m[max_idx]):.6f} m/m",
+                f"  - River slope: {float(self.routing.grid.var.river_slope_m_per_m[max_idx]):.6f} m/m",
                 f"  - Reach length: {float(self.routing.grid.var.river_length[max_idx]):.2f} m",
                 f"  - Manning n: {float(self.routing.grid.var.river_mannings[max_idx]):.4f}",
                 f"  - Shape factor (r + 1): {float(shape_factor):.2f}",

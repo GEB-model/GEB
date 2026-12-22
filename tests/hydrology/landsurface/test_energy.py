@@ -166,7 +166,8 @@ def test_calculate_soil_thermal_conductivity() -> None:
     lambda_sat_frozen = (lambda_s ** (np.float32(1.0) - phi_val)) * (
         THERMAL_CONDUCTIVITY_ICE_WATT_PER_MKELVIN**phi_val
     )
-    # Johansen (1975) empirical dry-soil formula
+    # Simple dry-soil conductivity from the solid conductivity (test input only;
+    # the model uses the Johansen (1975) dry-density formula)
     thermal_conductivity_dry_soil = (
         np.float32(0.053) * lambda_s + np.float32(0.0051)
     ) / (np.float32(1.0) - np.float32(0.947) * phi_val)

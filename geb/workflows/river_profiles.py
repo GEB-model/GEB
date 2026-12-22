@@ -141,13 +141,17 @@ def _interpolate_terraces(
 ) -> npt.NDArray[np.float64]:
     """Replace flat terraces by straight lines between terrace midpoints.
 
-    A DEM water surface that is stored in steps (FathomDEM: 0.5 terrace_midpoint_m) is flat over long
+    A DEM water surface that is stored in steps (FathomDEM: 0.5 m) is flat over long
     distances and drops at the end of each terrace. The true surface falls steadily and
     crosses the terrace level near the middle of the terrace, so the elevation is
     interpolated between the midpoints of consecutive terraces along the network (the
     upstream terrace is the one on the main upstream river). Points flagged
     ``keep_flat`` (lakes, sea) keep their level, and a terrace that drains into them
     stays flat down to them.
+
+    A terrace follows the main stem only: a tributary at the level of the river it
+    joins is a terrace of its own, otherwise the river would be interpolated towards
+    the level of the tributary.
 
     Args:
         elevation: Elevation of each point, non-increasing downstream (m).
@@ -169,13 +173,21 @@ def _interpolate_terraces(
             downstream_point != i
             and elevation[downstream_point] == elevation[i]
             and keep_flat[downstream_point] == keep_flat[i]
+            and main_upstream[downstream_point] == i
         ):
             terrace[i] = terrace[downstream_point]
     grouped = pd.Series(distance_to_outlet_m[order], index=order).groupby(
         terrace[order]
     )
     start_distance = grouped.max()
-    entry = grouped.idxmax()
+    # The most upstream point of each terrace: its last point in `order`, which runs
+    # from downstream to upstream. The main upstream point of this point lies in the
+    # next terrace upstream. The point with the largest distance to the outlet is not
+    # always it: where two rivers meet, the end of the lower river and the start of
+    # the upper river have the same distance. If both lie in this terrace and the
+    # lower one is picked, its main upstream point is in this terrace too, and the
+    # terrace would become its own upstream terrace.
+    entry: pd.Series = pd.Series(order, index=terrace[order]).groupby(level=0).last()
     terrace_ids = start_distance.index.to_numpy()
     midpoint = np.full(number_of_points, np.nan)
     midpoint[terrace_ids] = 0.5 * (

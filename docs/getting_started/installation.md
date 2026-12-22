@@ -24,6 +24,19 @@ uv pip install geb --prerelease=allow
 
 By default, GEB runs SFINCS (the hydrodynamic model) using a natively compiled binary. Ensure that the selected executable is installed at `/scistor/ivm/GEB/sfincs/bin/sfincs` (CPU) or `/scistor/ivm/GEB/sfincs/bin/sfincs-gpu` (when a GPU is detected), or override its location with `SFINCS_BINARY` or `SFINCS_BINARY_GPU`, respectively. To use a container instead, install Docker or Apptainer, set `SFINCS_RUNTIME` to `docker` or `apptainer`, and set `SFINCS_CONTAINER` for CPU runs or `SFINCS_CONTAINER_GPU` for GPU runs to the corresponding image. Docker can be installed from https://www.docker.com/get-started and its daemon must be running when selected.
 
+## Installation on macOS (recommended: pixi)
+
+On macOS, we recommend installing GEB with [pixi](https://pixi.sh). GEB runs its parallel computations with numba's TBB threading layer, but the numba packages from PyPI (used by `pip` and `uv`) do not include TBB on macOS. GEB then falls back to the workqueue threading layer, which is several times slower, and shows a warning. The pixi environment of GEB installs numba and TBB from conda-forge on macOS, and all other packages from PyPI as usual.
+
+Install pixi (for example with `brew install pixi`, or see the [pixi installation guide](https://pixi.sh/latest/installation/)), clone GEB (`git clone https://github.com/GEB-model/GEB.git .`), and run in the GEB folder:
+
+```bash
+pixi install
+pixi run geb --help
+```
+
+Use `pixi run geb ...` to run GEB, or `pixi shell` to activate the environment. On Linux and Windows, the pixi environment works too, but is not needed: there `pip` and `uv` installations already use TBB.
+
 ## Installation as a tool
 
 GEB can also be installed without setting up a Python environment (thanks to [uvx.sh](https://uvx.sh/)).
@@ -65,6 +78,8 @@ uv sync --dev  # install all dependencies including dev dependencies using uv
 ```
 
 You will now have a virtual environment (.venv) in the GEB folder with the right Python installation and all packages you need.
+
+On macOS, also create the pixi environment (`pixi install`) and run models with `pixi run geb ...`, which is several times faster (see [Installation on macOS](#installation-on-macos-recommended-pixi)). The uv environment remains the one for development tools such as the documentation.
 
 Now open a new Visual Studio Code window in the GEB code folder, “GEB” (or use the "File -> Open Folder" dialog in Visual Studio Code). 
 

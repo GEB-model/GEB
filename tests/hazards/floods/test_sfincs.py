@@ -373,6 +373,7 @@ def test_accumulated_runoff(
                 event=event,
                 spinup_seconds=0,
                 write_figures=True,
+                write_boundary_discharge=True,
             ) as simulation:
                 simulation.set_accumulated_runoff_forcing(
                     runoff_m=runoff_m,
@@ -524,6 +525,7 @@ def test_discharge_from_nodes(geb_model: GEBModel, use_gpu: bool) -> None:
         )
         simulation = sfincs_model.create_simulation(
             event=event,
+            write_boundary_discharge=True,
         )
 
         nodes, timeseries = create_discharge_timeseries(
@@ -545,6 +547,7 @@ def test_discharge_from_nodes(geb_model: GEBModel, use_gpu: bool) -> None:
             minimum_flood_depth=0.00, area_of_interest="all"
         )
         total_flood_volume = simulation.get_flood_volume(flood_depth)
+        assert (simulation.path / "sfincs_his.nc").exists()
         total_outflow_volume: float = simulation.get_outflow_volume()
         assert total_outflow_volume > 0.0
 
@@ -828,9 +831,24 @@ def test_coastal_waterlevel_forcing(geb_model: GEBModel) -> None:
         total_flood_volume = simulation.get_flood_volume(flood_depth)
         assert total_flood_volume > 0, "No flooding occurred"
 
+        # by default, the boundary discharge is not written
+        assert not (simulation.path / "sfincs_his.nc").exists()
+        with pytest.raises(FileNotFoundError):
+            simulation.get_outflow_volume()
+
+        # figures are off by default for the simulation, and the GIS copies of
+        # the model grids are never written
+        assert not (simulation.path / "figures").exists()
+        assert not (sfincs_model.path / "gis").exists()
+
         plot_flood_map(flood_depth, "flood_depth_coastal_test")
 
+        # the simulation folder is removed, but the root model is kept
+        simulation_folder: Path = simulation.path
         simulation.cleanup()
+        assert not simulation_folder.exists()
+        assert sfincs_model.exists()
+
         sfincs_model.cleanup()
 
 

@@ -7,6 +7,7 @@ import xarray as xr
 from shapely.geometry import LineString, Polygon
 
 from geb.workflows.river_profiles import (
+    _interpolate_terraces,
     estimate_river_surface_profiles,
     river_bed_profiles,
 )
@@ -113,6 +114,91 @@ def test_river_surface_profiles() -> None:
     # no DEM data: sea level
     at_sea = main[main.geometry.x > 12100]
     np.testing.assert_allclose(at_sea["water_surface_elevation_m"], 0.0)
+
+
+def test_terrace_follows_the_main_stem() -> None:
+    """A tributary raised to the level of the river it joins does not move the river.
+
+    The river has 0.5 m terraces of 3 km. A tributary joins at the downstream end of
+    a terrace and is flat at the level of the river for 3.6 km (it was raised to it),
+    longer than the river's own terrace, and then steps up 5 m. As one terrace with
+    the river, the tributary would set the terrace midpoint and the upstream terrace,
+    and the river would be drawn up to 3 m towards the level of the tributary.
+    """
+    spacing_m = 30.0
+    points_per_terrace = 100
+    n_main = 6 * points_per_terrace
+    junction = 2 * points_per_terrace  # downstream end of the third terrace
+    n_flat, n_high = 120, 20
+    n_tributary = n_flat + n_high
+    n = n_main + n_tributary
+
+    # main stem: point 0 is the outlet, point i drains to i - 1
+    downstream = np.arange(n) - 1
+    downstream[0] = 0
+    distance: np.ndarray = (np.arange(n) * spacing_m).astype(np.float64)
+    elevation = np.empty(n)
+    elevation[:n_main] = 10.0 + 0.5 * (np.arange(n_main) // points_per_terrace)
+    # tributary: its first point drains to the junction
+    tributary = np.arange(n_main, n)
+    downstream[n_main] = junction
+    distance[tributary] = distance[junction] + (np.arange(n_tributary) + 1) * spacing_m
+    elevation[tributary[:n_flat]] = elevation[junction]
+    elevation[tributary[n_flat:]] = elevation[junction] + 5.0
+    main_upstream = np.full(n, -1, dtype=np.int64)
+    main_upstream[: n_main - 1] = np.arange(1, n_main)
+    main_upstream[tributary[:-1]] = tributary[1:]
+    order = np.argsort(distance, kind="stable")  # downstream to upstream
+
+    result = _interpolate_terraces(
+        elevation,
+        downstream,
+        distance,
+        main_upstream,
+        order,
+        np.zeros(n, dtype=bool),
+    )
+    assert (result - result[downstream] >= -1e-9).all()
+    # the river stays within one step of its terraces, also above the junction
+    assert np.abs(result[:n_main] - elevation[:n_main]).max() <= 0.5
+    # and falls steadily between the terrace midpoints around the junction
+    above_junction = result[junction + 50 : junction + 250]
+    assert (np.diff(above_junction) > 0).all()
+    # the tributary keeps at least the level of the river it joins
+    assert (result[tributary] >= result[junction] - 1e-9).all()
+
+
+def test_terrace_ending_at_a_river_junction() -> None:
+    """A terrace whose upstream end is a river junction is interpolated over its length.
+
+    The last point of a river and the first point of the river upstream of it lie at
+    the same distance from the outlet. When that pair is the upstream end of a terrace,
+    the upstream end is the upstream point of the pair; with the downstream point the
+    terrace would be its own upstream terrace and stay flat above its midpoint.
+    """
+    spacing_m = 30.0
+    points_per_terrace = 100
+    n = 6 * points_per_terrace
+    downstream = np.arange(n) - 1
+    downstream[0] = 0
+    # points 198 and 199 are the junction: the same distance, at the upstream end of
+    # the second terrace (points 100-199)
+    junction = 2 * points_per_terrace - 2
+    distance = np.arange(n) * spacing_m
+    distance[junction + 1 :] -= spacing_m
+    elevation = (10.0 + 0.5 * (np.arange(n) // points_per_terrace)).astype(np.float64)
+    main_upstream = np.r_[np.arange(1, n), -1]
+    result = _interpolate_terraces(
+        elevation,
+        downstream,
+        distance.astype(np.float64),
+        main_upstream,
+        np.arange(n),
+        np.zeros(n, dtype=bool),
+    )
+    upper_half = result[points_per_terrace + 50 : junction]
+    assert (np.diff(upper_half) > 0).all()
+    assert np.abs(result - elevation).max() <= 0.5
 
 
 def test_river_bed_profiles() -> None:

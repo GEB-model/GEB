@@ -49,6 +49,7 @@ hazards:
     fixed_shape: 0.0
     SFINCS:
       gpu: auto
+      keep_simulation_files: false
     detect_floods_from_discharge: false
     discharge_threshold: 30
     threshold_location:

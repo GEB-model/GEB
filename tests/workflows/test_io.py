@@ -2,6 +2,7 @@
 
 import shutil
 import stat
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from time import time
@@ -1219,6 +1220,70 @@ def test_remote_file_retries_and_logging(caplog: pytest.LogCaptureFixture) -> No
                     delay_seconds=0.01,
                 )
             assert "failed (HTTP 504) after 2 retries." in caplog.text
+
+
+def test_remote_file_download_range_resumes(tmp_path: Path) -> None:
+    """Test RemoteFile.download_range streams a range and resumes after a dropped connection."""
+    import logging
+    from unittest.mock import MagicMock, patch
+
+    import requests
+
+    content: bytes = bytes(range(256)) * 4
+
+    head_response = MagicMock()
+    head_response.status_code = 200
+    head_response.url = "https://example.com/file.zip"
+    head_response.headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(len(content)),
+    }
+
+    def dropped_stream(chunk_size: int) -> Iterator[bytes]:
+        """Yield the first 100 bytes of the range, then drop the connection.
+
+        Args:
+            chunk_size: Chunk size requested by the caller (bytes, unused).
+
+        Yields:
+            The first part of the requested range.
+
+        Raises:
+            requests.exceptions.ChunkedEncodingError: Always, after the first chunk.
+        """
+        yield content[10:110]
+        raise requests.exceptions.ChunkedEncodingError("connection dropped")
+
+    first_range_response = MagicMock()
+    first_range_response.status_code = 206
+    first_range_response.iter_content = dropped_stream
+
+    second_range_response = MagicMock()
+    second_range_response.status_code = 206
+    second_range_response.iter_content = lambda chunk_size: iter([content[110:500]])
+
+    with patch(
+        "requests.request",
+        side_effect=[head_response, first_range_response, second_range_response],
+    ) as mock_request:
+        remote_file = RemoteFile(
+            "https://example.com/file.zip",
+            logger=logging.getLogger("test"),
+            max_retries=2,
+            delay_seconds=0.01,
+        )
+        destination: Path = tmp_path / "range.bin"
+        remote_file.download_range(10, 500, destination)
+
+    assert destination.read_bytes() == content[10:500]
+    # The resumed request continues at the first byte that was not received.
+    assert mock_request.call_args_list[1].kwargs["headers"] == {"Range": "bytes=10-499"}
+    assert mock_request.call_args_list[2].kwargs["headers"] == {
+        "Range": "bytes=110-499"
+    }
+
+    with pytest.raises(ValueError):
+        remote_file.download_range(500, 2000, destination)
 
 
 def test_fetch_and_save_retry(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

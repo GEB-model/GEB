@@ -1,6 +1,7 @@
 """Some raster utility functions that are not included in major raster processing libraries but used in multiple places in GEB."""
 
 import math
+import tempfile
 from collections.abc import Generator, Hashable, Mapping
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -1875,18 +1876,24 @@ def create_temp_zarr(
     da: xr.DataArray,
     name: str = "tmp",
     shards: dict[str, int] | None = None,
-    **kwargs: Any,
 ) -> Generator[xr.DataArray, None, None]:
-    """Create a DataArray to a temporary Zarr file with specified chunks.
+    """Write a DataArray to a temporary Zarr file that is removed afterwards.
 
-    This context manager writes the DataArray to a temporary Zarr file and yields
-    the lazily opened DataArray. The temporary file is cleaned up when the context exits.
+    This context manager writes the DataArray to a Zarr file in a new temporary
+    directory (under the system temporary folder, i.e. `$TMPDIR`) and yields the
+    lazily opened DataArray. The directory and all its files are removed when the
+    context exits, also when an exception is raised inside the context.
+
+    Notes:
+        The yielded DataArray reads lazily from the temporary file, so it (and
+        anything computed lazily from it) must be computed or written elsewhere
+        before the context exits.
 
     Args:
-        da: The DataArray to create.
-        name: Name suffix for the temporary file.
+        da: The DataArray to write. Its chunks determine the chunks of the file.
+        name: Name of the temporary Zarr file, also used as prefix of the
+            temporary directory to make it recognisable.
         shards: Optional dictionary specifying sharding for dimensions, e.g. {"time": 30}.
-        **kwargs: Additional keyword arguments to pass to `write_zarr`.
 
     Yields:
         The created DataArray opened from the temporary Zarr file.
@@ -1897,15 +1904,18 @@ def create_temp_zarr(
     if da.rio.crs is None:
         raise ValueError("DataArray must have a CRS defined to use create_temp_zarr")
 
-    temp_da = write_zarr(
-        da,
-        path=None,
-        crs=da.rio.crs,
-        progress=True,
-        compression_level=1,
-        shards=shards,
-    )
-    yield temp_da
+    # A chunked zarr file consists of one file per chunk, which can be millions of
+    # files for large arrays, so the directory must always be removed afterwards.
+    with tempfile.TemporaryDirectory(prefix=f"geb_{name}_") as temporary_directory:
+        temp_da: xr.DataArray = write_zarr(
+            da,
+            path=Path(temporary_directory) / f"{name}.zarr",
+            crs=da.rio.crs,
+            progress=True,
+            compression_level=1,
+            shards=shards,
+        )
+        yield temp_da
 
 
 def rechunk_zarr_file(

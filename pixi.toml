@@ -1,0 +1,32 @@
+# Pixi environment for GEB, recommended on macOS.
+#
+# Everything is installed from PyPI (pixi resolves PyPI packages with uv), exactly as
+# with `uv sync`, except numba on macOS: the numba wheels from PyPI for macOS do not
+# include the TBB threading layer, which makes GEB several times slower there. On
+# macOS, numba and TBB therefore come from conda-forge. uv does not read this file, so
+# the uv workflow (pyproject.toml, uv.lock) is unaffected.
+#
+# Usage: `pixi install`, then `pixi run geb ...` (or `pixi shell`).
+
+[workspace]
+name = "geb"
+channels = ["conda-forge"]
+platforms = [
+    "linux-64",
+    "linux-aarch64",
+    "win-64",
+    # eccodeslib only has wheels for macOS 15 and newer
+    { name = "osx-arm64-macos15", subdir = "osx-arm64", macos = "15.0" },
+]
+
+[dependencies]
+python = "3.14.*"
+python_abi = { version = "3.14.*", build = "*_cp314" }
+
+# macOS only: numba from conda-forge, which includes the TBB threading layer.
+[target.osx-arm64.dependencies]
+numba = ">=0.67"
+tbb = ">=2021.6"
+
+[pypi-dependencies]
+geb = { path = ".", editable = true }

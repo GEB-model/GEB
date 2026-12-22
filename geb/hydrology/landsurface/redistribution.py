@@ -20,6 +20,10 @@ from .water import set_hillslope_store
 
 _N_SOIL_LAYERS_PLUS_ONE: int = N_SOIL_LAYERS + 1
 
+# Depth of field drains: about 1 m is preferred in England and Wales (Robinson and
+# Armstrong, 1988, doi:10.2307/622772, p. 24).
+FIELD_DRAIN_DEPTH_M: np.float32 = np.float32(1.0)
+
 
 @njit(cache=NUMBA_CACHE, inline="always")
 def calculate_saturated_matric_flux_potential(
@@ -247,7 +251,7 @@ def set_hillslope_interflow(
     soil_layer_height_m: ArrayFloat32,
     horizontal_saturated_hydraulic_conductivity_m_per_s: ArrayFloat32,
     interflow_structural_conductivity_m_per_s: np.float32,
-    interflow_structural_depth_m: np.float32,
+    structure_decay_at_layer_centre: ArrayFloat32,
     slope_m_per_m: np.float32,
     hillslope_length_m: np.float32,
     groundwater_depth_m: np.float32,
@@ -255,42 +259,20 @@ def set_hillslope_interflow(
     q_interflow: ArrayFloat32,
     dq_interflow_dS: ArrayFloat32,
     base_perched_fraction: np.float32,
+    drain_spacing_m: np.float32 = np.float32(0.0),
 ) -> None:
     """Lateral outflow of the soil at the foot of the hillslope (kinematic storage model).
 
-    Sloan, P. G., & Moore, I. D. (1984). Modeling subsurface stormflow on steeply
-    sloping forested watersheds. Water Resources Research, 20(12), 1815-1822,
-    doi:10.1029/WR020i012p01815. The soil above the rock is one store. Its saturated
-    zone is a wedge that rests on the base and thickens linearly towards the foot of
-    the hillslope, where it leaves the soil:
+    Sloan and Moore (1984), doi:10.1029/WR020i012p01815. The saturated zone is a
+    wedge on the base, thickest at the foot. With S the filled share of the
+    drainable pores, the lower 2 S of the pores is saturated at the foot (eq. 9);
+    above S = 0.5 the foot is saturated to the surface (eqs. 11-12).
 
-    - While the wedge stays inside the soil (their eq. 9) it is twice as thick at the
-      foot as on average. With S the share of the drainable pores that hold perched
-      water, the lower 2 S of the pore space is saturated at the foot.
-    - Above half filling (S > 0.5) the wedge reaches the surface at the foot (their
-      eq. 11-12): the whole soil is saturated there and the subsurface outflow cannot
-      grow further. The additional water widens the part of the slope that is
-      saturated to the surface (2 S - 1), where rain runs off (see
-      calculate_hillslope_saturated_area_fraction).
-
-    The outflow per unit width is the hydraulic gradient, sin(slope) (their eq. 6),
-    times the transmissivity of the zone that is saturated at the foot. Sloan and
-    Moore have one conductivity; here the lateral conductivity differs per layer (soil
-    matrix plus the structure of the soil, which declines with depth), so the
-    transmissivity is the sum of conductivity times saturated thickness over the
-    layers, counted from the base up. When the wedge rises into the conductive upper
-    layers at the foot of the slope the outflow increases steeply. For one
-    conductivity K and soil thickness D this is their result, 2 K sin(slope) S D / L up
-    to half filling and K sin(slope) D / L above it.
-
-    The layer thicknesses are vertical and Sloan and Moore measure the thickness
-    normal to the slope, a factor cos(slope); the hillslope length is horizontal, as
-    the water depths are per unit of horizontal area. The slope term is therefore
-    sin cos = s / (1 + s^2).
-
-    The store (perched water and drainable pore space, see set_hillslope_store) is
-    the one that also gives the saturated area for the infiltration. The outflow is
-    taken from the layers in proportion to their perched water.
+    Outflow = transmissivity of the saturated zone at the foot (summed over the
+    layers) x sin cos(slope) / hillslope length, taken from the layers in proportion
+    to their perched water. Two terms are added: the slope of the water table itself
+    (for flat land) and field drains, both with Hooghoudt's equation for flow above
+    drain level (Ritzema, 1994, eq. 8.5).
 
     Args:
         water_content_m: Water content per layer (m).
@@ -302,7 +284,8 @@ def set_hillslope_interflow(
             the soil matrix per layer (m/s).
         interflow_structural_conductivity_m_per_s: Lateral conductivity of the soil
             structure at the surface (m/s).
-        interflow_structural_depth_m: e-folding depth of the structural conductivity (m).
+        structure_decay_at_layer_centre: Share of the soil structure left at the
+            middle of each layer (-; see set_redistribution_soil_constants).
         slope_m_per_m: Slope of the hillslope (m/m).
         hillslope_length_m: Horizontal length of the hillslope (m).
         groundwater_depth_m: Depth of the water table below the surface (m).
@@ -312,6 +295,8 @@ def set_hillslope_interflow(
             layer (m/s), for the implicit solver.
         base_perched_fraction: Share of the free water of the lowest layer that
             perches on the substrate (-, 0 to 1).
+        drain_spacing_m: Spacing of field drains (m); 0 where the land is not
+            drained.
     """
     perched_m = stack_empty(N_SOIL_LAYERS, np.float32)
     free_m = stack_empty(N_SOIL_LAYERS, np.float32)
@@ -339,10 +324,7 @@ def set_hillslope_interflow(
         lateral_conductivity_m_per_s: np.float32 = (
             horizontal_saturated_hydraulic_conductivity_m_per_s[i]
             + interflow_structural_conductivity_m_per_s
-            * np.exp(
-                -(layer_top_depth_m + np.float32(0.5) * soil_layer_height_m[i])
-                / interflow_structural_depth_m
-            )
+            * structure_decay_at_layer_centre[i]
         )
         above_water_table: np.float32 = min(
             max(
@@ -396,6 +378,107 @@ def set_hillslope_interflow(
             * (water_content_saturated_m[i] - water_content_residual_m[i])
         )
 
+    # Slope of the perched water table itself, which matters on flat land: the
+    # streams act as drains two hillslope lengths apart (streams on both sides),
+    # q = 4 K h^2 / (2 L)^2, h the saturated height and K its conductivity.
+    saturated_height_m: np.float32 = np.float32(0.0)
+    conductivity_height_m2_per_s: np.float32 = np.float32(0.0)
+    for i in range(N_SOIL_LAYERS):
+        if capacity_m[i] > np.float32(0.0) and perched_m[i] > np.float32(0.0):
+            saturated_layer_m: np.float32 = (
+                perched_m[i] / capacity_m[i] * soil_layer_height_m[i]
+            )
+            saturated_height_m += saturated_layer_m
+            conductivity_height_m2_per_s += (
+                transmissivity_m2_per_s[i] / soil_layer_height_m[i] * saturated_layer_m
+            )
+    if saturated_height_m > np.float32(0.0):
+        stream_spacing_m: np.float32 = np.float32(2.0) * hillslope_length_m
+        water_table_flow_m_per_s: np.float32 = (
+            np.float32(4.0)
+            * conductivity_height_m2_per_s
+            * saturated_height_m
+            / (stream_spacing_m * stream_spacing_m)
+        )
+        for i in range(N_SOIL_LAYERS):
+            if perched_m[i] <= np.float32(0.0):
+                continue
+            q_layer: np.float32 = (
+                water_table_flow_m_per_s
+                * perched_m[i]
+                / total_perched_m
+                * liquid_fractions[i]
+            )
+            q_interflow[i] += q_layer
+            dq_interflow_dS[i] += (
+                np.float32(2.0)
+                * q_layer
+                / free_m[i]
+                * (water_content_saturated_m[i] - water_content_residual_m[i])
+            )
+
+    # Field drains: the perched water above the drains flows to them,
+    # q = 4 K h^2 / L^2 with L the drain spacing (Hooghoudt's equation for flow
+    # above drain level; Ritzema, 1994, Drainage Principles and Applications, ILRI
+    # Publication 16, ch. 8, eq. 8.5).
+    if drain_spacing_m > np.float32(0.0):
+        saturated_above_drains_m = stack_empty(N_SOIL_LAYERS, np.float32)
+        water_table_height_m: np.float32 = np.float32(0.0)
+        conductivity_thickness_m2_per_s: np.float32 = np.float32(0.0)
+        layer_top_m: np.float32 = np.float32(0.0)
+        for i in range(N_SOIL_LAYERS):
+            saturated_above_drains_m[i] = np.float32(0.0)
+            if (
+                layer_top_m < FIELD_DRAIN_DEPTH_M
+                and capacity_m[i] > np.float32(0.0)
+                and perched_m[i] > np.float32(0.0)
+            ):
+                share_above_drains: np.float32 = (
+                    min(FIELD_DRAIN_DEPTH_M - layer_top_m, soil_layer_height_m[i])
+                    / soil_layer_height_m[i]
+                )
+                saturated_above_drains_m[i] = (
+                    perched_m[i]
+                    / capacity_m[i]
+                    * soil_layer_height_m[i]
+                    * share_above_drains
+                )
+                water_table_height_m += saturated_above_drains_m[i]
+                conductivity_thickness_m2_per_s += (
+                    transmissivity_m2_per_s[i]
+                    / soil_layer_height_m[i]
+                    * saturated_above_drains_m[i]
+                )
+            layer_top_m += soil_layer_height_m[i]
+        if water_table_height_m > np.float32(0.0):
+            conductivity_m_per_s: np.float32 = (
+                conductivity_thickness_m2_per_s / water_table_height_m
+            )
+            drain_flow_m_per_s: np.float32 = (
+                np.float32(4.0)
+                * conductivity_m_per_s
+                * water_table_height_m
+                * water_table_height_m
+                / (drain_spacing_m * drain_spacing_m)
+            )
+            for i in range(N_SOIL_LAYERS):
+                if saturated_above_drains_m[i] <= np.float32(0.0):
+                    continue
+                q_drain_layer: np.float32 = (
+                    drain_flow_m_per_s
+                    * saturated_above_drains_m[i]
+                    / water_table_height_m
+                    * liquid_fractions[i]
+                )
+                q_interflow[i] += q_drain_layer
+                # quadratic in the water table height above the drains
+                dq_interflow_dS[i] += (
+                    np.float32(2.0)
+                    * q_drain_layer
+                    / free_m[i]
+                    * (water_content_saturated_m[i] - water_content_residual_m[i])
+                )
+
 
 @njit(cache=NUMBA_CACHE, inline="always")
 def get_retention_saturation(
@@ -424,6 +507,63 @@ def get_retention_saturation(
 
 
 @njit(cache=NUMBA_CACHE, inline="always")
+def set_redistribution_soil_constants(
+    soil_layer_height_m: ArrayFloat32,
+    lambda_: ArrayFloat32,
+    water_content_specific_retention_m: ArrayFloat32,
+    water_content_residual_m: ArrayFloat32,
+    water_content_saturated_m: ArrayFloat32,
+    interflow_structural_depth_m: np.float32,
+    structure_decay_at_layer_centre: ArrayFloat32,
+    structure_decay_at_layer_bottom: ArrayFloat32,
+    pore_size_index: ArrayFloat32,
+    inverse_lambda: ArrayFloat32,
+    retention_saturation: ArrayFloat32,
+) -> None:
+    """Set the soil constants of distribute_soil_water_ross that do not change in time.
+
+    They depend only on the soil properties of the land unit, so the land surface
+    model computes them once per land unit and day instead of in every hourly call
+    (the exponentials of the structure were a tenth of its run time).
+
+    Args:
+        soil_layer_height_m: Thickness per layer (m).
+        lambda_: Brooks-Corey pore size distribution index per layer (-).
+        water_content_specific_retention_m: Specific retention per layer (m).
+        water_content_residual_m: Residual water content per layer (m).
+        water_content_saturated_m: Water content at saturation per layer (m).
+        interflow_structural_depth_m: e-folding depth of the soil structure (m).
+        structure_decay_at_layer_centre: Output: share of the soil structure left at
+            the middle of each layer, exp(-depth / structural depth) (-).
+        structure_decay_at_layer_bottom: Output: the same at the bottom of each
+            layer (-).
+        pore_size_index: Output: exponent of the Campbell conductivity function per
+            layer, 3 + 2 / lambda (-).
+        inverse_lambda: Output: 1 / lambda per layer (-).
+        retention_saturation: Output: effective saturation at specific retention
+            per layer (-; see get_retention_saturation).
+    """
+    layer_top_depth_m: np.float32 = np.float32(0.0)
+    for i in range(N_SOIL_LAYERS):
+        structure_decay_at_layer_centre[i] = np.exp(
+            -(layer_top_depth_m + np.float32(0.5) * soil_layer_height_m[i])
+            / interflow_structural_depth_m
+        )
+        layer_top_depth_m += soil_layer_height_m[i]
+        # the bottom of this layer is the top of the next
+        structure_decay_at_layer_bottom[i] = np.exp(
+            -layer_top_depth_m / interflow_structural_depth_m
+        )
+        pore_size_index[i] = np.float32(3.0) + (np.float32(2.0) / lambda_[i])
+        inverse_lambda[i] = np.float32(1.0) / lambda_[i]
+        retention_saturation[i] = get_retention_saturation(
+            water_content_specific_retention_m[i],
+            water_content_residual_m[i],
+            water_content_saturated_m[i],
+        )
+
+
+@njit(cache=NUMBA_CACHE, inline="always")
 def distribute_soil_water_ross(
     timestep_length_s: np.float32,
     water_content_m: np.ndarray,
@@ -445,11 +585,16 @@ def distribute_soil_water_ross(
     gw_ksat_m_per_s: np.float32,
     groundwater_depth_m: np.float32,
     deep_soil_temperature_C: np.float32,
-    interflow_structural_depth_m: np.float32,
+    structure_decay_at_layer_centre: np.ndarray,
+    structure_decay_at_layer_bottom: np.ndarray,
+    pore_size_index: np.ndarray,
+    inverse_lambda: np.ndarray,
+    retention_saturation: np.ndarray,
     structural_vertical_conductivity_m_per_s: np.float32,
     structure_reaches_regolith: bool,
     base_perched_fraction: np.float32,
     max_capillary_rise_m: np.float32 = np.float32(np.inf),
+    drain_spacing_m: np.float32 = np.float32(0.0),
 ) -> tuple[
     np.float32,
     np.float32,
@@ -485,13 +630,22 @@ def distribute_soil_water_ross(
             (m/s); zero when recharge through a saturated column replaces drainage.
         groundwater_depth_m: Depth of groundwater table below surface (m).
         deep_soil_temperature_C: Sub-surface temperature for advective heat of capillary rise (C).
-        interflow_structural_depth_m: e-folding depth of the soil structure (m).
+        structure_decay_at_layer_centre: Share of the soil structure left at the
+            middle of each layer (-). This and the next four arguments are constants
+            of the soil, from set_redistribution_soil_constants.
+        structure_decay_at_layer_bottom: Share of the soil structure left at the
+            bottom of each layer (-).
+        pore_size_index: Exponent of the Campbell conductivity function per layer,
+            3 + 2 / lambda (-).
+        inverse_lambda: 1 / lambda per layer (-).
+        retention_saturation: Effective saturation at specific retention per layer (-).
         structural_vertical_conductivity_m_per_s: Vertical conductivity of the soil
             structure at the surface (m/s).
         structure_reaches_regolith: True where the structure continues into the layer
             below the soil (unconsolidated sediment), False over weathered rock.
         base_perched_fraction: Share of the free water of the lowest layer that
             perches on the substrate (-, 0 to 1).
+        drain_spacing_m: Spacing of field drains (m); 0 where not drained.
         max_capillary_rise_m: Maximum available groundwater storage that can be drawn as capillary rise (meters).
 
     Returns:
@@ -523,6 +677,7 @@ def distribute_soil_water_ross(
 
     # Use stack-backed scratch arrays to avoid per-call heap/NRT allocation overhead.
     effective_saturation = stack_empty(N_SOIL_LAYERS, np.float32)
+    suction_head_ratio: ArrayFloat32 = stack_empty(N_SOIL_LAYERS, np.float32)
     liquid_fractions = stack_empty(N_SOIL_LAYERS, np.float32)
     K = stack_empty(N_SOIL_LAYERS, np.float32)
     phi = stack_empty(N_SOIL_LAYERS, np.float32)
@@ -574,13 +729,23 @@ def distribute_soil_water_ross(
         if green_ampt_active_layer_idx >= 0 and i < green_ampt_active_layer_idx:
             sat_cond_s = np.float32(1e-25)
 
-        pore_size_index_i: np.float32 = np.float32(3.0) + (np.float32(2.0) / lambda_[i])
+        pore_size_index_i: np.float32 = pore_size_index[i]
+
+        # The one power of this layer: the suction head relative to the bubbling
+        # pressure (Brooks and Corey), S^(-1/lambda). The powers of the conductivity
+        # and of the matric flux potential follow from it without another power:
+        # S^(3 + 2/lambda) = S^3 / ratio^2 and S^(3 + 1/lambda) = S^3 / ratio.
+        # Where the ratio or its square is too large for float32 (dry soil with a
+        # small lambda) the quotients are zero, as the powers themselves would be.
+        suction_head_ratio[i] = s_eff ** (-inverse_lambda[i])
+        s_eff_cubed: np.float32 = s_eff * s_eff * s_eff
 
         # Campbell conductivity function
         # Campbell, G. S. (1974). A simple method for determining unsaturated conductivity
         # from moisture retention data. Soil science, 117(6), 311-314.
-        s_eff_pow_pore_size = s_eff**pore_size_index_i
-        K[i] = sat_cond_s * s_eff_pow_pore_size
+        K[i] = sat_cond_s * (
+            s_eff_cubed / (suction_head_ratio[i] * suction_head_ratio[i])
+        )
 
         # Ross (2003) rewrites the Richards equation using the matric flux
         # potential, a Kirchhoff-style transform of hydraulic conductivity.
@@ -598,8 +763,8 @@ def distribute_soil_water_ross(
             pore_size_index=pore_size_index_i,
         )
         # Then equation 2 gives:
-        phi_exponent_i = pore_size_index_i - (np.float32(1.0) / lambda_[i])
-        phi[i] = phi_e_val * (s_eff**phi_exponent_i)
+        phi_exponent_i: np.float32 = pore_size_index_i - inverse_lambda[i]
+        phi[i] = phi_e_val * (s_eff_cubed / suction_head_ratio[i])
 
         # Derivatives of K and phi with respect to saturation, needed for the implicit solver.
         dK_dS[i] = pore_size_index_i * (K[i] / s_eff)
@@ -614,7 +779,7 @@ def distribute_soil_water_ross(
         soil_layer_height,
         horizontal_saturated_hydraulic_conductivity_m_per_s,
         interflow_structural_conductivity_m_per_s,
-        interflow_structural_depth_m,
+        structure_decay_at_layer_centre,
         slope_m_per_m,
         hillslope_length_m,
         groundwater_depth_m,
@@ -622,6 +787,7 @@ def distribute_soil_water_ross(
         q_interflow,
         dq_interflow_dS,
         base_perched_fraction,
+        drain_spacing_m,
     )
 
     # q holds vertical fluxes at layer interfaces:
@@ -633,16 +799,6 @@ def distribute_soil_water_ross(
         0.0
     )  # No infiltration flux at the top boundary in this scheme. Surface fluxes are handled separately in the land surface model.
 
-    # saturation at specific retention, for the structural drainage below
-    retention_saturation = stack_empty(N_SOIL_LAYERS, np.float32)
-    for i in range(N_SOIL_LAYERS):
-        retention_saturation[i] = get_retention_saturation(
-            water_content_specific_retention_m[i],
-            water_content_residual_m[i],
-            water_content_saturated_m[i],
-        )
-
-    interface_depth_m: np.float32 = np.float32(0.0)
     for i in range(N_SOIL_LAYERS - 1):
         # Interface properties scaled by liquid fractions of BOTH adjacent layers.
         # This ensures that if layer i is frozen, it cannot pass water to i+1,
@@ -664,8 +820,8 @@ def distribute_soil_water_ross(
         # conductivity term is taken from layer i versus layer i+1.
         # The model stores suction head as a negative pressure head, but this
         # formulation uses its magnitude as a capillary length scale.
-        suction_head_magnitude_m = bubbling_pressure_m_positive[i] * (
-            effective_saturation[i] ** (-(np.float32(1.0) / lambda_[i]))
+        suction_head_magnitude_m: np.float32 = (
+            bubbling_pressure_m_positive[i] * suction_head_ratio[i]
         )
         # Dimensionless ratio (m/m): larger values push the Ross blend toward
         # a stronger upwind-like treatment of the conductivity term.
@@ -685,7 +841,7 @@ def distribute_soil_water_ross(
             np.float32(100.0),
         )
 
-        pore_size_index_i = np.float32(3.0) + (np.float32(2.0) / lambda_[i])
+        pore_size_index_i = pore_size_index[i]
 
         # Ross rational approximation for the conductivity blend weight.
         # See equation 18 in Ross (2003). This equation aims to avoid expensive
@@ -753,7 +909,6 @@ def distribute_soil_water_ross(
         # the filled share of the free-water space of layer i, G_below the empty share
         # below, and K_ma decaying exponentially on the structural depth. The
         # structure does not continue into weathered rock.
-        interface_depth_m += soil_layer_height[i]
         if (
             structural_vertical_conductivity_m_per_s > np.float32(0.0)
             and (i + 1 < REGOLITH_LAYER_INDEX or structure_reaches_regolith)
@@ -773,7 +928,7 @@ def distribute_soil_water_ross(
             if free_share_i > np.float32(0.0) and space_below > np.float32(0.0):
                 structure_conductivity: np.float32 = (
                     structural_vertical_conductivity_m_per_s
-                    * np.exp(-interface_depth_m / interflow_structural_depth_m)
+                    * structure_decay_at_layer_bottom[i]
                     * cos_slope
                     * liquid_fraction_of_interface
                 )
@@ -799,9 +954,7 @@ def distribute_soil_water_ross(
         total_soil_depth_m += soil_layer_height[k]
 
     bottom_layer_index: int = N_SOIL_LAYERS - 1
-    pore_size_index_bottom: np.float32 = np.float32(3.0) + (
-        np.float32(2.0) / lambda_[bottom_layer_index]
-    )
+    pore_size_index_bottom: np.float32 = pore_size_index[bottom_layer_index]
 
     # (outside the call: numba cannot compile inline conditionals in keyword arguments)
     max_capillary_flux_m_per_s: np.float32 = np.float32(np.inf)

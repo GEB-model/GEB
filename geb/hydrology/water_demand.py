@@ -41,6 +41,8 @@ from geb.workflows import TimingModule, balance_check
 from geb.workflows.io import read_grid
 from geb.workflows.raster import write_to_array
 
+DOMESTIC_CONSUMPTIVE_FRACTION: float = 0.1
+
 if TYPE_CHECKING:
     from geb.agents.workflows.crop_farmers import IrrigationDemand
     from geb.model import GEBModel, Hydrology
@@ -436,6 +438,65 @@ class WaterDemand(Module):
         demand -= withdrawal  # update in place
         return withdrawal
 
+    @staticmethod
+    def withdraw_from_river_net(
+        source: npt.NDArray[np.floating],
+        demand: npt.NDArray[np.floating],
+        consumptive_fraction: npt.NDArray[np.floating] | float,
+        intake_capacity_m3: npt.NDArray[np.floating],
+    ) -> npt.NDArray[np.floating]:
+        """Withdraw river water for a user that returns most of it to the same river.
+
+        Domestic and industrial users return the part of their withdrawal that they do
+        not consume to the river of the same cell on the same day (sewers, treatment
+        plants, cooling water). Only the consumed part leaves the river, so the
+        river can supply the whole withdrawal as long as the consumed part fits in the
+        water that can be taken from the river. The source is reduced by the consumed
+        part only; the returned part never leaves the river and is not routed again.
+        The withdrawal itself cannot exceed the water that flows through the river of the
+        cell in a day (intake capacity), shared by all users of the cell.
+
+        Source, demand and intake capacity are in m3 and are updated in place.
+
+        Args:
+            source: Water that can be taken from the river (m3).
+            demand: Withdrawal demand (m3).
+            consumptive_fraction: Fraction of the withdrawal that is consumed (0-1).
+            intake_capacity_m3: Withdrawal that the river flow can still supply today (m3).
+
+        Returns:
+            Withdrawal supplied by the river (m3), of which the consumptive fraction leaves
+            the river.
+        """
+        consumed_per_withdrawn = np.asarray(consumptive_fraction, dtype=np.float64)
+        assert ((consumed_per_withdrawn >= 0.0) & (consumed_per_withdrawn <= 1.0)).all()
+        source_m3 = np.asarray(source, dtype=np.float64)
+        assert (source_m3 >= 0.0).all()
+        # the withdrawal the river can supply: no water from a river that has none to
+        # give, all of it where nothing is consumed
+        with np.errstate(divide="ignore", invalid="ignore"):
+            supply_capacity_m3 = np.where(
+                source_m3 > 0.0,
+                np.where(
+                    consumed_per_withdrawn > 0.0,
+                    source_m3 / consumed_per_withdrawn,
+                    np.inf,
+                ),
+                0.0,
+            )
+        # the intake capacity can end a hair below zero: it is reduced by the
+        # withdrawal in the precision of the demand
+        supply_capacity_m3 = np.minimum(
+            supply_capacity_m3, np.maximum(intake_capacity_m3, 0.0)
+        )
+        withdrawal = np.minimum(demand, supply_capacity_m3).astype(demand.dtype)
+        intake_capacity_m3 -= withdrawal
+        source -= np.minimum(
+            withdrawal.astype(np.float64) * consumed_per_withdrawn, source_m3
+        ).astype(source.dtype)
+        demand -= withdrawal
+        return withdrawal
+
     def step(
         self, root_depth_m: ArrayFloat32
     ) -> tuple[
@@ -463,7 +524,9 @@ class WaterDemand(Module):
         Returns:
             Groundwater abstraction per grid cell [m3].
             Channel abstraction per grid cell [m3].
-            Return flow from all sources per grid cell [m].
+            Return flow to the river per grid cell [m]: from groundwater-supplied
+                domestic and industrial water, livestock and irrigation; the return of
+                river-supplied domestic and industrial water stays in the river.
                 This is added to the channel flow in the routing module.
             Irrigation loss to evaporation per HRU [m].
             Total water demand loss [m3].
@@ -570,23 +633,49 @@ class WaterDemand(Module):
         ) = self.get_available_water(gross_irrigation_demand_m3_per_reservoir)
 
         available_channel_storage_m3_pre = available_channel_storage_m3.copy()
+        # the water that flows through the river of a cell in a day (yesterday's
+        # discharge) bounds what domestic and industrial users can take in
+        river_intake_capacity_m3: npt.NDArray[np.float64] = np.where(
+            self.grid.var.waterbody_ids == -1,
+            np.maximum(self.hydrology.routing.var.discharge_m3_s, 0.0).astype(
+                np.float64
+            )
+            * 86400.0,
+            0.0,
+        )
         available_reservoir_storage_m3_pre = available_reservoir_storage_m3.copy()
         available_groundwater_m3_pre = available_groundwater_m3.copy()
 
         assert (domestic_water_efficiency_per_household == 1).all()
-        domestic_water_efficiency = 1
 
         # 1. domestic (surface + ground)
-        domestic_withdrawal_m3 = self.withdraw(
-            available_channel_storage_m3, domestic_water_demand_m3
-        )  # withdraw from surface water
-        domestic_withdrawal_m3 += self.withdraw(
-            available_groundwater_m3, domestic_water_demand_m3
-        )  # withdraw from groundwater
-        domestic_return_flow_m3 = domestic_withdrawal_m3 * (
-            1 - domestic_water_efficiency
+        # from the river first: only the consumed part leaves the river (net)
+        domestic_river_withdrawal_m3 = WaterDemand.withdraw_from_river_net(
+            available_channel_storage_m3,
+            domestic_water_demand_m3,
+            DOMESTIC_CONSUMPTIVE_FRACTION,
+            river_intake_capacity_m3,
         )
-        domestic_return_flow_m = domestic_return_flow_m3 / self.grid.var.cell_area
+        # the rest from groundwater: the aquifer loses the whole withdrawal
+        domestic_groundwater_withdrawal_m3 = self.withdraw(
+            available_groundwater_m3, domestic_water_demand_m3
+        )
+        domestic_withdrawal_m3 = (
+            domestic_river_withdrawal_m3 + domestic_groundwater_withdrawal_m3
+        )
+        # most of the municipal withdrawal returns through the sewers and the
+        # wastewater treatment plants; the return of river water never left the river
+        domestic_return_flow_m3 = domestic_withdrawal_m3 * np.float32(
+            1.0 - DOMESTIC_CONSUMPTIVE_FRACTION
+        )
+        domestic_return_flow_m = (
+            domestic_groundwater_withdrawal_m3
+            * np.float32(1.0 - DOMESTIC_CONSUMPTIVE_FRACTION)
+            / self.grid.var.cell_area
+        )
+        river_internal_return_m3 = domestic_river_withdrawal_m3 * np.float32(
+            1.0 - DOMESTIC_CONSUMPTIVE_FRACTION
+        )
 
         domestic_water_loss_m3: np.float64 = np.float64(
             (domestic_withdrawal_m3 - domestic_return_flow_m3).sum()
@@ -608,14 +697,27 @@ class WaterDemand(Module):
         )
         del industry_return_flow_m3
 
-        industry_withdrawal_m3 = self.withdraw(
-            available_channel_storage_m3, industry_water_demand_m3
-        )  # withdraw from surface water
-        industry_withdrawal_m3 += self.withdraw(
+        industry_river_withdrawal_m3 = WaterDemand.withdraw_from_river_net(
+            available_channel_storage_m3,
+            industry_water_demand_m3,
+            1.0 - industry_return_flow_fraction,
+            river_intake_capacity_m3,
+        )  # from the river, net of the return flow
+        industry_groundwater_withdrawal_m3 = self.withdraw(
             available_groundwater_m3, industry_water_demand_m3
-        )  # withdraw from groundwater
+        )  # the rest from groundwater
+        industry_withdrawal_m3 = (
+            industry_river_withdrawal_m3 + industry_groundwater_withdrawal_m3
+        )
         industry_return_flow_m3 = industry_withdrawal_m3 * industry_return_flow_fraction
-        industry_return_flow_m = industry_return_flow_m3 / self.grid.var.cell_area
+        industry_return_flow_m = (
+            industry_groundwater_withdrawal_m3
+            * industry_return_flow_fraction
+            / self.grid.var.cell_area
+        )
+        river_internal_return_m3 += (
+            industry_river_withdrawal_m3 * industry_return_flow_fraction
+        )
 
         industry_water_loss_m3: np.float64 = np.float64(
             (industry_withdrawal_m3 - industry_return_flow_m3).sum()
@@ -717,7 +819,8 @@ class WaterDemand(Module):
             balance_check(
                 name="water_demand_2",
                 how="sum",
-                influxes=[],
+                # the return of river water stays in the river
+                influxes=[river_internal_return_m3],
                 outfluxes=[
                     domestic_withdrawal_m3,
                     industry_withdrawal_m3,
@@ -750,7 +853,7 @@ class WaterDemand(Module):
         return (
             groundwater_abstraction_m3,
             channel_abstraction_m3,
-            return_flow,  # from all sources, re-added in routing
+            return_flow,  # re-added in routing (not the return of river-supplied water)
             irrigation_loss_to_evaporation_m,
             total_water_demand_loss_m3,
             actual_irrigation_consumption,

@@ -1,6 +1,7 @@
 """Tests for the Ross soil water redistribution scheme in the GEB land surface hydrology module."""
 
 from pathlib import Path
+from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -10,9 +11,10 @@ from geb.hydrology.landsurface.constants import N_SOIL_LAYERS, REGOLITH_LAYER_IN
 from geb.hydrology.landsurface.redistribution import (
     calculate_capillary_rise_and_percolation_parameters,
     calculate_saturated_matric_flux_potential,
-    distribute_soil_water_ross,
+    distribute_soil_water_ross as distribute_soil_water_ross_with_soil_constants,
     fill_soil_below_water_table,
     set_hillslope_interflow,
+    set_redistribution_soil_constants,
 )
 
 from ...testconfig import output_folder
@@ -22,6 +24,108 @@ output_folder_ross_scenarios.mkdir(exist_ok=True, parents=True)
 
 output_folder_redistribution: Path = output_folder / "redistribution"
 output_folder_redistribution.mkdir(exist_ok=True, parents=True)
+
+
+def get_redistribution_soil_constants(
+    soil_layer_height_m: np.ndarray,
+    lambda_: np.ndarray,
+    water_content_specific_retention_m: np.ndarray,
+    water_content_residual_m: np.ndarray,
+    water_content_saturated_m: np.ndarray,
+    interflow_structural_depth_m: np.float32,
+) -> dict[str, np.ndarray]:
+    """The soil constants of distribute_soil_water_ross, as the land surface model sets them.
+
+    Args:
+        soil_layer_height_m: Thickness per layer (m).
+        lambda_: Brooks-Corey pore size distribution index per layer (-).
+        water_content_specific_retention_m: Specific retention per layer (m).
+        water_content_residual_m: Residual water content per layer (m).
+        water_content_saturated_m: Water content at saturation per layer (m).
+        interflow_structural_depth_m: e-folding depth of the soil structure (m).
+
+    Returns:
+        The five constant arrays, by argument name of distribute_soil_water_ross.
+    """
+    constants: dict[str, np.ndarray] = {
+        name: np.full(N_SOIL_LAYERS, np.nan, dtype=np.float32)
+        for name in (
+            "structure_decay_at_layer_centre",
+            "structure_decay_at_layer_bottom",
+            "pore_size_index",
+            "inverse_lambda",
+            "retention_saturation",
+        )
+    }
+    set_redistribution_soil_constants(
+        soil_layer_height_m=soil_layer_height_m,
+        lambda_=lambda_,
+        water_content_specific_retention_m=water_content_specific_retention_m,
+        water_content_residual_m=water_content_residual_m,
+        water_content_saturated_m=water_content_saturated_m,
+        interflow_structural_depth_m=interflow_structural_depth_m,
+        **constants,
+    )
+    return constants
+
+
+def distribute_soil_water_ross(
+    *, interflow_structural_depth_m: np.float32, **kwargs: Any
+) -> tuple[np.float32, ...]:
+    """Run distribute_soil_water_ross with the soil constants of the given soil.
+
+    Args:
+        interflow_structural_depth_m: e-folding depth of the soil structure (m).
+        **kwargs: The other arguments of distribute_soil_water_ross.
+
+    Returns:
+        The results of distribute_soil_water_ross.
+    """
+    return distribute_soil_water_ross_with_soil_constants(
+        **kwargs,
+        **get_redistribution_soil_constants(
+            soil_layer_height_m=kwargs["soil_layer_height"],
+            lambda_=kwargs["lambda_"],
+            water_content_specific_retention_m=kwargs[
+                "water_content_specific_retention_m"
+            ],
+            water_content_residual_m=kwargs["water_content_residual_m"],
+            water_content_saturated_m=kwargs["water_content_saturated_m"],
+            interflow_structural_depth_m=interflow_structural_depth_m,
+        ),
+    )
+
+
+def test_set_redistribution_soil_constants() -> None:
+    """The soil constants follow from the layer depths, lambda and the retention."""
+    height = np.array([0.05, 0.10, 0.15, 0.30, 0.40, 1.00, 2.00], dtype=np.float32)
+    assert height.size == N_SOIL_LAYERS
+    lambda_ = np.linspace(0.2, 0.5, N_SOIL_LAYERS, dtype=np.float32)
+    residual = (0.05 * height).astype(np.float32)
+    saturated = (0.45 * height).astype(np.float32)
+    retention = (0.25 * height).astype(np.float32)
+    constants = get_redistribution_soil_constants(
+        soil_layer_height_m=height,
+        lambda_=lambda_,
+        water_content_specific_retention_m=retention,
+        water_content_residual_m=residual,
+        water_content_saturated_m=saturated,
+        interflow_structural_depth_m=np.float32(2.0),
+    )
+    bottom_m = np.cumsum(height.astype(np.float64))
+    centre_m = bottom_m - 0.5 * height
+    np.testing.assert_allclose(
+        constants["structure_decay_at_layer_centre"], np.exp(-centre_m / 2.0), rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        constants["structure_decay_at_layer_bottom"], np.exp(-bottom_m / 2.0), rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        constants["pore_size_index"], 3.0 + 2.0 / lambda_, rtol=1e-6
+    )
+    np.testing.assert_allclose(constants["inverse_lambda"], 1.0 / lambda_, rtol=1e-6)
+    # (0.25 - 0.05) / (0.45 - 0.05)
+    np.testing.assert_allclose(constants["retention_saturation"], 0.5, rtol=1e-5)
 
 
 def test_distribute_soil_water_ross_basic() -> None:
@@ -2309,7 +2413,10 @@ def _hillslope_interflow(
         height,
         np.full(N_SOIL_LAYERS, conductivity, dtype=np.float32),
         np.float32(structural_conductivity_m_per_s),
-        np.float32(2.0),
+        # structure decay at the layer centres, structural depth 2 m
+        np.exp(
+            -(np.cumsum(height) - np.float32(0.5) * height) / np.float32(2.0)
+        ).astype(np.float32),
         np.float32(slope),
         np.float32(200.0),
         np.float32(100.0),  # water table far below the soil
@@ -2329,9 +2436,15 @@ def test_hillslope_interflow_follows_kinematic_storage_model() -> None:
     """One conductivity: 2 K sin cos S D / L up to half filling, K sin cos D / L above it.
 
     Sloan and Moore (1984), eq. 9 and eq. 11-12. The soil fills from the base, so the
-    filled layers together hold the perched water.
+    filled layers together hold the perched water. The slope of the perched water
+    table itself adds 4 K h^2 / (2 L)^2 (Hooghoudt, streams at twice the hillslope
+    length).
     """
     height = np.array([0.05, 0.10, 0.15, 0.30, 0.40, 1.00, 1.00])
+
+    def water_table_term(saturated_height_m: float) -> float:
+        return 4.0 * 1e-5 * saturated_height_m**2 / (2.0 * 200.0) ** 2
+
     # empty soil: no outflow
     q, full, _ = _hillslope_interflow(np.zeros(N_SOIL_LAYERS, dtype=np.float32))
     assert q.sum() == 0.0
@@ -2340,19 +2453,23 @@ def test_hillslope_interflow_follows_kinematic_storage_model() -> None:
     filling = np.zeros(N_SOIL_LAYERS, dtype=np.float32)
     filling[6] = 1.0
     q, full, _ = _hillslope_interflow(filling)
-    np.testing.assert_allclose(q.sum(), 2.0 * (1.0 / 3.0) * full, rtol=1e-4)
+    np.testing.assert_allclose(
+        q.sum(), 2.0 * (1.0 / 3.0) * full + water_table_term(1.0), rtol=1e-4
+    )
     assert q[:6].sum() == 0.0  # the water comes from the layer that holds it
 
     # the two lowest layers full (two thirds): the wedge fills the soil at the foot
     filling[5] = 1.0
     q, full, _ = _hillslope_interflow(filling)
-    np.testing.assert_allclose(q.sum(), full, rtol=1e-4)
+    np.testing.assert_allclose(q.sum(), full + water_table_term(2.0), rtol=1e-4)
     # split over the two layers in proportion to their perched water
     np.testing.assert_allclose(q[5], q[6], rtol=1e-4)
 
     # saturated soil: the same outflow, it cannot grow further
     q, full, _ = _hillslope_interflow(np.ones(N_SOIL_LAYERS, dtype=np.float32))
-    np.testing.assert_allclose(q.sum(), full, rtol=1e-4)
+    np.testing.assert_allclose(
+        q.sum(), full + water_table_term(float(height.sum())), rtol=1e-4
+    )
     np.testing.assert_allclose(q / q.sum(), height / height.sum(), rtol=1e-3)
 
 
@@ -2474,3 +2591,91 @@ def test_distribute_soil_water_ross_structure_into_regolith() -> None:
     assert w_blocked[regolith] == pytest.approx(w_matrix[regolith], abs=1e-7)
     assert w_open[regolith] > w_blocked[regolith] + 1e-3
     np.testing.assert_allclose(w_blocked[:4], w_open[:4], atol=1e-6)
+
+
+def test_field_drains_take_perched_water_above_drain_depth() -> None:
+    """Hooghoudt above drain level: q = 4 K h^2 / L^2, only for water above the drains."""
+    height = np.array([0.05, 0.10, 0.15, 0.30, 0.40, 1.00, 1.00], dtype=np.float32)
+    field_capacity = (0.30 * height).astype(np.float32)
+    saturated = (0.40 * height).astype(np.float32)
+    residual = (0.05 * height).astype(np.float32)
+    conductivity = np.float32(1e-5)
+
+    def outflow(filling: np.ndarray, spacing: float) -> np.ndarray:
+        water = (field_capacity + filling * (saturated - field_capacity)).astype(
+            np.float32
+        )
+        q = np.zeros(N_SOIL_LAYERS, dtype=np.float32)
+        dq = np.zeros(N_SOIL_LAYERS, dtype=np.float32)
+        set_hillslope_interflow(
+            water,
+            field_capacity,
+            saturated,
+            residual,
+            height,
+            np.full(N_SOIL_LAYERS, conductivity, dtype=np.float32),
+            np.float32(0.0),
+            # structure decay at the layer centres (no structure here)
+            np.ones(N_SOIL_LAYERS, dtype=np.float32),
+            np.float32(0.01),
+            np.float32(200.0),
+            np.float32(100.0),
+            np.ones(N_SOIL_LAYERS, dtype=np.float32),
+            q,
+            dq,
+            base_perched_fraction=np.float32(1.0),
+            drain_spacing_m=np.float32(spacing),
+        )
+        assert (dq >= 0.0).all()
+        return q
+
+    # perched water only below the drains (layers 5-6): no drain flow
+    deep = np.zeros(N_SOIL_LAYERS, dtype=np.float32)
+    deep[5:] = 1.0
+    np.testing.assert_allclose(outflow(deep, 20.0), outflow(deep, 0.0))
+
+    # saturated from the base up to 30 cm: above the drains at 1 m lie the 30-60 cm
+    # and 60-100 cm layers, h = 0.7 m
+    perched = np.zeros(N_SOIL_LAYERS, dtype=np.float32)
+    perched[3:] = 1.0
+    extra = outflow(perched, 20.0).sum() - outflow(perched, 0.0).sum()
+    assert extra == pytest.approx(
+        4.0 * float(conductivity) * 0.7**2 / 20.0**2, rel=1e-3
+    )
+
+
+def test_hillslope_interflow_on_flat_land() -> None:
+    """Without slope the perched water still leaves through its own water-table slope."""
+    filling = np.zeros(N_SOIL_LAYERS, dtype=np.float32)
+    filling[5:] = 1.0
+    q, _, _ = _hillslope_interflow(filling, slope=0.0)
+    assert q.sum() == pytest.approx(4.0 * 1e-5 * 2.0**2 / 400.0**2, rel=1e-4)
+
+
+def test_field_drain_spacing_needs_cropland_poor_drainage_and_flat_land() -> None:
+    """Only flat cropland on mostly poorly drained soil gets drains."""
+    from geb.hydrology.landsurface.subsurface import (
+        DRAINED_LAND_MAXIMUM_SLOPE_M_PER_M,
+        FIELD_DRAIN_SPACING_M,
+        get_field_drain_spacing_m,
+    )
+
+    is_cropland = np.array([True, False, True, True, True])
+    poorly_drained_share = np.array([0.8, 0.8, 0.3, 0.8, 0.5], dtype=np.float32)
+    slope_m_per_m = np.array(
+        [0.005, 0.005, 0.005, 0.15, DRAINED_LAND_MAXIMUM_SLOPE_M_PER_M],
+        dtype=np.float32,
+    )
+    spacing = get_field_drain_spacing_m(
+        is_cropland=is_cropland,
+        poorly_drained_share=poorly_drained_share,
+        slope_m_per_m=slope_m_per_m,
+    )
+    assert spacing.dtype == np.float32
+    np.testing.assert_array_equal(
+        spacing,
+        np.array(
+            [FIELD_DRAIN_SPACING_M, 0.0, 0.0, 0.0, FIELD_DRAIN_SPACING_M],
+            dtype=np.float32,
+        ),
+    )

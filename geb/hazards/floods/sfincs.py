@@ -75,6 +75,7 @@ from geb.workflows.raster import (
     pad_xy,
     rasterize_like,
 )
+from geb.workflows.river_network import height_above_nearest_drain
 from geb.workflows.river_profiles import (
     estimate_river_surface_profiles,
     river_bed_profiles,
@@ -388,7 +389,8 @@ class SFINCSRootModel:
             f"Starting SFINCS model build for subbasins {subbasins.index.tolist()}"
         )
         # build base model
-        sf: SfincsModel = SfincsModel(root=str(self.path), mode="w+", write_gis=True)
+        # GIS copies of the model grids are not used by GEB, so they are not written
+        sf: SfincsModel = SfincsModel(root=str(self.path), mode="w+", write_gis=False)
         self.sfincs_model = sf
 
         # we need this later to exclude these subbasins from the area of interest
@@ -578,7 +580,8 @@ class SFINCSRootModel:
         )
         self.area_of_interest.attrs["_FillValue"] = None
 
-        self.plot_rivers()
+        if write_figures:
+            self.plot_rivers()
 
         # do the river burning only if there are active rivers in the model
         # or if custom rivers to burn are provided
@@ -953,6 +956,7 @@ class SFINCSRootModel:
         if not self.active_rivers.empty:
             self.active_rivers.plot(ax=ax, color="blue")
         plt.savefig(self.figures_path / "rivers.png")
+        plt.close(fig)
 
     def calculate_outflow_conditions(self, area: gpd.GeoDataFrame) -> None:
         """Calculates outflow elevation and coordinates for all rivers.
@@ -1349,8 +1353,8 @@ class SFINCSRootModel:
         height_above_nearest_drainage = xr.full_like(
             self.elevation, np.nan, dtype=np.float32
         )
-        height_above_nearest_drainage.values = flow_raster.hand(
-            drain=drainage_cells.values, elevtn=elevation
+        height_above_nearest_drainage.values = height_above_nearest_drain(
+            flow_raster, drainage_cells.values, elevation
         )
         height_above_nearest_drainage = xr.where(
             height_above_nearest_drainage != -9999.0,  # -9999 is the NaN value for HAND
@@ -1823,7 +1827,10 @@ class SFINCSRootModel:
             fixed_shape=fixed_shape,
             selection_strategy=selection_strategy,
             write_figures=write_figures,
-            output_directory=self.figures_path / "return_periods",
+            # only access figures_path when needed, because it creates the folder
+            output_directory=self.figures_path / "return_periods"
+            if write_figures
+            else None,
         )
 
         for return_period in return_periods:
@@ -2223,9 +2230,15 @@ class SFINCSSimulation:
         logger: logging.Logger,
         spinup_seconds: int = 86400,
         write_figures: bool = False,
+        write_boundary_discharge: bool = False,
         flood_map_output_interval_seconds: int | None = None,
     ) -> None:
         """Initializes a SFINCSSimulation with specific forcing and configuration.
+
+        Notes:
+            By default, SFINCS only writes the output that GEB reads back: the
+            maximum water level (or the water level at the end of the event when
+            exporting the final intensity).
 
         Args:
             event: The event for which to run the simulation.
@@ -2234,11 +2247,18 @@ class SFINCSSimulation:
             logger: A logging.Logger instance for logging messages.
             spinup_seconds: The number of seconds to use for model spin-up. Defaults to 86400 (1 day).
             write_figures: Whether to generate and save figures for the model. Defaults to False.
-            flood_map_output_interval_seconds: The interval in seconds at which to output flood maps. Defaults to None (15 minutes).
-                None means no output.
+            write_boundary_discharge: Whether SFINCS writes the discharge across the
+                model boundary over time (sfincs_his.nc). This is only needed for
+                `get_outflow_volume`, which is used to check the water balance.
+                Defaults to False.
+            flood_map_output_interval_seconds: Interval at which SFINCS writes
+                intermediate flood maps to sfincs_map.nc (seconds). Defaults to None,
+                which means no intermediate maps.
 
         Raises:
-            ValueError: If flood_map_output_interval_seconds is not None when exporting final intensity.
+            ValueError: If flood_map_output_interval_seconds is not None when
+                exporting the final intensity, or if the event start or end time is
+                not rounded to the second when exporting the final intensity.
         """
         self.logger = logger
         self.event = event
@@ -2275,9 +2295,9 @@ class SFINCSSimulation:
             flood_map_output_interval_seconds = int(
                 (self.event.end_time - self.event.start_time).total_seconds()
             )
-        else:
-            if flood_map_output_interval_seconds is None:
-                flood_map_output_interval_seconds = 999999999  # Very large number to effectively disable intermediate flood map outputs
+        elif flood_map_output_interval_seconds is None:
+            # Very large number to effectively disable intermediate flood map outputs
+            flood_map_output_interval_seconds = 999999999
 
         sfincs_model.config.update(
             alpha=0.7,  # CFL-condition reduction (0.1-0.75; SFINCS default 0.5). 0.7 is stable in our tests and allows larger time steps; decrease for additional numerical stability
@@ -2295,6 +2315,10 @@ class SFINCSSimulation:
                 sfincs_model.config.data, model_root=self.root_path, new_root=self.path
             ),
         )
+        if not write_boundary_discharge:
+            # The boundary cross-sections are part of the root model. Without
+            # the reference to them, SFINCS does not write sfincs_his.nc.
+            sfincs_model.config.update(crsfile=None)
         sfincs_model.config.write()
 
         self.sfincs_model = sfincs_model
@@ -2811,6 +2835,7 @@ class SFINCSSimulation:
             minimum_flood_depth=minimum_flood_depth,
             end_time=self.event.end_time,
             logger=self.logger,
+            write_figures=self.write_figures,
             mask=self.sfincs_root_model.area_of_interest,
             output_path=output_path,
         )
@@ -2842,6 +2867,7 @@ class SFINCSSimulation:
             minimum_flood_depth=minimum_flood_depth,
             end_time=self.event.end_time,
             logger=self.logger,
+            write_figures=self.write_figures,
             mask=self.sfincs_root_model.area_of_interest
             if area_of_interest is None
             else None,
@@ -2963,8 +2989,16 @@ class SFINCSSimulation:
         Returns:
             Net outflow volume across the domain boundary in cubic meters. Positive
             values indicate net outflow; negative values indicate net inflow.
+
+        Raises:
+            FileNotFoundError: If the simulation did not write the boundary discharge.
         """
         his_file: Path = self.path / "sfincs_his.nc"
+        if not his_file.exists():
+            raise FileNotFoundError(
+                f"{his_file} does not exist. Create the simulation with "
+                "write_boundary_discharge=True to compute the outflow volume."
+            )
         with xr.open_dataset(his_file) as ds_his:
             discharge_m3_per_s: xr.DataArray = ds_his["crosssection_discharge"]
             time_seconds: npt.NDArray[np.float64] = (
@@ -2980,8 +3014,13 @@ class SFINCSSimulation:
             return float(np.sum(volume_per_cross_section_m3))
 
     def cleanup(self) -> None:
-        """Cleans up the simulation directory by removing temporary files."""
-        shutil.rmtree(path=self.path, ignore_errors=True)
+        """Removes the simulation directory with all its input and output files.
+
+        The root model, which is shared between simulations, is kept.
+        """
+        shutil.rmtree(
+            path=self.root_path / "simulations" / self.name, ignore_errors=True
+        )
 
     @property
     def root_path(self) -> Path:

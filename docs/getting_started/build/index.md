@@ -78,18 +78,22 @@ Most of the data that the build module uses to create the input data for GEB is 
 
 Some of the data that is obtained from online sources and APIs requires keys or manual downloads. You should take the following steps:
 
-1.  In case MERIT Hydro is not fully downloaded in the global cache, download the MERIT Hydro `dir` and `elv` tiles manually using the [MERIT Hydro instructions](https://global-hydrodynamics.github.io/MERIT_Hydro/). Put the GeoTIFF files in the GEB data root cache.
+1.  In case MERIT Hydro is not fully downloaded in the global cache, download the MERIT Hydro `dir` and `elv` packages manually. MERIT Hydro is distributed through a password-protected Dropbox folder:
 
-The files must be placed in:
+    1. Register via the Google Form on the [MERIT Hydro website](https://global-hydrodynamics.github.io/MERIT_Hydro/). The download password is sent to you by email.
+    2. Open the [MERIT Hydro Dropbox folder](https://www.dropbox.com/scl/fo/fw8qrf73zhzmo6p92gbxv/AIlVRfnQVEWOyXEimsK2qKk?rlkey=a0be5opyb2kpkf0ssbvau8y9q&dl=0) and enter the password (no username needed).
+    3. Download the 30x30-degree packages (e.g., `dir_n30w120.tar` and `elv_n30w120.tar`) for your region. You do not need to extract them.
+
+The packages must be placed in:
 
 ``` text
-$GEB_DATA_ROOT/merit_hydro_dir/v1/dir/
-$GEB_DATA_ROOT/merit_hydro_elv/v1/elv/
+$GEB_DATA_ROOT/merit_hydro_dir/v1/
+$GEB_DATA_ROOT/merit_hydro_elv/v1/
 ```
 
 On Snellius, `GEB_DATA_ROOT` is set automatically to the GEB snellius project storage folder unless it is already defined.
 
-During `geb build`, GEB checks which tiles are needed for the model region. If any required tile is missing, GEB stops and prints the exact filenames and target folder.
+During `geb build`, GEB checks which tiles are needed for the model region and extracts them from the packages into the `dir/` and `elv/` subfolders. If a required package is missing, GEB prints the exact package names and target folder, and waits until you have placed them. After extraction, the `.tar` files can be removed. Already extracted GeoTIFF tiles can also be placed directly in `$GEB_DATA_ROOT/merit_hydro_dir/v1/dir/` and `$GEB_DATA_ROOT/merit_hydro_elv/v1/elv/`.
 
 2.  To set up the model with ERA5-Land forcing data using the build-method `setup_forcing_era5`, create an account on [Destination Earth](https://earthdatahub.destine.eu/). Then, create a [Standard API key](https://earthdatahub.destine.eu/account-settings) and add the content to the ".env"-file in the GEB repository:
 

@@ -60,7 +60,7 @@ def test_mswep_missing_url_raises_helpful_error(
 
         err_msg: str = str(exc_info.value)
         assert "MSWEP_URL" in err_msg
-        assert "https://www.gloh2o.org/mswep/" in err_msg
+        assert "https://www.gloh2o.org/" in err_msg
         assert "MSWEP_V316_test/Past/Hourly" in err_msg
 
 

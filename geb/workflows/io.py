@@ -777,7 +777,7 @@ def _normalize_shards(
 
 def write_zarr(
     da: xr.DataArray,
-    path: str | Path | None,
+    path: str | Path,
     crs: int | pyproj.CRS,
     shards: dict[str, int] | None = None,
     filters: list | None = None,
@@ -787,9 +787,13 @@ def write_zarr(
 ) -> xr.DataArray:
     """Save an xarray DataArray to a zarr file.
 
+    Notes:
+        For a temporary zarr file that is removed afterwards, use
+        `geb.workflows.raster.create_temp_zarr`.
+
     Args:
         da: The xarray DataArray to save.
-        path: The path to the zarr file. If None, the file will be saved to a temporary location.
+        path: The path to the zarr file.
         crs: The coordinate reference system to use.
         shards: A dictionary with the number of chunks per shard for each
             dimension. If provided, these will be used instead of chunk-sized
@@ -838,14 +842,11 @@ def write_zarr(
             f"Fill value must be nan, not {da.attrs['_FillValue']}"
         )
 
-    if path is None:
-        is_temporary_file = True
-        path: Path = Path(f"temp_{dask.tokenize.tokenize(da)}.zarr")
-    else:
-        path: Path = Path(path)
-        is_temporary_file = False
+    path: Path = Path(path)
 
-    with tempfile.TemporaryDirectory(delete=not is_temporary_file) as tmp_dir:
+    # write to a temporary directory first and move it into place afterwards, so
+    # that an interrupted write never leaves a partial zarr file at `path`
+    with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_zarr = Path(tmp_dir) / path.name
 
         da.name = path.stem.split("/")[-1]
@@ -950,15 +951,12 @@ def write_zarr(
         da = da.chunk(shard_spec) if shard_spec is not None else da
         _store_dask_array_blocks(da.data, store_target, progress)
 
-        if not is_temporary_file:
-            folder: Path = path.parent
-            folder.mkdir(parents=True, exist_ok=True)
+        folder: Path = path.parent
+        folder.mkdir(parents=True, exist_ok=True)
 
-            if path.exists():
-                shutil.rmtree(path)
-            shutil.move(tmp_zarr, folder)
-        if is_temporary_file:
-            path = tmp_zarr
+        if path.exists():
+            shutil.rmtree(path)
+        shutil.move(tmp_zarr, folder)
 
     da_disk: xr.DataArray = read_zarr(path)
 
@@ -1545,6 +1543,97 @@ class RemoteFile:
     def seekable(self) -> bool:
         """Return True if the file is seekable."""
         return True
+
+    def download_range(
+        self,
+        start_byte: int,
+        end_byte: int,
+        destination: Path,
+        chunk_size_bytes: int = 1024 * 1024,
+        progress_description: str | None = None,
+    ) -> None:
+        """Stream a byte range of the remote file to a local file in one HTTP request.
+
+        Unlike `read`, the data is written to disk while it arrives, so large ranges do
+        not need to fit in memory. If the connection drops mid-way, the download
+        continues from the last received byte, up to `max_retries` times.
+
+        Args:
+            start_byte: First byte of the range (inclusive).
+            end_byte: End of the range (exclusive).
+            destination: Local file to write the range to. Overwritten if it exists.
+            chunk_size_bytes: Size of the chunks written to disk (bytes).
+            progress_description: Label of the progress bar. Defaults to
+                "Downloading <destination file name>".
+
+        Raises:
+            ValueError: If the range is empty or outside the file.
+            HTTP429Error: If the server responds with HTTP 429 Too Many Requests.
+            OSError: If the server does not return the requested range, or the
+                download keeps failing.
+        """
+        if not 0 <= start_byte < end_byte <= self.size:
+            raise ValueError(
+                f"Invalid byte range {start_byte}-{end_byte} for file of size {self.size}."
+            )
+
+        received_bytes: int = 0
+        total_bytes: int = end_byte - start_byte
+        with (
+            open(destination, "wb") as output_file,
+            tqdm(
+                total=total_bytes,
+                unit="B",
+                unit_scale=True,
+                desc=progress_description or f"Downloading {destination.name}",
+            ) as progress_bar,
+        ):
+            for attempt in range(self.max_retries + 1):
+                range_header: str = (
+                    f"bytes={start_byte + received_bytes}-{end_byte - 1}"
+                )
+                resp: requests.Response = self._request_with_retry(
+                    "GET", self.url, headers={"Range": range_header}, stream=True
+                )
+                try:
+                    if resp.status_code == 429:
+                        raise HTTP429Error(
+                            f"HTTP 429 Too Many Requests from {self.url}"
+                        )
+                    if resp.status_code != 206:
+                        raise OSError(
+                            f"Expected 206 Partial Content for range {range_header} "
+                            f"from {self.url}, got {resp.status_code}"
+                        )
+                    for chunk in resp.iter_content(chunk_size=chunk_size_bytes):
+                        output_file.write(chunk)
+                        received_bytes += len(chunk)
+                        progress_bar.update(len(chunk))
+                except (
+                    requests.exceptions.ChunkedEncodingError,
+                    requests.exceptions.ConnectionError,
+                ) as error:
+                    self.logger.warning(
+                        f"Download of {self.url} interrupted ({error}), resuming at "
+                        f"byte {start_byte + received_bytes} "
+                        f"(attempt {attempt + 1}/{self.max_retries})."
+                    )
+                    continue
+                finally:
+                    resp.close()
+                if received_bytes == total_bytes:
+                    return
+                # The server closed the stream early without an error, resume.
+                if received_bytes > total_bytes:
+                    raise OSError(
+                        f"Received {received_bytes} bytes from {self.url}, "
+                        f"more than the {total_bytes} bytes requested."
+                    )
+
+        raise OSError(
+            f"Failed to download bytes {start_byte}-{end_byte} of {self.url} "
+            f"after {self.max_retries} retries."
+        )
 
 
 def fetch_and_save(

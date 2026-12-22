@@ -79,10 +79,8 @@ class Adapter:
         return self.root / self.filename
 
     @property
-    def root(self) -> Path:
-        """Root directory for the dataset.
-
-        If the directory does not exist, it will be created.
+    def root_path(self) -> Path:
+        """Root directory for the dataset, without creating it.
 
         Use the GEB_DATA_ROOT environment variable if set, otherwise defaults to ~/.geb_cache.
 
@@ -90,6 +88,7 @@ class Adapter:
             The root directory path for the dataset.
 
         Raises:
+            ValueError: If the root directory cannot be determined.
             ValueError: If the cache attribute is not 'global' or 'local'.
         """
         if self.folder is None or self.local_version is None or self.cache is None:
@@ -100,14 +99,22 @@ class Adapter:
                 catalog_root: Path = Path(geb_data_root)
             else:
                 catalog_root: Path = Path.home() / ".geb_cache"
-
-            root = catalog_root / self.folder / f"v{self.local_version}"
+            return catalog_root / self.folder / f"v{self.local_version}"
         elif self.cache == "local":
-            root = Path("cache") / self.folder / f"v{self.local_version}"
+            return Path("cache") / self.folder / f"v{self.local_version}"
         else:
             raise ValueError("Cache must be either 'global' or 'local'")
 
-        # create the root directory if it doesn't exist
+    @property
+    def root(self) -> Path:
+        """Root directory for the dataset.
+
+        If the directory does not exist, it will be created.
+
+        Returns:
+            The root directory path for the dataset.
+        """
+        root: Path = self.root_path
         root.mkdir(parents=True, exist_ok=True)
         return root
 

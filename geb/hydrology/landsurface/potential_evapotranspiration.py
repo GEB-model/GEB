@@ -27,7 +27,8 @@ from .vegetation import (
     ROUGHNESS_LENGTH_PER_VEGETATION_HEIGHT,
 )
 
-# Physical constants (FAO-56, Annex 3).
+# Physical constants: c_p, lambda and R from FAO-56 (Annex 3), the von Karman constant
+# from FAO-56 (eq. 4), and the Stefan-Boltzmann constant (CODATA 2018).
 STEFAN_BOLTZMANN_W_PER_M2_K4: np.float32 = np.float32(5.670374e-8)
 SPECIFIC_HEAT_AIR_J_PER_KG_K: np.float32 = np.float32(1013.0)
 LATENT_HEAT_OF_VAPORISATION_J_PER_KG: np.float32 = np.float32(2.45e6)
@@ -589,7 +590,8 @@ def get_reference_evapotranspiration(
 
     All three use penman_monteith with the forcing's downward longwave radiation:
     - Grass reference (FAO-56 eq. 53): r_s = 70 s/m, albedo 0.23, r_a = 208 / u2,
-      without the radiative path, as the crop coefficients assume.
+      without the radiative path, with the FAO-56 soil heat flux of the reference
+      surface (0.1 Rn by day, 0.5 Rn at night), as the crop coefficients assume.
     - Wet short vegetation: the same grass with r_s = 0 (interception, dew).
     - Open water: r_s = 0, albedo 0.05, roughness 1 mm, no heat storage.
 
@@ -606,11 +608,24 @@ def get_reference_evapotranspiration(
     grass_aerodynamic_resistance_s_per_m: np.float32 = (
         GRASS_AERODYNAMIC_RESISTANCE_TIMES_WIND_M / weather.wind_10m_m_per_s
     )
-    reference_evapotranspiration_m: np.float32 = penman_monteith(
-        available_energy_W_per_m2=get_isothermal_net_radiation(
-            weather, GRASS_ALBEDO, VEGETATION_EMISSIVITY
+    # The grass reference uses the soil heat flux of the FAO-56 reference surface
+    # (eqs. 45-46: G = 0.1 Rn by day, 0.5 Rn at night), not the model's: the crop
+    # coefficients were derived against this reference and already contain the crop's
+    # own soil heat flux.
+    grass_net_radiation_W_per_m2: np.float32 = get_isothermal_net_radiation(
+        weather, GRASS_ALBEDO, VEGETATION_EMISSIVITY
+    )
+    if grass_net_radiation_W_per_m2 > np.float32(0.0):
+        reference_soil_heat_flux_W_per_m2: np.float32 = (
+            np.float32(0.1) * grass_net_radiation_W_per_m2
         )
-        - soil_heat_flux_W_per_m2,
+    else:
+        reference_soil_heat_flux_W_per_m2 = (
+            np.float32(0.5) * grass_net_radiation_W_per_m2
+        )
+    reference_evapotranspiration_m: np.float32 = penman_monteith(
+        available_energy_W_per_m2=grass_net_radiation_W_per_m2
+        - reference_soil_heat_flux_W_per_m2,
         vapour_pressure_deficit_kPa=weather.vapour_pressure_deficit_kPa,
         slope_kPa_per_C=weather.slope_kPa_per_C,
         psychrometric_constant_kPa_per_C=weather.psychrometric_constant_kPa_per_C,
@@ -842,36 +857,16 @@ BASAL_CROP_COEFFICIENT_FULL_COVER_GRASS: np.float32 = np.float32(0.95)
 BASAL_CROP_COEFFICIENT_FULL_COVER_FOREST: np.float32 = np.float32(0.95)
 
 
-# Seasonal activity of evergreen trees: the minimum-temperature index of the
-# Growing Season Index (GSI) of Jolly, W. M., Nemani, R., & Running, S. W. (2005). A
-# generalized, bioclimatic index to predict foliar phenology in response to climate.
-# Global Change Biology, 11(4), 619-632, doi:10.1111/j.1365-2486.2005.00930.x.
-# The daily index is 0 when the daily minimum air temperature is at or below -2 °C,
-# 1 at or above 5 °C and linear in between (eq. 1); the GSI is its 21-day moving
-# average (p. 622), which buffers single cold or warm days. The thresholds come from
-# the literature (cold soil restricts water uptake by roots; below -2 °C water can
-# freeze in the xylem of some trees) and are used unchanged for all biomes; with
-# them the GSI followed the satellite greenness (NDVI) of nine sites across the
-# globe (r = 0.57-0.99, Table 2).
-# The GSI is an index of the seasonal state of the canopy. It is used here only where
-# the model has no seasonal signal of its own: the evergreen part of the forest,
-# which is held at its annual maximum leaf area because the satellite leaf area of
-# evergreen canopies drops in winter for other reasons
-# (get_forest_leaf_area_index_with_evergreen). Evergreen needles are present all
-# year; in the cold season every needle transpires less (closed stomata, reduced
-# photosynthetic capacity, restricted water uptake). The index therefore scales the
-# conductance of the evergreen leaves, so the transpiration capacity of the canopy
-# falls in proportion to the share of its leaf area that is active
-# (get_active_leaf_fraction). This differs from a canopy with fewer leaves, where
-# the remaining leaves receive more light and make up for part of the loss.
-# Deciduous trees are not scaled: their leaf-out and leaf fall are in the satellite
-# leaf area, and the index would count the same season twice. Interception and
-# shading use the full leaf area. The use of the index for transpiration is a model
-# assumption: Jolly et al. derived it for greenness.
-# The other two GSI indices are not used: soil water stress is modelled directly (the
-# paper suggests soil water in place of the vapour pressure deficit in a land-surface
-# model), and day length is left out, so that only the minimum temperature limits the
-# winter transpiration of evergreen trees.
+# Seasonal activity of the forest canopy: the minimum-temperature part of the Growing
+# Season Index (Jolly et al., 2005, Glob. Change Biol. 11, 619-632,
+# doi:10.1111/j.1365-2486.2005.00930.x). The daily index is 0 at a minimum air
+# temperature of -2 °C or below, 1 at 5 °C or above, linear in between (eq. 1),
+# averaged over 21 days. It scales the transpiration of evergreen and deciduous
+# trees: a cold spring delays the leaves of the satellite climatology, a cold winter
+# slows the needles of evergreens (held at their annual maximum leaf area). Jolly et
+# al. derived it for greenness; using it for transpiration is our assumption. Their
+# vapour pressure deficit and day length parts are not used: soil water stress is
+# modelled directly.
 GROWING_SEASON_AVERAGING_DAYS: int = 21
 GROWING_SEASON_INACTIVE_MINIMUM_TEMPERATURE_C: np.float32 = np.float32(-2.0)
 GROWING_SEASON_ACTIVE_MINIMUM_TEMPERATURE_C: np.float32 = np.float32(5.0)
@@ -933,32 +928,27 @@ def update_canopy_temperature_acclimation(
     )
 
 
-@njit(cache=NUMBA_CACHE, inline="always")
-def get_active_leaf_fraction(
-    leaf_area_index: np.float32,
-    evergreen_leaf_area_index: np.float32,
-    evergreen_activity: np.float32,
-) -> np.float32:
-    """Share of the forest leaf area that is active in the current season (0-1).
+def get_forest_woody_area_index(
+    leaf_area_index_forest: npt.NDArray[np.float32],
+    evergreen_fraction: npt.NDArray[np.float32],
+) -> npt.NDArray[np.float32]:
+    """Leafless winter plant area of the deciduous part of the forest (-).
 
-    (deciduous LAI + evergreen LAI * activity) / LAI.
+    The lowest satellite leaf area index of the year (wood and understory), times
+    the deciduous fraction.
 
     Args:
-        leaf_area_index: Leaf area index of the forest (-), evergreen plus deciduous.
-        evergreen_leaf_area_index: Evergreen part of that leaf area index (-).
-        evergreen_activity: Seasonal activity of evergreen trees (0-1), see
-            update_canopy_temperature_acclimation.
+        leaf_area_index_forest: Satellite forest leaf area index per time step and
+            grid cell (time, cells).
+        evergreen_fraction: Evergreen fraction of the tree cover per grid cell (0-1).
 
     Returns:
-        Active share of the leaf area (0-1), 1 for a canopy without leaves.
+        Woody area index per grid cell (-).
     """
-    if leaf_area_index <= np.float32(0.0):
-        return np.float32(1.0)
-    evergreen: np.float32 = min(evergreen_leaf_area_index, leaf_area_index)
     return (
-        np.float32(1.0)
-        - evergreen * (np.float32(1.0) - evergreen_activity) / leaf_area_index
-    )
+        (np.float32(1.0) - evergreen_fraction.astype(np.float32))
+        * np.nanmin(leaf_area_index_forest, axis=0)
+    ).astype(np.float32)
 
 
 @njit(cache=NUMBA_CACHE, inline="always")
@@ -1248,6 +1238,7 @@ def get_crop_factors_and_root_depths_and_lai(
     land_use_map: npt.NDArray[np.int32],
     leaf_area_index_forest: npt.NDArray[np.float32],
     leaf_area_index_forest_evergreen: npt.NDArray[np.float32],
+    leaf_area_index_forest_woody: npt.NDArray[np.float32],
     leaf_area_index_grassland_like: npt.NDArray[np.float32],
     evergreen_activity: npt.NDArray[np.float32],
     wind_2m_m_per_s: npt.NDArray[np.float32],
@@ -1283,6 +1274,9 @@ def get_crop_factors_and_root_depths_and_lai(
         leaf_area_index_grassland_like: Leaf area index for grassland-like land use type (-).
         leaf_area_index_forest_evergreen: Evergreen part of the forest leaf area
             index (-), see get_evergreen_leaf_area_index.
+        leaf_area_index_forest_woody: Leafless winter plant area of the deciduous
+            part of the forest (wood and understory) (-), see
+            get_forest_woody_area_index.
         evergreen_activity: Seasonal activity of evergreen trees (0-1), see
             update_canopy_temperature_acclimation.
         wind_2m_m_per_s: Daily mean wind speed at 2 m per HRU (m/s).
@@ -1474,23 +1468,42 @@ def get_crop_factors_and_root_depths_and_lai(
             # (regolith layer, up to 4 m in total).
             curr_root_depth = 4.0
             curr_lai = leaf_area_index_forest[i]
-            (
-                curr_crop_factor,
-                curr_basal_crop_factor,
-                curr_maximum_crop_factor,
-            ) = get_dual_crop_coefficients(
-                curr_lai,
-                get_active_leaf_fraction(
-                    curr_lai,
-                    leaf_area_index_forest_evergreen[i],
-                    evergreen_activity[i],
-                ),
-                BASAL_CROP_COEFFICIENT_FULL_COVER_FOREST,
-                climate_adjustment=get_crop_coefficient_climate_adjustment(
+            # In winter the satellite leaf area of a deciduous stand is wood and
+            # understory (Breda, 2003, Table 7): only the leaf area above it
+            # transpires, but all of it shades and intercepts. A leafless forest does
+            # not transpire (no FAO-56 bare-soil minimum; soil evaporation is separate).
+            transpiring_lai: np.float32 = max(
+                curr_lai - leaf_area_index_forest_woody[i], np.float32(0.0)
+            )
+            forest_climate_adjustment: np.float32 = (
+                get_crop_coefficient_climate_adjustment(
                     wind_2m_m_per_s[i],
                     minimum_relative_humidity_percent[i],
                     FOREST_CANOPY_HEIGHT_M,
-                ),
+                )
+            )
+            curr_basal_crop_factor = max(
+                BASAL_CROP_COEFFICIENT_FULL_COVER_FOREST + forest_climate_adjustment,
+                np.float32(0.0),
+            ) * (
+                (
+                    np.float32(1.0)
+                    - get_canopy_radiation_attenuation(np.float32(transpiring_lai))
+                )
+                # seasonal activity (growing season index, see above)
+                * evergreen_activity[i]
+            )
+            curr_maximum_crop_factor = get_maximum_crop_coefficient(
+                np.float32(curr_basal_crop_factor), forest_climate_adjustment
+            )
+            curr_crop_factor = (
+                curr_basal_crop_factor
+                + get_wet_soil_evaporation_coefficient(
+                    np.float32(curr_basal_crop_factor),
+                    np.float32(1.0)
+                    - get_canopy_radiation_attenuation(np.float32(curr_lai)),
+                    curr_maximum_crop_factor,
+                )
             )
             curr_interception_capacity_m = get_forest_interception_capacity(
                 np.float32(curr_lai)

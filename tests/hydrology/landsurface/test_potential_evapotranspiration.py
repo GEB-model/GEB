@@ -20,7 +20,6 @@ from geb.hydrology.landsurface.potential_evapotranspiration import (
     WATER_AERODYNAMIC_RESISTANCE_TIMES_WIND_M,
     HourlyWeather,
     adjust_wind_speed_log_profile,
-    get_active_leaf_fraction,
     get_aerodynamic_resistance,
     get_CO2_induced_crop_factor_adustment,
     get_crop_coefficient_climate_adjustment,
@@ -264,6 +263,9 @@ def test_crop_climate_adjustment_only_above_threshold() -> None:
         land_use_map=np.full(number_of_cells, NON_PADDY_IRRIGATED, dtype=np.int32),
         leaf_area_index_forest=np.zeros(number_of_cells, dtype=np.float32),
         leaf_area_index_forest_evergreen=np.zeros(number_of_cells, dtype=np.float32),
+        leaf_area_index_forest_woody=np.zeros_like(
+            np.asarray(np.zeros(number_of_cells, dtype=np.float32), dtype=np.float32)
+        ),
         leaf_area_index_grassland_like=np.zeros(number_of_cells, dtype=np.float32),
         evergreen_activity=np.ones(number_of_cells, dtype=np.float32),
         wind_2m_m_per_s=np.full(number_of_cells, wind_2m_m_per_s, dtype=np.float32),
@@ -374,6 +376,7 @@ def test_get_crop_factors_and_root_depths_and_lai() -> None:
         leaf_area_index_forest_evergreen=np.zeros_like(
             np.ones_like(leaf_area_index_forest)
         ),
+        leaf_area_index_forest_woody=np.zeros_like(leaf_area_index_forest),
         evergreen_activity=np.ones_like(leaf_area_index_forest),
         wind_2m_m_per_s=np.full_like(leaf_area_index_forest, 2.0),
         minimum_relative_humidity_percent=np.full_like(leaf_area_index_forest, 45.0),
@@ -397,7 +400,14 @@ def test_get_crop_factors_and_root_depths_and_lai() -> None:
         maximum = max(1.2, basal + 0.05)
         return basal + min(maximum - basal, (1.0 - cover) * maximum), basal
 
-    forest_kc, forest_kcb = dual(2.197, 0.95)
+    # forest: no bare-soil floor on the basal coefficient (soil evaporation is
+    # separate), without a woody winter area and fully active leaves here
+    forest_cover = 1.0 - np.exp(-0.7 * 2.197)
+    forest_kcb = 0.95 * forest_cover
+    forest_kc = forest_kcb + min(
+        max(1.2, forest_kcb + 0.05) - forest_kcb,
+        (1.0 - forest_cover) * max(1.2, forest_kcb + 0.05),
+    )
     grass_kc, grass_kcb = dual(2.3, 0.95)
     # sealed land: grass on the unpaved 65 %
     sealed_kc, sealed_kcb = (0.65 * value for value in dual(1.8, 0.95))
@@ -519,6 +529,7 @@ def test_get_crop_factors_and_root_depths_and_lai() -> None:
         leaf_area_index_forest_evergreen=np.zeros_like(
             np.ones_like(leaf_area_index_forest)
         ),
+        leaf_area_index_forest_woody=np.zeros_like(leaf_area_index_forest),
         evergreen_activity=np.ones_like(leaf_area_index_forest),
         wind_2m_m_per_s=np.full_like(leaf_area_index_forest, 2.0),
         minimum_relative_humidity_percent=np.full_like(leaf_area_index_forest, 45.0),
@@ -602,6 +613,7 @@ def test_get_crop_factors_and_root_depths_and_lai_non_cropland() -> None:
         leaf_area_index_forest_evergreen=np.zeros_like(
             np.ones_like(leaf_area_index_forest)
         ),
+        leaf_area_index_forest_woody=np.zeros_like(leaf_area_index_forest),
         evergreen_activity=np.ones_like(leaf_area_index_forest),
         wind_2m_m_per_s=np.full_like(leaf_area_index_forest, 2.0),
         minimum_relative_humidity_percent=np.full_like(leaf_area_index_forest, 45.0),
@@ -643,6 +655,9 @@ def test_get_crop_factors_farm_field_without_crop() -> None:
         leaf_area_index_forest=leaf_area_index,
         leaf_area_index_grassland_like=leaf_area_index,
         leaf_area_index_forest_evergreen=np.zeros_like(np.ones_like(leaf_area_index)),
+        leaf_area_index_forest_woody=np.zeros_like(
+            np.asarray(np.zeros_like(np.ones_like(leaf_area_index)), dtype=np.float32)
+        ),
         evergreen_activity=np.ones_like(leaf_area_index),
         wind_2m_m_per_s=np.full_like(leaf_area_index, 2.0),
         minimum_relative_humidity_percent=np.full_like(leaf_area_index, 45.0),
@@ -837,6 +852,9 @@ def test_crop_basal_coefficients_from_single_crop_coefficients() -> None:
         leaf_area_index_forest=zeros,
         leaf_area_index_grassland_like=zeros,
         leaf_area_index_forest_evergreen=np.zeros_like(np.ones(2, dtype=np.float32)),
+        leaf_area_index_forest_woody=np.zeros_like(
+            np.asarray(np.zeros_like(np.ones(2, dtype=np.float32)), dtype=np.float32)
+        ),
         evergreen_activity=np.ones(2, dtype=np.float32),
         wind_2m_m_per_s=np.full(2, 2.0, dtype=np.float32),
         minimum_relative_humidity_percent=np.full(2, 45.0, dtype=np.float32),
@@ -1025,7 +1043,10 @@ def test_isothermal_net_radiation() -> None:
 
 
 def test_reference_evapotranspiration_is_fao_56() -> None:
-    """The grass reference is FAO-56 eq. 53: no radiative path, r_a = 208 / u2."""
+    """The grass reference is FAO-56 eq. 53: no radiative path, r_a = 208 / u2, G = 0.1 Rn by day.
+
+    The model's own soil heat flux does not enter the reference.
+    """
     weather = weather_of(
         tas_C=25.0, dewpoint_tas_C=12.0, rsds_W_per_m2=600.0, wind_10m_m_per_s=3.0
     )
@@ -1034,10 +1055,11 @@ def test_reference_evapotranspiration_is_fao_56() -> None:
     wind_2m = adjust_wind_speed_log_profile(
         np.float32(3.0), np.float32(10.0), np.float32(2.0), np.float32(0.12)
     )
-    available_energy = (
-        get_isothermal_net_radiation(weather, np.float32(0.23), np.float32(0.98))
-        - soil_heat_flux
+    net_radiation = get_isothermal_net_radiation(
+        weather, np.float32(0.23), np.float32(0.98)
     )
+    assert net_radiation > 0.0
+    available_energy = net_radiation - np.float32(0.1) * net_radiation
     expected = penman_monteith(
         available_energy_W_per_m2=available_energy,
         vapour_pressure_deficit_kPa=weather.vapour_pressure_deficit_kPa,
@@ -1142,6 +1164,9 @@ def test_climate_adjustment_of_basal_crop_coefficients() -> None:
             leaf_area_index_forest=0 * ones,
             leaf_area_index_grassland_like=0 * ones,
             leaf_area_index_forest_evergreen=np.zeros_like(ones),
+            leaf_area_index_forest_woody=np.zeros_like(
+                np.asarray(np.zeros_like(ones), dtype=np.float32)
+            ),
             evergreen_activity=ones,
             wind_2m_m_per_s=wind * ones,
             minimum_relative_humidity_percent=humidity * ones,
@@ -1259,27 +1284,6 @@ def test_dual_crop_coefficients_with_active_leaf_fraction() -> None:
     assert half_kc < full_kc
 
 
-def test_active_leaf_fraction_scales_only_the_evergreen_part() -> None:
-    """The seasonal activity applies to evergreen leaves; deciduous leaves count in full."""
-
-    def fraction(lai: float, evergreen_lai: float, activity: float) -> float:
-        return float(
-            get_active_leaf_fraction(
-                np.float32(lai), np.float32(evergreen_lai), np.float32(activity)
-            )
-        )
-
-    # deciduous forest: the seasonal leaf area is used as it is
-    np.testing.assert_allclose(fraction(2.5, 0.0, 0.5), 1.0)
-    # evergreen forest: the activity itself
-    np.testing.assert_allclose(fraction(5.0, 5.0, 0.5), 0.5)
-    # mixed forest in a frost period: only the deciduous leaves transpire
-    np.testing.assert_allclose(fraction(4.0, 3.0, 0.0), 0.25)
-    # fully active, and a canopy without leaves
-    np.testing.assert_allclose(fraction(4.0, 3.0, 1.0), 1.0)
-    np.testing.assert_allclose(fraction(0.0, 0.0, 0.0), 1.0)
-
-
 def test_wet_soil_evaporation_coefficient_full_cover() -> None:
     """FAO-56 eq. 72: Kc_max >= Kcb + 0.05, so wet soil adds at least 0.05."""
 
@@ -1295,3 +1299,14 @@ def test_wet_soil_evaporation_coefficient_full_cover() -> None:
     np.testing.assert_allclose(wet_soil(0.15, 0.0), 1.05, rtol=1e-5)
     # under full cover there is no exposed soil
     assert wet_soil(0.95, 1.0) == 0.0
+
+
+def test_forest_woody_area_index_is_deciduous_winter_minimum() -> None:
+    """The leafless winter plant area of the deciduous share of the forest."""
+    from geb.hydrology.landsurface.potential_evapotranspiration import (
+        get_forest_woody_area_index,
+    )
+
+    lai = np.array([[0.9, 1.2], [3.0, 5.0], [1.0, 1.1]], dtype=np.float32)
+    woody = get_forest_woody_area_index(lai, np.array([0.0, 0.5], dtype=np.float32))
+    np.testing.assert_allclose(woody, [0.9, 0.5 * 1.1], rtol=1e-6)

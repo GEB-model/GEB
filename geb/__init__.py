@@ -94,8 +94,83 @@ else:
 TBB_VERSION: str = "2023.1.0"
 
 
+MACOS_WORKQUEUE_WARNING: str = (
+    "GEB is using numba's workqueue threading layer, because this numba has no TBB "
+    "threading layer (the numba wheels from PyPI for macOS do not include it). On "
+    "macOS, GEB runs several times slower with workqueue than with TBB. We recommend "
+    "installing GEB with pixi (run `pixi install` in the GEB repository), which "
+    "installs numba with TBB from conda-forge. See "
+    "https://docs.geb.sh/getting_started/installation/"
+)
+
+
 def load_numba_threading_layer() -> None:
-    """Load TBB shared library, a very efficient threading layer for parallelizing CPU-bound tasks in Numba-compiled functions.
+    """Set up the threading layer that numba uses to run parallel functions.
+
+    GEB uses TBB, a very efficient threading layer for parallelizing CPU-bound tasks
+    in Numba-compiled functions. On Linux and Windows this downloads (if needed) and
+    loads the TBB shared library. On macOS, TBB is used when numba has its TBB
+    threading layer (as in the conda-forge numba that the pixi environment
+    installs); otherwise GEB falls back to the slower workqueue layer and warns.
+
+    Notes:
+        The numba wheels from PyPI for macOS do not include the bridge module between
+        numba and TBB (`numba.np.ufunc.tbbpool`), and PyPI has no TBB for macOS. The
+        conda-forge numba for macOS includes the bridge and links to the TBB library
+        of the conda environment. The workqueue layer is part of numba itself, but it
+        is not thread-safe: running parallel numba functions from several Python
+        threads at the same time, or nesting parallel functions, aborts the process.
+
+    """
+    if platform.system() == "Darwin":
+        macos_threading_layer: str = select_macos_threading_layer(
+            tbb_threading_layer_available=numba_tbb_threading_layer_available()
+        )
+        config.THREADING_LAYER = macos_threading_layer  # ty:ignore[missing-attribute]
+        _test_numba_threading_layer(macos_threading_layer)
+        return
+
+    load_tbb_library()
+    _test_numba_threading_layer("tbb")
+
+
+def numba_tbb_threading_layer_available() -> bool:
+    """Check whether numba can load its TBB threading layer.
+
+    Notes:
+        Importing `numba.np.ufunc.tbbpool` also loads the TBB shared library it links
+        to, so this fails both when numba was built without TBB (the PyPI wheels for
+        macOS) and when the TBB library itself is missing.
+
+    Returns:
+        True if numba's TBB threading layer can be loaded, otherwise False.
+
+    """
+    try:
+        import numba.np.ufunc.tbbpool  # noqa: F401  # ty:ignore[import-not-found]
+    except ImportError:
+        return False
+    return True
+
+
+def select_macos_threading_layer(tbb_threading_layer_available: bool) -> str:
+    """Choose the numba threading layer on macOS, and warn when TBB is unavailable.
+
+    Args:
+        tbb_threading_layer_available: Whether numba can load its TBB threading layer.
+
+    Returns:
+        "tbb" when available, otherwise "workqueue".
+
+    """
+    if tbb_threading_layer_available:
+        return "tbb"
+    warnings.warn(MACOS_WORKQUEUE_WARNING, UserWarning, stacklevel=2)
+    return "workqueue"
+
+
+def load_tbb_library() -> None:
+    """Download (if needed) and load the TBB shared library, and make numba use it.
 
     Raises:
         RuntimeError: If the platform is not supported.
@@ -112,12 +187,8 @@ def load_numba_threading_layer() -> None:
         tbb_platform: str = "win"
         tbb_file: Path = Path("redist") / "intel64" / "vc14" / "tbb12.dll"
         tbb_compressed_file: str = f"{tbb_platform}.zip"
-    elif platform.system() == "Darwin":
-        tbb_platform: str = "mac"
-        tbb_file: Path = Path("lib") / "libtbb.12.dylib"
-        tbb_compressed_file: str = f"{tbb_platform}.tgz"
     else:
-        raise RuntimeError(f"Unsupported platform: {platform.system()}")
+        raise RuntimeError(f"Unsupported platform for TBB: {platform.system()}")
 
     tbb_path: Path = bin_path / tbb_platform
     tbb_library: Path = tbb_path / tbb_uncompressed_folder / tbb_file
@@ -166,19 +237,41 @@ def load_numba_threading_layer() -> None:
 
     _check_tbb_version_compatible()
 
+
+def _test_numba_threading_layer(expected_threading_layer: str) -> None:
+    """Run a small parallel numba function and check which threading layer was used.
+
+    Numba only starts its threading layer when the first parallel function runs, so a
+    misconfigured layer only shows up by running one.
+
+    Args:
+        expected_threading_layer: Name of the threading layer numba should use, for
+            example "tbb" or "workqueue".
+
+    Raises:
+        RuntimeError: If numba uses a different threading layer than expected.
+
+    """
+
     @njit(parallel=True, cache=NUMBA_CACHE)
     def test_threading_layer() -> npt.NDArray[np.int32]:
+        """Fill an array in parallel to make numba start its threading layer.
+
+        Returns:
+            Array with the values 0 to 9.
+
+        """
         array = np.zeros(10, dtype=np.int32)
-        """Test function to check if TBB is loaded correctly."""
         for i in prange(10):
             array[i] = i
         return array
 
     test_threading_layer()
 
-    assert threading_layer() == "tbb", (
-        f"Expected threading layer to be 'tbb', but got {threading_layer()}"
-    )
+    if threading_layer() != expected_threading_layer:
+        raise RuntimeError(
+            f"Expected threading layer to be '{expected_threading_layer}', but got {threading_layer()}"
+        )
 
 
 if __debug__:
@@ -193,13 +286,7 @@ if __debug__:
 os.environ["NUMBA_ENABLE_AVX"] = "0"  # Enable AVX instructions
 # os.environ["NUMBA_PARALLEL_DIAGNOSTICS"] = "4"
 
-if platform.system() == "Darwin":
-    print(
-        "On Mac OS X, we disable the multi-threading layer by default due to compatibility issues."
-    )
-    os.environ["NUMBA_NUM_THREADS"] = "1"
-else:
-    load_numba_threading_layer()
+load_numba_threading_layer()
 
 # xarray uses bottleneck for some operations to speed up computations
 # however, some implementations are numerically unstable, so we disable it

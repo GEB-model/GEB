@@ -15,6 +15,7 @@ from dateutil.relativedelta import relativedelta
 from tqdm import tqdm
 
 from geb.build.data_catalog.global_exposure_model import gem_country_name_aliases
+from geb.build.data_catalog.glopop_sg import GLOPOP_SG
 from geb.build.methods import build_method
 from geb.build.workflows.crop_calendars import donate_and_receive_crop_prices
 from geb.geb_types import (
@@ -485,6 +486,17 @@ class Agents(BuildModelBase):
             geom=self.region.union_all(), columns=["GDLcode", "iso_code", "geometry"]
         )
         results = []
+
+        # Download all regions at once; Zenodo rate-limits many separate requests.
+        glopop_sg_adapter = self.data_catalog.fetch("glopop-sg")
+        assert isinstance(glopop_sg_adapter, GLOPOP_SG)
+        glopop_sg_adapter.download(
+            [
+                code
+                for code in GDL_regions["GDLcode"]
+                if code[:3] not in skip_countries_ISO3
+            ]
+        )
 
         for code in GDL_regions["GDLcode"]:
             iso3 = code[:3]
@@ -1662,6 +1674,11 @@ class Agents(BuildModelBase):
         buildings["lon"] = centroids.x
         buildings["lat"] = centroids.y
 
+        # Download all regions at once; Zenodo rate-limits many separate requests.
+        glopop_sg_adapter = self.data_catalog.fetch("glopop-sg")
+        assert isinstance(glopop_sg_adapter, GLOPOP_SG)
+        glopop_sg_adapter.download(list(GDL_regions["GDLcode"]))
+
         for _, GDL_region in GDL_regions.iterrows():
             _, GLOPOP_GRID_region = self.data_catalog.fetch("glopop-sg").read(
                 region=GDL_region["GDLcode"]
@@ -2050,6 +2067,11 @@ class Agents(BuildModelBase):
             GDL_region_per_farmer[column] = np.full(
                 len(GDL_region_per_farmer), -1, dtype=np.int32
             )
+
+        # Download all regions at once; Zenodo rate-limits many separate requests.
+        glopop_sg_adapter = self.data_catalog.fetch("glopop-sg")
+        assert isinstance(glopop_sg_adapter, GLOPOP_SG)
+        glopop_sg_adapter.download(list(GDL_region_per_farmer["GDLcode"].unique()))
 
         for GDL_idx, (GDL_region, farmers_GDL_region) in enumerate(
             GDL_region_per_farmer.groupby("GDLcode")
