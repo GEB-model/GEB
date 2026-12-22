@@ -850,6 +850,20 @@ def bank_referenced_river_bed_points(
         'depth_m' and 'bed_elevation_m', for segments with bank elevation data.
     """
     rivers_utm: gpd.GeoDataFrame = rivers.to_crs(utm_crs)
+    # rivers without length (e.g., points left by clipping) have no banks to sample
+    river_length: np.ndarray = shapely.length(rivers_utm.geometry.values)
+    rivers_utm = rivers_utm[np.isfinite(river_length) & (river_length > 0)]
+    if rivers_utm.empty:
+        return gpd.GeoDataFrame(
+            {
+                "river_id": pd.Series(dtype=rivers.index.dtype),
+                "bank_elevation_m": pd.Series(dtype=np.float64),
+                "depth_m": pd.Series(dtype=np.float64),
+                "bed_elevation_m": pd.Series(dtype=np.float64),
+            },
+            geometry=gpd.GeoSeries([], crs=utm_crs),
+            crs=utm_crs,
+        )
     lines: np.ndarray = rivers_utm.geometry.values
     length: np.ndarray = shapely.length(lines)
     half_width: np.ndarray = rivers_utm["width"].to_numpy(dtype=np.float64) / 2

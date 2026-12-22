@@ -30,7 +30,7 @@ from pyflwdir import FlwdirRaster
 from pyflwdir.dem import fill_depressions
 from pyproj import CRS
 from scipy.ndimage import binary_dilation, value_indices
-from shapely import line_locate_point, unary_union
+from shapely import length, line_locate_point, unary_union
 from shapely.geometry import GeometryCollection, LineString, MultiPoint, Point, shape
 from shapely.ops import linemerge, nearest_points
 from tqdm import tqdm
@@ -800,6 +800,12 @@ class SFINCSRootModel:
                         rivers_to_burn.crs
                     ).union_all(),
                 )
+                # Clipping a river that only touches the region edge leaves a
+                # point (or another zero-length geometry), which cannot be burned.
+                rivers_to_burn = rivers_to_burn[
+                    rivers_to_burn.geom_type.isin(["LineString", "MultiLineString"])
+                    & (length(rivers_to_burn.geometry.values) > 0)
+                ]
 
                 # Only burn rivers where width and depth are defined.
                 rivers_to_burn = rivers_to_burn[
