@@ -224,7 +224,10 @@ class DecisionModuleML:
     only for farmers whose decision is due.
     """
 
-    FINAL_BUNDLE_FORMAT_VERSION = 6
+    FINAL_BUNDLE_FORMAT_VERSION = 7
+    LEGACY_BUNDLE_FORMAT_VERSION = 6
+    MODEL_REGION_ID_STRIDE = 16384
+    MODEL_REGION_ID_ENCODING = "europe_model_id_times_stride_plus_local_region_id"
     FINAL_MEMORY_HALF_LIFE_DAYS = 200.0
 
     def __init__(self, farmers: CropFarmers, config: dict[str, Any]) -> None:
@@ -316,14 +319,35 @@ class DecisionModuleML:
                 "The crop-choice deployment bundle must be a mapping, found "
                 f"{type(self.bundle).__name__}."
             )
-        if (
-            int(self.bundle.get("format_version", -1))
-            != self.FINAL_BUNDLE_FORMAT_VERSION
-        ):
+        bundle_format = int(self.bundle.get("format_version", -1))
+        if bundle_format not in {
+            self.LEGACY_BUNDLE_FORMAT_VERSION,
+            self.FINAL_BUNDLE_FORMAT_VERSION,
+        }:
             raise ValueError(
-                "DecisionModuleML requires final deployment bundle format "
-                f"{self.FINAL_BUNDLE_FORMAT_VERSION}; found "
-                f"{self.bundle.get('format_version')!r}."
+                "DecisionModuleML requires deployment bundle format 6 or 7; "
+                f"found {bundle_format}."
+            )
+        self.region_id_model_offset = 0
+        self.region_id_model_id: int | None = None
+        if bundle_format == self.FINAL_BUNDLE_FORMAT_VERSION:
+            encoding = self.bundle.get("region_id_encoding")
+            if (
+                not isinstance(encoding, Mapping)
+                or encoding.get("method") != self.MODEL_REGION_ID_ENCODING
+                or encoding.get("stride") != self.MODEL_REGION_ID_STRIDE
+            ):
+                raise ValueError(
+                    "Invalid domain-qualified region-ID encoding in bundle."
+                )
+            self.region_id_model_id = self._resolve_region_encoding_model(encoding)
+            self.region_id_model_offset = (
+                self.region_id_model_id * self.MODEL_REGION_ID_STRIDE
+            )
+            self.model.logger.info(
+                "Domain-qualified ML region predictor: Europe_%03d, offset=%d.",
+                self.region_id_model_id,
+                self.region_id_model_offset,
             )
         if (
             self.bundle.get("persistent_state_training")
@@ -368,7 +392,7 @@ class DecisionModuleML:
             .strip()
             .lower()
         )
-        # The format-6 deployment bundle contains a crop-first hierarchical RF.
+        # The deployment bundle contains a crop-first hierarchical RF.
         # Keep the old configuration names as aliases so existing GEB configs do not
         # need to change solely because the training artifact became hierarchical.
         prediction_model_aliases = {
@@ -459,39 +483,58 @@ class DecisionModuleML:
             )
         self.historical_state_cache_mode = cache_settings.get("mode", "auto")
 
-        # The training workflow stores whether crops 23/25 were omitted from every
-        # FROM/TO decision row. Read that contract from the deployment bundle rather
-        # than inferring model behaviour from the directory name. The directory-name
-        # check below only protects against accidentally placing a standard bundle in
-        # a ``*_no_others_class`` folder.
+        # Excluded crop decisions are absent on both the FROM and TO sides of
+        # training. Older format-6 bundles only have the Others-class fields;
+        # new bundles also explicitly describe rice and the combined active set.
         self.omit_others_class = bool(self.bundle.get("omit_others_class", False))
         self.others_class_crop_ids = np.asarray(
-            self.bundle.get("others_class_crop_ids", []),
-            dtype=np.int64,
+            self.bundle.get("others_class_crop_ids", []), dtype=np.int64
         ).reshape(-1)
-        directory_marks_omit_others = "_no_others_class" in self.model_directory.name
-        if directory_marks_omit_others and not self.omit_others_class:
-            raise ValueError(
-                "The selected model directory is marked '_no_others_class', but its "
-                "deployment bundle has omit_others_class=False. Refusing to run an "
-                "ambiguous online crop-choice model."
-            )
-        if self.omit_others_class:
-            if self.others_class_crop_ids.size == 0:
+        self.omit_rice_class = bool(self.bundle.get("omit_rice_class", False))
+        self.rice_class_crop_ids = np.asarray(
+            self.bundle.get("rice_class_crop_ids", []), dtype=np.int64
+        ).reshape(-1)
+        for suffix, enabled, ids in (
+            ("_no_others_class", self.omit_others_class, self.others_class_crop_ids),
+            ("_no_rice", self.omit_rice_class, self.rice_class_crop_ids),
+        ):
+            if suffix in self.model_directory.name and not enabled:
                 raise ValueError(
-                    "omit_others_class=True requires others_class_crop_ids in the "
-                    "deployment bundle."
+                    f"The selected model directory is marked {suffix!r}, but its "
+                    "deployment bundle does not enable that crop exclusion."
                 )
-            if (
-                np.unique(self.others_class_crop_ids).size
-                != self.others_class_crop_ids.size
-            ):
-                raise ValueError("others_class_crop_ids contains duplicate crop IDs.")
+            if enabled and (ids.size == 0 or np.unique(ids).size != ids.size):
+                raise ValueError(
+                    f"The active {suffix!r} exclusion requires unique crop IDs."
+                )
+        if self.omit_rice_class and not np.array_equal(self.rice_class_crop_ids, [2]):
+            raise ValueError(
+                "Rice exclusion requires crop ID 2 in the deployment bundle."
+            )
+        active_ids = []
+        if self.omit_others_class:
+            active_ids.extend(self.others_class_crop_ids.tolist())
+        if self.omit_rice_class:
+            active_ids.extend(self.rice_class_crop_ids.tolist())
+        self.omitted_crop_ids = np.asarray(sorted(set(active_ids)), dtype=np.int64)
+        if "omitted_crop_ids" in self.bundle:
+            saved_ids = np.asarray(
+                self.bundle["omitted_crop_ids"], dtype=np.int64
+            ).reshape(-1)
+            if not np.array_equal(np.sort(saved_ids), self.omitted_crop_ids):
+                raise ValueError(
+                    "Deployment bundle omitted_crop_ids disagrees with exclusion flags."
+                )
+        elif self.omit_rice_class:
+            raise ValueError(
+                "Rice exclusion requires omitted_crop_ids in the deployment bundle."
+            )
+        if self.omitted_crop_ids.size:
             self.model.logger.info(
                 "Online crop choice will freeze omitted current crops %s: farmers "
                 "currently in those crops are not sent through the ML decision and "
                 "retain their existing crop calendar.",
-                self.others_class_crop_ids.tolist(),
+                self.omitted_crop_ids.tolist(),
             )
 
         self.variable_config = self.bundle["variable_config"]
@@ -690,7 +733,7 @@ class DecisionModuleML:
         hierarchical_state = self.bundle.get("hierarchical_random_forest")
         if not isinstance(hierarchical_state, Mapping):
             raise TypeError(
-                "The format-6 deployment bundle must contain a "
+                "The deployment bundle must contain a "
                 "hierarchical_random_forest mapping."
             )
         required_hierarchical_keys = {
@@ -752,15 +795,15 @@ class DecisionModuleML:
         self.target_classes = np.rint(raw_target_classes).astype(np.int32)
         if np.unique(self.target_classes, axis=0).shape[0] != len(self.target_classes):
             raise ValueError("Target calendar classes contain duplicate rows.")
-        if self.omit_others_class:
+        if self.omitted_crop_ids.size:
             omitted_targets = np.isin(
                 self.target_classes[:, 0],
-                self.others_class_crop_ids,
+                self.omitted_crop_ids,
             )
             if np.any(omitted_targets):
                 found = np.unique(self.target_classes[omitted_targets, 0]).tolist()
                 raise ValueError(
-                    "The deployment bundle has omit_others_class=True, but its target "
+                    "The deployment bundle enables crop exclusions, but its target "
                     f"calendar vocabulary still contains omitted crop IDs {found}."
                 )
         if self.n_calendar_classes != len(self.target_classes):
@@ -789,6 +832,11 @@ class DecisionModuleML:
             != self.hierarchical_crop_values.size
         ):
             raise ValueError("Hierarchical RF crop_values contain duplicates.")
+        if self.omitted_crop_ids.size and (
+            np.any(np.isin(self.hierarchical_crop_values, self.omitted_crop_ids))
+            or np.any(np.isin(self.crop_forest.classes_, self.omitted_crop_ids))
+        ):
+            raise ValueError("The hierarchical crop forest contains an excluded crop.")
         for crop in self.hierarchical_crop_values:
             crop = int(crop)
             if (
@@ -1226,6 +1274,12 @@ class DecisionModuleML:
                 raise ValueError("region_id values must be integral.")
         if np.any(region_ids < 0):
             raise ValueError("region_id values must be non-negative.")
+        if self.region_id_model_id is not None and np.any(
+            region_ids >= self.MODEL_REGION_ID_STRIDE
+        ):
+            raise ValueError(
+                "Local region ID exceeds the deployed region encoding range."
+            )
         rotation_years = np.asarray(farmers.var.crop_calendar_rotation_years).reshape(
             -1
         )
@@ -1455,6 +1509,8 @@ class DecisionModuleML:
         }
         settings = {k: v for k, v in self.config.items() if k not in execution_options}
         digest.update(json.dumps(settings, sort_keys=True, default=str).encode())
+        if self.region_id_model_id is not None:
+            digest.update(f"region_encoding_model={self.region_id_model_id}".encode())
         return digest.hexdigest()
 
     def _initialize_fresh_historical_state(self, run_start: pd.Timestamp) -> None:
@@ -3513,6 +3569,65 @@ class DecisionModuleML:
             ]
         return output
 
+    def _resolve_region_encoding_model(self, encoding: Mapping) -> int:
+        """Identify the operational domain, not the shared trained-model directory.
+
+        An explicit ``europe_model_id`` is supported for relocated models.
+        Otherwise use the model-local input path and configured simulation root.
+        Never guess a domain in an ambiguous pooled model.
+        """
+        trained_ids = encoding.get("model_ids", [])
+        if (
+            not isinstance(trained_ids, (list, tuple))
+            or not trained_ids
+            or any(
+                type(value) is not int or not 0 <= value <= 999 for value in trained_ids
+            )
+            or len(set(trained_ids)) != len(trained_ids)
+        ):
+            raise ValueError("Invalid training model IDs in region encoding.")
+
+        explicit = self.config.get("europe_model_id")
+        if explicit is not None:
+            token = str(explicit).strip()
+            if token.lower().startswith("europe_"):
+                token = token[7:]
+            if not token.isascii() or not token.isdigit():
+                raise ValueError(
+                    "machine_learning.europe_model_id must be a Europe model ID."
+                )
+            model_id = int(token)
+        else:
+            source = self.model.files.get("array", {}).get("agents/farmers/region_id")
+            simulation_root = self.model.config.get("general", {}).get(
+                "simulation_root"
+            )
+            candidates = set()
+            for path_value in (source, simulation_root):
+                if path_value is None:
+                    continue
+                path = Path(path_value).expanduser()
+                for part in path.parts:
+                    if part.lower().startswith("europe_"):
+                        suffix = part[7:]
+                        if len(suffix) == 3 and suffix.isascii() and suffix.isdigit():
+                            candidates.add(int(suffix))
+            if len(candidates) == 1:
+                model_id = candidates.pop()
+            elif not candidates and len(trained_ids) == 1:
+                model_id = trained_ids[0]
+            else:
+                raise ValueError(
+                    "Cannot uniquely identify the operational Europe domain. Set "
+                    "machine_learning.europe_model_id to the original numeric model ID."
+                )
+        if model_id not in trained_ids:
+            raise ValueError(
+                f"Europe_{model_id:03d} is not in this trained model's region-ID contract "
+                f"{trained_ids}."
+            )
+        return model_id
+
     def _static_value(self, name: str, farmers: ArrayInt64) -> ArrayFloat32:
         """Read one static deployed feature for the selected farmers.
 
@@ -3529,6 +3644,13 @@ class DecisionModuleML:
         elif name == "slope":
             values = self.farmers.var.slope
         elif name == "region_id":
+            # Only the ML feature is encoded; GEB input lookups, scheduling,
+            # regional prices and farmer context continue to use local IDs.
+            if self.region_id_model_id is not None:
+                local_ids = np.asarray(
+                    self.farmers.var.region_id[farmers], dtype=np.int64
+                )
+                return (local_ids + self.region_id_model_offset).astype(np.float32)
             values = self.farmers.var.region_id
         elif name == "locations_x":
             values = self.farmers.var.locations[:, 0]
@@ -3820,15 +3942,15 @@ class DecisionModuleML:
         return result
 
     def _omitted_current_crop_mask(self, farmers: ArrayInt64) -> np.ndarray:
-        """Return which farmers are frozen by an OMIT_OTHERS_CLASS deployment.
+        """Return which farmers are frozen by an excluded-crop deployment.
 
-        The offline ``_no_others_class`` variant removes decisions both FROM and TO
-        the configured residual crop classes. Online, target classes are already
+        The offline exclusion variants remove decisions both FROM and TO
+        the configured crop classes. Online, target classes are already
         absent from the fitted vocabulary, so this mask implements the corresponding
         FROM-side rule: a farmer whose current crop is omitted does not enter the RF.
         """
         farmers = np.asarray(farmers, dtype=np.int64)
-        if not self.omit_others_class or farmers.size == 0:
+        if not self.omitted_crop_ids.size or farmers.size == 0:
             return np.zeros(farmers.size, dtype=bool)
 
         current_crop_raw = np.asarray(
@@ -3838,7 +3960,7 @@ class DecisionModuleML:
         current_crop = np.full(farmers.size, -9999, dtype=np.int64)
         finite = np.isfinite(current_crop_raw)
         current_crop[finite] = np.rint(current_crop_raw[finite]).astype(np.int64)
-        return np.isin(current_crop, self.others_class_crop_ids)
+        return np.isin(current_crop, self.omitted_crop_ids)
 
     def _freeze_omitted_crop_advances(
         self,
@@ -3873,7 +3995,7 @@ class DecisionModuleML:
             dtype=np.float32,
         ).copy()
         current_crop_ids = np.rint(frozen_calendars[:, 0]).astype(np.int64)
-        if np.any(~np.isin(current_crop_ids, self.others_class_crop_ids)):
+        if np.any(~np.isin(current_crop_ids, self.omitted_crop_ids)):
             raise RuntimeError(
                 "A farmer was routed through omitted-crop persistence without an "
                 "omitted current crop."
@@ -3896,7 +4018,7 @@ class DecisionModuleML:
             for crop_id in np.unique(current_crop_ids)
         }
         self.model.logger.info(
-            "OMIT_OTHERS_CLASS: skipped ML choice for %s farmer(s) and retained "
+            "OMITTED_CROPS: skipped ML choice for %s farmer(s) and retained "
             "their current crop calendars for target year(s) %s; crop counts=%s.",
             farmers.size,
             np.unique(target_years).tolist(),
@@ -3949,11 +4071,11 @@ class DecisionModuleML:
             if target_years.shape != farmers.shape:
                 raise ValueError("target_years must have one value per farmer.")
 
-        # Match the offline OMIT_OTHERS_CLASS filter on the FROM side. When an
+        # Match the offline excluded-crop filter on the FROM side. When an
         # omitted crop finishes, do not activate an ML decision and do not blank the
         # runtime calendar. Instead, carry that same calendar into the next model year.
-        # The fitted no-others target vocabulary already enforces the TO-side rule.
-        if activate and self.omit_others_class:
+        # The fitted target vocabulary already enforces the TO-side rule.
+        if activate and self.omitted_crop_ids.size:
             frozen_mask = self._omitted_current_crop_mask(farmers)
             if np.any(frozen_mask):
                 frozen_farmers = farmers[frozen_mask]
@@ -4537,6 +4659,10 @@ class DecisionModuleML:
         )
         if due.size == 0:
             return due
+        if np.any(self._omitted_current_crop_mask(due)):
+            raise RuntimeError(
+                "An excluded current crop reached the ML decision queue."
+            )
 
         today = np.datetime64(self.model.current_time.date(), "D")
         overdue = self.pending_due_date[due] < today
